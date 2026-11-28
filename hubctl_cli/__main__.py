@@ -13,7 +13,7 @@ from hubctl_cli import actions, animation, atelier_serve, menu, update_serve
 from hubctl_cli.actions import (
     action_start_all, action_stop_all, action_restart, action_update_all, action_update,
     action_atelier, action_atelier_close_all, action_bootstrap, action_vpn,
-    action_doctor, action_repair, action_app_install, action_app_remove,
+    action_doctor, action_repair, action_uninstall, action_app_install, action_app_remove,
 )
 from hubctl_cli.canvas import Canvas
 from hubctl_cli.coffre import Vault
@@ -93,6 +93,30 @@ def build_parser() -> argparse.ArgumentParser:
              "submodules en deploiement), journalise le reste en attente")
     repair_parser.add_argument("--yes", dest="repair_yes", action="store_true",
                                help="Appliquer sans confirmation interactive")
+
+    # uninstall — retrait de la dette système (bloc cloné de doctor/repair)
+    uninstall_parser = sub.add_parser(
+        "uninstall",
+        help="Retirer la dette systeme de l'installation : unites systemd, "
+             "etat ~/.config/hubctl, marker shell — JAMAIS les volumes/DB "
+             "docker (export/backup recommande avant : hubctl vault backup_all)")
+    uninstall_parser.add_argument("--yes", dest="uninstall_yes", action="store_true",
+                                  help="Appliquer sans confirmation interactive "
+                                       "(ne court-circuite PAS la garde "
+                                       "conteneurs Hub actifs)")
+    uninstall_parser.add_argument("--units", dest="uninstall_units", action="store_true",
+                                  help="Ne traiter que les unites systemd "
+                                       "(hubctl-atelier/update/repair + timer, "
+                                       "runners CI) — sans drapeau de niveau : "
+                                       "les 3 niveaux")
+    uninstall_parser.add_argument("--state", dest="uninstall_state", action="store_true",
+                                  help="Ne traiter que l'etat ~/.config/hubctl")
+    uninstall_parser.add_argument("--shell", dest="uninstall_shell", action="store_true",
+                                  help="Ne traiter que le marker shell (~/.bashrc "
+                                       "+ ~/.config/poulidor/parc.sh)")
+    uninstall_parser.add_argument("--force", dest="uninstall_force", action="store_true",
+                                  help="Forcer malgre des conteneurs Hub actifs "
+                                       "(hubctl refuse la desinstallation a chaud)")
 
     # atelier
     atelier_parser = sub.add_parser(
@@ -554,6 +578,23 @@ def _run(args) -> int:
                                  dry_run=global_dry_run)
         except Exception as e:
             print(f"❌ repair a échoué : {e}")
+            return 1
+
+    if args.command == "uninstall":
+        from rich.console import Console as RichConsole
+        console = RichConsole()
+        levels = [name for name, selected in (
+            ("units", args.uninstall_units),
+            ("state", args.uninstall_state),
+            ("shell", args.uninstall_shell),
+        ) if selected] or None  # aucun drapeau → les 3 niveaux
+        try:
+            return action_uninstall(console=console,
+                                    assume_yes=args.uninstall_yes,
+                                    force=args.uninstall_force,
+                                    levels=levels, dry_run=global_dry_run)
+        except Exception as e:
+            print(f"❌ uninstall a échoué : {e}")
             return 1
 
     if args.command == "atelier":
