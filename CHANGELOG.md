@@ -1,3 +1,23 @@
+## [0.27.1] - 28 novembre 2026
+### ⚡ Purge des volumes externes d'atelier — plus de résidus à la suppression
+
+- **Ajout : `_ws_remove_leftover_volumes(ws_slug, *, dry_run)`** — `down -v` ne
+  détruit que les volumes déclarés dans le compose : les volumes **externes**
+  créés par hubctl (clone DB `docker volume create {ws}-postgres-data`) et les
+  volumes nommés explicitement s'accumulaient à chaque cycle atelier. Sélection
+  par **préfixe exact** `name.startswith("{ws}-")` — jamais une sous-chaîne ni
+  `--filter name=` seul (faux positifs, même famille que la détection zombie) ;
+  `dry_run` sans effet de bord.
+- **`_remove_workshop`** : purge des volumes entre l'unlink et la purge registre
+  (ordre final : down -v → anti-zombie → unlink → volumes → purge registre), log
+  `🧹 Volumes atelier supprimés : …` quand la liste est non vide. **Best-effort** :
+  un échec docker (rc≠0, timeout, daemon absent) dégrade en WARNING nommant le
+  volume et ne fait **jamais** échouer la suppression.
+- Constaté en E2E le 28/11 : après suppression de l'atelier d'une app du parc,
+  le volume postgres externe du clone DB subsistait ; suite complète
+  **1088 passed, 7 skipped** (4 nouveaux tests `TestWsVolumeCleanup`).
+
+
 ## [0.26.1] - 28 novembre 2026
 ### 🔧 Minors des reviews (repair + uninstall) — défense en profondeur
 
