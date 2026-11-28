@@ -1,3 +1,33 @@
+## [0.25.0] - 28 novembre 2026
+### 🛠️ Auto-réparation du parc : `hubctl repair`, timer 04:30, `/repair/*` sur l'agent update
+
+- **Ajout : `hubctl repair [--yes]`** — catégorise les findings du `doctor`
+  (structure `Finding` inchangée) en `auto-safe` / `needs-approval` / `manual`, puis
+  applique les remèdes sûrs : suppression des branches locales mergées, alignement
+  submodules **uniquement sur un déploiement** (HEAD détaché — un checkout de dev part
+  en « pending »), `pull --ff-only` des apps propres en retard (jamais une divergente,
+  une sale, ou un checkout avec atelier actif). Exécution par actions structurées
+  (whitelist fermée), jamais une commande reçue du réseau ; jamais de `reset --hard`.
+- **État + traçabilité** : `~/.config/hubctl/repair/state.json` (écriture atomique) +
+  `history.jsonl` (append) ; lock `flock` non bloquant ; détection passive d'un job
+  update en cours → cycle différé (garde obsolescence partagée avec `update_serve`).
+- **Agent update** : nouveaux endpoints authentifiés `GET /repair/status`
+  (404 `idle` si jamais de cycle — sonde Hub), `POST /repair/run` (409 si update/cycle
+  en cours), `POST /repair/apply` (application par identifiant de finding de sa propre
+  liste — test d'injection `{"cmd": …}` présent). Port 8778, token atelier réutilisés.
+- **Planification** : `hubctl-repair.service` (oneshot, sandbox copiée de l'update) +
+  `hubctl-repair.timer` (04:30, `Persistent=true`) — horaire surchargeable via le
+  `.env` du parc (`REPAIR_TIMER_ONELINER`), rendu `_render_unit` + re-rendu au
+  `update hub`, posées aussi à l'`init` (bootstrap). Installation : `enable --now`
+  du timer, rappel manuel sinon (jamais fatal).
+- **IA locale (phase 2)** : non livrée ici — propositions motivées Ollama/Granite
+  via le debug_agent dans une release suivante ; le moteur expose déjà les cas
+  « pending » prêts à l'analyse.
+- Suite complète : **1041 passed, 7 skipped** ; review fraîche (Critical timer
+  corrigé : unit `hubctl-repair.timer` correctement activée ; horaire surchargeable ;
+  units posées au bootstrap).
+
+
 ## [0.24.0] - 27 novembre 2026
 ### ✂️ Retrait du système seed · 🌱 Ajout : `hubctl app remove <slug>`
 
