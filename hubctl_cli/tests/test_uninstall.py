@@ -312,3 +312,45 @@ def test_idempotent_second_run(tmp_path):
             f"{level} : le rapport dit « rien à faire »"
         assert second[level]["cmds"] == [], f"{level} : aucune commande au 2e run"
     assert captured2 == []
+
+def test_run_uninstall_reports_cancelled_flag(tmp_path, monkeypatch):
+    """Review #1 : une confirmation refusée/EOF doit être structurée
+    (« cancelled ») — pas seulement un détail textuel (rc mapping CLI)."""
+    seen = {}
+
+    def fake_run_cmds(cmds):
+        seen["cmds"] = cmds
+        return True
+
+    home = tmp_path / "home"
+    home.mkdir(parents=True)
+    (home / ".bashrc").write_text("# POULIDOR — sourcing portable (auto-installé par hubctl init)\n[ -f ~/.config/poulidor/parc.sh ] && source ~/.config/poulidor/parc.sh\n", encoding="utf-8")
+    result = uninstall.run_uninstall(home.parent, levels=["shell"], assume_yes=False,
+                           force=True,  # garde conteneurs hors périmètre de ce test (Hub réel en marche)
+                           home=home, units_dir=tmp_path / "units",
+                           state_dir=tmp_path / "state",
+                           run_cmds=fake_run_cmds,
+                           confirm=lambda msg: False)
+    assert result["shell"].get("cancelled") is True
+    assert result["shell"].get("failed") is not True
+
+
+def test_run_uninstall_reports_failed_flag(tmp_path):
+    """Review #2 : un échec d'exécutant doit porter le flag structuré
+    « failed » — le rc du CLI ne peut pas dépendre d'un wording."""
+    home = tmp_path / "home"
+    home.mkdir(parents=True)
+    (home / ".bashrc").write_text(
+        "# POULIDOR — sourcing portable (auto-installé par hubctl init)\n"
+        "[ -f ~/.config/poulidor/parc.sh ] && source ~/.config/poulidor/parc.sh\n",
+        encoding="utf-8")
+    units_dir = tmp_path / "units"
+    units_dir.mkdir()
+    (units_dir / "hubctl-atelier.service").write_text("[Unit]\n", encoding="utf-8")
+    result = uninstall.run_uninstall(home.parent, levels=["units"], assume_yes=True,
+                           force=True,
+                           home=home, units_dir=units_dir,
+                           state_dir=tmp_path / "state",
+                           run_cmds=lambda cmds: False)
+    assert result["units"].get("failed") is True
+    assert result["units"].get("applied") is not True

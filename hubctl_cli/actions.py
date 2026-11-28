@@ -3708,20 +3708,26 @@ def action_uninstall(console=None, *, assume_yes: bool = False,
         return 1
 
     failed = False
+    cancelled = False
     for level in ("units", "state", "shell"):
         if level not in result:
             continue
         entry = result[level]
-        icon = "[green]✓[/green]" if entry["applied"] else "[yellow]•[/yellow]"
+        if entry.get("failed"):
+            failed = True
+            icon = "[red]✗[/red]"
+        elif entry.get("cancelled"):
+            cancelled = True
+            icon = "[yellow]•[/yellow]"
+        else:
+            icon = "[green]✓[/green]" if entry["applied"] else "[yellow]•[/yellow]"
         con.print(f"{icon} {level} : {entry['detail']}")
         for cmd in entry["cmds"]:
             con.print(f"    [dim]$ {' '.join(cmd)}[/dim]")
-        if str(entry["detail"]).startswith("échec"):
-            failed = True
     if dry_run:
         con.print("[dim]dry-run terminé — relance sans --dry-run pour "
                   "appliquer.[/dim]")
-    return 1 if failed else 0
+    return 1 if (failed or cancelled) else 0
 
 
 def action_repair(console=None, *, assume_yes: bool = False,

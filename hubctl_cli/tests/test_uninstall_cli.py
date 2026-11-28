@@ -127,3 +127,21 @@ def test_uninstall_exit_0_clean_host(tmp_path, monkeypatch, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert "rien à faire" in out
+
+def test_action_uninstall_cancelled_rc_1(monkeypatch, capsys):
+    """Review #1 : « annulé » n'est pas un succès — rc 1 (aligné sur app remove)."""
+    fake = {"shell": {"applied": False, "cancelled": True,
+                      "detail": "annulé — marker shell conservé", "cmds": []}}
+    monkeypatch.setattr(uninstall, "run_uninstall", lambda *a, **k: fake)
+    rc = actions.action_uninstall(console=None, assume_yes=False)
+    assert rc == 1
+
+
+def test_action_uninstall_failed_flag_rc_1(monkeypatch):
+    """Review #2 : le rc doit lire le flag structuré « failed », pas un
+    préfixe de wording (« échec … »)."""
+    fake = {"units": {"applied": False, "failed": True,
+                      "detail": "systemctl indisponible", "cmds": [["sudo", "systemctl", "daemon-reload"]]}}
+    monkeypatch.setattr(uninstall, "run_uninstall", lambda *a, **k: fake)
+    rc = actions.action_uninstall(console=None, assume_yes=True)
+    assert rc == 1

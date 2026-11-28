@@ -236,10 +236,11 @@ def _run_units_level(*, units_dir, dry_run, assume_yes, executor, confirm) -> di
     if not assume_yes and not confirm(
             f"Supprimer {len(present)} unité(s) systemd hubctl "
             f"({', '.join(u.name for u in present)}) ?"):
-        return {"applied": False, "detail": "annulé — unités conservées",
+        return {"applied": False, "cancelled": True,
+                "detail": "annulé — unités conservées",
                 "cmds": cmds}
     if not executor(cmds):
-        return {"applied": False,
+        return {"applied": False, "failed": True,
                 "detail": "échec systemctl/rm — commandes à relancer à la "
                           "main : " + " ; ".join(" ".join(c) for c in cmds),
                 "cmds": cmds}
@@ -263,7 +264,8 @@ def _run_state_level(*, state_dir, dry_run, assume_yes, confirm) -> dict:
                 "cmds": []}
     if not assume_yes and not confirm(
             f"Supprimer l'état hubctl ({sd}, {n} fichier(s)) ?"):
-        return {"applied": False, "detail": "annulé — état conservé", "cmds": []}
+        return {"applied": False, "cancelled": True,
+                "detail": "annulé — état conservé", "cmds": []}
     try:
         shutil.rmtree(sd)
     except OSError as exc:
@@ -299,7 +301,8 @@ def _run_shell_level(*, home, dry_run, assume_yes, confirm) -> dict:
     if not assume_yes and not confirm(
             "Retirer le marker shell (ligne(s) de ~/.bashrc et "
             "~/.config/poulidor/parc.sh) ?"):
-        return {"applied": False, "detail": "annulé — marker shell conservé",
+        return {"applied": False, "cancelled": True,
+                "detail": "annulé — marker shell conservé",
                 "cmds": []}
 
     parts: list[str] = []
@@ -309,7 +312,7 @@ def _run_shell_level(*, home, dry_run, assume_yes, confirm) -> dict:
             try:
                 bashrc.write_text(cleaned, encoding="utf-8")
             except OSError as exc:
-                return {"applied": False,
+                return {"applied": False, "failed": True,
                         "detail": f"échec d'écriture de {bashrc} : {exc}",
                         "cmds": []}
             parts.append(f"{dropped} ligne(s) retirée(s) de ~/.bashrc")
@@ -317,7 +320,7 @@ def _run_shell_level(*, home, dry_run, assume_yes, confirm) -> dict:
         try:
             marker_file.unlink()
         except OSError as exc:
-            return {"applied": False,
+            return {"applied": False, "failed": True,
                     "detail": f"échec de la suppression de {marker_file} : {exc}",
                     "cmds": []}
         parts.append("~/.config/poulidor/parc.sh supprimé")
