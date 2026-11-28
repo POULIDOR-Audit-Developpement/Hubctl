@@ -11,7 +11,7 @@
 Description=hubctl planification de l'auto-reparation (04:30)
 
 [Timer]
-OnCalendar=*-*-* 04:30:00
+OnCalendar=@REPAIR_ONCALENDAR@
 Persistent=true
 Unit=hubctl-repair.service
 

@@ -483,9 +483,15 @@ def _atelier_user() -> str:
     return getpass.getuser()
 
 
+def _repair_oncalendar() -> str:
+    """Horaire du cycle nocturne : surcharge .env parc REPAIR_TIMER_ONELINER,
+    défaut 04:30 (spec auto-réparation, décision 4)."""
+    return _read_hub_env_value("REPAIR_TIMER_ONELINER", "*-*-* 04:30:00") or "*-*-* 04:30:00"
+
+
 def _render_unit(con, gabarit: Path, rendered: Path) -> Path | None:
-    """Rend une unit (atelier, update) : substitue @REAL_USER@/@PARC_ROOT@/
-    @DOCKER_GATEWAY@ dans le gabarit.
+    """Rend une unit (atelier, update, repair) : substitue @REAL_USER@/
+    @PARC_ROOT@/@DOCKER_GATEWAY@/@REPAIR_ONCALENDAR@ dans le gabarit.
 
     Le gabarit ne porte aucun utilisateur, chemin ni IP en dur (hôtes
     variés) ; la substitution se fait à l'installation et écrit un fichier
@@ -501,7 +507,8 @@ def _render_unit(con, gabarit: Path, rendered: Path) -> Path | None:
         text = gabarit.read_text(encoding="utf-8")
         text = (text.replace("@REAL_USER@", _atelier_user())
                     .replace("@PARC_ROOT@", str(hub_state.PARC_ROOT.resolve()))
-                    .replace("@DOCKER_GATEWAY@", docker0_gateway(con)))
+                    .replace("@DOCKER_GATEWAY@", docker0_gateway(con))
+                    .replace("@REPAIR_ONCALENDAR@", _repair_oncalendar()))
         rendered.parent.mkdir(parents=True, exist_ok=True)
         rendered.write_text(text, encoding="utf-8")
         return rendered
@@ -738,7 +745,7 @@ def _ensure_repair_service(console, dry_run: bool = False) -> None:
 
 def _ensure_repair_timer(console, dry_run: bool = False) -> None:
     """Planification 04:30 de l'auto-réparation (hubctl-repair.timer)."""
-    _ensure_unit(console, "repair-timer",
+    _ensure_unit(console, "repair.timer",
                  gabarit=_REPAIR_TIMER_GABARIT,
                  rendu=_REPAIR_TIMER_RENDERED,
                  unite=_REPAIR_TIMER,
@@ -904,9 +911,11 @@ def action_bootstrap(console, *, force: bool = False, dry_run: bool = False) -> 
     if not dry_run:
         _install_shell_marker(con)
 
-    # ── 6c. Services hôtes hubctl-atelier + hubctl-update (ensure) ──
+    # ── 6c. Services hôtes hubctl-atelier + hubctl-update + repair (ensure) ──
     _ensure_atelier_service(con, dry_run=dry_run)
     _ensure_update_service(con, dry_run=dry_run)
+    _ensure_repair_service(con, dry_run=dry_run)
+    _ensure_repair_timer(con, dry_run=dry_run)
 
     # ── 7. Résumé ──
     admin_username = credentials["admin_username"]
