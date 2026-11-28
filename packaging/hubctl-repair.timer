@@ -1,0 +1,19 @@
+# hubctl-repair.timer — planification de l'auto-réparation (quotidien 04:30).
+#
+# Déclenche hubctl-repair.service (one-shot). Persistent=true : le cycle
+# rattrapé au boot si la machine était éteinte à l'heure prévue.
+#
+# Installation :
+#   cp packaging/.rendered/hubctl-repair.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now hubctl-repair.timer
+
+[Unit]
+Description=hubctl planification de l'auto-reparation (04:30)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+Unit=hubctl-repair.service
+
+[Install]
+WantedBy=timers.target

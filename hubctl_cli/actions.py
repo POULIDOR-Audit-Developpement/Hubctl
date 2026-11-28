@@ -460,6 +460,8 @@ def _install_shell_marker(console) -> None:
 
 _ATELIER_UNIT = Path("/etc/systemd/system/hubctl-atelier.service")
 _UPDATE_UNIT = Path("/etc/systemd/system/hubctl-update.service")
+_REPAIR_UNIT = Path("/etc/systemd/system/hubctl-repair.service")
+_REPAIR_TIMER = Path("/etc/systemd/system/hubctl-repair.timer")
 # Gabarits (placeholders @REAL_USER@/@PARC_ROOT@) et fichiers RENDUS
 # persistants (substitution faite à l'installation, cf. _render_unit) — le
 # rendu vit dans le dépôt (gitigné) pour que les commandes de repli manuel
@@ -469,6 +471,10 @@ _ATELIER_UNIT_GABARIT = _PACKAGING_DIR / "hubctl-atelier.service"
 _ATELIER_UNIT_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-atelier.service"
 _UPDATE_UNIT_GABARIT = _PACKAGING_DIR / "hubctl-update.service"
 _UPDATE_UNIT_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-update.service"
+_REPAIR_UNIT_GABARIT = _PACKAGING_DIR / "hubctl-repair.service"
+_REPAIR_UNIT_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-repair.service"
+_REPAIR_TIMER_GABARIT = _PACKAGING_DIR / "hubctl-repair.timer"
+_REPAIR_TIMER_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-repair.timer"
 
 
 def _atelier_user() -> str:
@@ -712,6 +718,30 @@ def _ensure_update_service(console, dry_run: bool = False) -> None:
                  gabarit=_UPDATE_UNIT_GABARIT,
                  rendu=_UPDATE_UNIT_RENDERED,
                  unite=_UPDATE_UNIT,
+                 dry_run=dry_run)
+
+
+def _ensure_repair_service(console, dry_run: bool = False) -> None:
+    """Auto-réparation du parc : unit one-shot hubctl-repair.service.
+
+    Déclenchée par hubctl-repair.timer (et par l'agent update via
+    « POST /repair/run »). Même contrat « jamais fatal » que l'atelier et
+    l'update : sans TTY ou en cas d'échec sudo, les commandes sont rappelées
+    à la main.
+    """
+    _ensure_unit(console, "repair",
+                 gabarit=_REPAIR_UNIT_GABARIT,
+                 rendu=_REPAIR_UNIT_RENDERED,
+                 unite=_REPAIR_UNIT,
+                 dry_run=dry_run)
+
+
+def _ensure_repair_timer(console, dry_run: bool = False) -> None:
+    """Planification 04:30 de l'auto-réparation (hubctl-repair.timer)."""
+    _ensure_unit(console, "repair-timer",
+                 gabarit=_REPAIR_TIMER_GABARIT,
+                 rendu=_REPAIR_TIMER_RENDERED,
+                 unite=_REPAIR_TIMER,
                  dry_run=dry_run)
 
 
@@ -3392,6 +3422,8 @@ def _update_hub_via_meta(con, *, dry_run: bool) -> bool:
     try:
         _ensure_atelier_service(con)
         _ensure_update_service(con)
+        _ensure_repair_service(con)
+        _ensure_repair_timer(con)
     except Exception as e:
         con.print(f"[yellow]⚠ Unités hôtes : {e}[/yellow]")
     return True

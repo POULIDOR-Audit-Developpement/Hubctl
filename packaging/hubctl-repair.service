@@ -1,0 +1,65 @@
+# hubctl-repair.service — auto-réparation du parc (one-shot nocturne).
+#
+# GABARIT : les valeurs entre arobases (utilisateur, chemin du parc) sont des
+# placeholders substitués à l'installation (fichier rendu dans
+# packaging/.rendered/) — ne PAS copier ce fichier tel quel dans
+# /etc/systemd/system : unit non démarrable (utilisateur/chemins absents).
+#
+# Déclenché par hubctl-repair.timer (04:30, Persistent=true) ; peut aussi
+# être déclenché par l'agent update (« POST /repair/run », Hub piloté).
+# `hubctl repair --yes` : catégorise les findings du doctor, applique les
+# remèdes SÛRS (branches mergées, submodules sur déploiement HEAD détaché,
+# apps propres en fast-forward), écrit l'état ~/.config/hubctl/repair/
+# (state.json + history.jsonl) et laisse les cas ambigus en « pending » —
+# jamais de reset --hard, jamais d'app sale/divergente, jamais de checkout
+# de dev (voir spec docs/superpowers/specs/2026-11-28-auto-repair-design.md).
+#
+# L'unit écrit dans TOUT le parc (git pull --ff-only des apps, branches du
+# HUB_base, submodules du méta) — d'où ReadWritePaths=@PARC_ROOT@ ;
+# l'état + le journal + le lock vivent dans ~/.config/hubctl (ProtectHome=
+# read-only → ouverture d'écriture explicite de ce seul répertoire). Le
+# venv hubctl_cli/.venv doit exister AVANT l'activation (créé par n'importe
+# quel lancement de ./hubctl — l'unit ne peut pas le construire).
+#
+# Installation et activation :
+#   cp packaging/.rendered/hubctl-repair.service /etc/systemd/system/
+#   cp packaging/.rendered/hubctl-repair.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now hubctl-repair.timer
+
+[Unit]
+Description=hubctl auto-reparation du parc (remedes surs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@REAL_USER@
+WorkingDirectory=@PARC_ROOT@
+ExecStart=@PARC_ROOT@/hubctl repair --yes
+Environment=PYTHONUNBUFFERED=1
+
+# ── Durcissement (copie du gabarit update, validé en exécution réelle) ──
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=@PARC_ROOT@ /home/@REAL_USER@/.config/hubctl
+PrivateTmp=true
+ProtectHome=read-only
+PrivateDevices=true
+ProtectClock=true
+ProtectKernelLogs=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+SystemCallArchitectures=native
+RemoveIPC=true
+ProtectProc=invisible
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
