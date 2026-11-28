@@ -23,6 +23,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from hubctl_cli import hub_state, utils, env_manager, socle
+from hubctl_cli import repair_engine
 from hubctl_cli.docker_pools import docker0_gateway, network_prune
 from hubctl_cli import park_checks
 
@@ -459,6 +460,8 @@ def _install_shell_marker(console) -> None:
 
 _ATELIER_UNIT = Path("/etc/systemd/system/hubctl-atelier.service")
 _UPDATE_UNIT = Path("/etc/systemd/system/hubctl-update.service")
+_REPAIR_UNIT = Path("/etc/systemd/system/hubctl-repair.service")
+_REPAIR_TIMER = Path("/etc/systemd/system/hubctl-repair.timer")
 # Gabarits (placeholders @REAL_USER@/@PARC_ROOT@) et fichiers RENDUS
 # persistants (substitution faite à l'installation, cf. _render_unit) — le
 # rendu vit dans le dépôt (gitigné) pour que les commandes de repli manuel
@@ -468,6 +471,10 @@ _ATELIER_UNIT_GABARIT = _PACKAGING_DIR / "hubctl-atelier.service"
 _ATELIER_UNIT_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-atelier.service"
 _UPDATE_UNIT_GABARIT = _PACKAGING_DIR / "hubctl-update.service"
 _UPDATE_UNIT_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-update.service"
+_REPAIR_UNIT_GABARIT = _PACKAGING_DIR / "hubctl-repair.service"
+_REPAIR_UNIT_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-repair.service"
+_REPAIR_TIMER_GABARIT = _PACKAGING_DIR / "hubctl-repair.timer"
+_REPAIR_TIMER_RENDERED = _PACKAGING_DIR / ".rendered" / "hubctl-repair.timer"
 
 
 def _atelier_user() -> str:
@@ -476,9 +483,15 @@ def _atelier_user() -> str:
     return getpass.getuser()
 
 
+def _repair_oncalendar() -> str:
+    """Horaire du cycle nocturne : surcharge .env parc REPAIR_TIMER_ONELINER,
+    défaut 04:30 (spec auto-réparation, décision 4)."""
+    return _read_hub_env_value("REPAIR_TIMER_ONELINER", "*-*-* 04:30:00") or "*-*-* 04:30:00"
+
+
 def _render_unit(con, gabarit: Path, rendered: Path) -> Path | None:
-    """Rend une unit (atelier, update) : substitue @REAL_USER@/@PARC_ROOT@/
-    @DOCKER_GATEWAY@ dans le gabarit.
+    """Rend une unit (atelier, update, repair) : substitue @REAL_USER@/
+    @PARC_ROOT@/@DOCKER_GATEWAY@/@REPAIR_ONCALENDAR@ dans le gabarit.
 
     Le gabarit ne porte aucun utilisateur, chemin ni IP en dur (hôtes
     variés) ; la substitution se fait à l'installation et écrit un fichier
@@ -494,7 +507,8 @@ def _render_unit(con, gabarit: Path, rendered: Path) -> Path | None:
         text = gabarit.read_text(encoding="utf-8")
         text = (text.replace("@REAL_USER@", _atelier_user())
                     .replace("@PARC_ROOT@", str(hub_state.PARC_ROOT.resolve()))
-                    .replace("@DOCKER_GATEWAY@", docker0_gateway(con)))
+                    .replace("@DOCKER_GATEWAY@", docker0_gateway(con))
+                    .replace("@REPAIR_ONCALENDAR@", _repair_oncalendar()))
         rendered.parent.mkdir(parents=True, exist_ok=True)
         rendered.write_text(text, encoding="utf-8")
         return rendered
@@ -714,6 +728,30 @@ def _ensure_update_service(console, dry_run: bool = False) -> None:
                  dry_run=dry_run)
 
 
+def _ensure_repair_service(console, dry_run: bool = False) -> None:
+    """Auto-réparation du parc : unit one-shot hubctl-repair.service.
+
+    Déclenchée par hubctl-repair.timer (et par l'agent update via
+    « POST /repair/run »). Même contrat « jamais fatal » que l'atelier et
+    l'update : sans TTY ou en cas d'échec sudo, les commandes sont rappelées
+    à la main.
+    """
+    _ensure_unit(console, "repair",
+                 gabarit=_REPAIR_UNIT_GABARIT,
+                 rendu=_REPAIR_UNIT_RENDERED,
+                 unite=_REPAIR_UNIT,
+                 dry_run=dry_run)
+
+
+def _ensure_repair_timer(console, dry_run: bool = False) -> None:
+    """Planification 04:30 de l'auto-réparation (hubctl-repair.timer)."""
+    _ensure_unit(console, "repair.timer",
+                 gabarit=_REPAIR_TIMER_GABARIT,
+                 rendu=_REPAIR_TIMER_RENDERED,
+                 unite=_REPAIR_TIMER,
+                 dry_run=dry_run)
+
+
 def _summary_urls(host_ip: str) -> list[tuple[str, str]]:
     """Lignes d'accès du résumé post-init, avec les ports réels du .env."""
     front = _read_hub_env_value("HUB_FRONTEND_PORT", "80")
@@ -873,9 +911,11 @@ def action_bootstrap(console, *, force: bool = False, dry_run: bool = False) -> 
     if not dry_run:
         _install_shell_marker(con)
 
-    # ── 6c. Services hôtes hubctl-atelier + hubctl-update (ensure) ──
+    # ── 6c. Services hôtes hubctl-atelier + hubctl-update + repair (ensure) ──
     _ensure_atelier_service(con, dry_run=dry_run)
     _ensure_update_service(con, dry_run=dry_run)
+    _ensure_repair_service(con, dry_run=dry_run)
+    _ensure_repair_timer(con, dry_run=dry_run)
 
     # ── 7. Résumé ──
     admin_username = credentials["admin_username"]
@@ -3391,6 +3431,8 @@ def _update_hub_via_meta(con, *, dry_run: bool) -> bool:
     try:
         _ensure_atelier_service(con)
         _ensure_update_service(con)
+        _ensure_repair_service(con)
+        _ensure_repair_timer(con)
     except Exception as e:
         con.print(f"[yellow]⚠ Unités hôtes : {e}[/yellow]")
     return True
@@ -3620,6 +3662,90 @@ def action_doctor(console=None, *, fix: bool = False, assume_yes: bool = False,
     con.print(f"[red]✗ {len(problems)} problème(s) — lancez `hubctl doctor --fix` "
               "ou appliquez les remèdes ci-dessus[/red]")
     return 1
+
+
+def action_repair(console=None, *, assume_yes: bool = False,
+                  parc_root: Path | None = None,
+                  apps: list[str] | None = None,
+                  dry_run: bool = False) -> int:
+    """Auto-réparation one-shot du parc (plan auto-repair, Task 3).
+
+    Checks doctor → les remèdes **auto-safe** sont appliqués et journalisés
+    par ``repair_engine.run_repair`` (pull fast-forward des apps propres,
+    branches mergées d'HUB_base, submodules/méta en déploiement) ; le reste
+    est rapporté sans être touché : ``⚠`` pending (needs-approval, remède
+    textuel pour un humain) et ``ℹ`` manual/différé. ``--dry-run`` (option
+    globale, passée par le dispatch) : tout est différé, rien n'est appliqué,
+    l'état disque n'est pas modifié.
+
+    Retour : 0 = sain ou réparé sans pending ; 1 = pending ou échec du cycle
+    (lock occupé compris). Apps par défaut : clones détectés sous
+    ``<parc>/APPS`` (même motif que ``action_doctor``).
+    """
+    con = console or _console
+    root = Path(parc_root) if parc_root else hub_state.PARC_ROOT
+    if apps is None:
+        apps_dir = root / "APPS"
+        apps = sorted(
+            p.name for p in apps_dir.iterdir()
+            if p.is_dir() and (p / ".git").exists()
+        ) if apps_dir.is_dir() else []
+
+    summary = repair_engine.run_repair(root, assume_yes=assume_yes,
+                                       apps=apps, dry_run=dry_run)
+    state = summary.get("state")
+
+    if state == "busy":
+        con.print("[red]✗ une autre réparation est en cours (lock occupé) — "
+                  "pas de nouvelle tentative[/red]")
+        return 1
+    if state == "failed":
+        con.print(f"[red]✗ cycle de réparation en échec : "
+                  f"{summary.get('error', 'erreur inconnue')}[/red]")
+        return 1
+
+    if dry_run:
+        con.print("[bold]--dry-run : rien n'est appliqué, état non modifié[/bold]")
+
+    for r in summary.get("results", []):
+        target = r.get("app") or r.get("kind") or "?"
+        if r["status"] == "applied":
+            con.print(f"[green]✓ {escape(target)} — appliqué : "
+                      f"{escape(r.get('reason') or '')}[/green]")
+        elif r["status"] == "deferred":
+            con.print(f"[cyan]ℹ {escape(target)} — différé : "
+                      f"{escape(r.get('reason') or '')}[/cyan]")
+        else:
+            con.print(f"[red]✗ {escape(target)} — échec : "
+                      f"{escape(r.get('reason') or '')}[/red]")
+
+    for p in summary.get("pending", []):
+        line = (f"[yellow]⚠ {escape(p['check'])} — "
+                f"{escape(p['detail'])}[/yellow]")
+        if p.get("remedy"):
+            line += (f"\n    [yellow]remède (validation humaine) : "
+                     f"{escape(p['remedy'])}[/yellow]")
+        con.print(line)
+
+    for m in summary.get("manual", []):
+        con.print(f"[cyan]ℹ {escape(m['check'])} — {escape(m['detail'])}[/cyan]")
+
+    counters = summary.get("counters", {})
+    con.print(f"[bold]{counters.get('applied', 0)} réparé(s), "
+              f"{counters.get('pending', 0)} en attente de validation, "
+              f"{counters.get('deferred', 0) + counters.get('manual', 0)} "
+              "informatif(s)/différé(s)[/bold]")
+
+    if dry_run:
+        con.print("[green]✓ simulation terminée[/green]")
+        return 0
+    if counters.get("pending"):
+        con.print("[yellow]⚠ des remèdes attendent une validation humaine — "
+                  "`hubctl doctor` pour le détail, /repair/apply côté Hub "
+                  "pour appliquer un remède[/yellow]")
+        return 1
+    con.print("[green]✓ parc sain ou réparé, rien en attente[/green]")
+    return 0
 
 
 # ── Workshop (ateliers Docker Compose -p) ──

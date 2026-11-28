@@ -85,6 +85,7 @@ lecture seule pour les clients (GitHub le garantit).
 | `stop [all\|prod\|dev]` | Tout arrêter |
 | `restart` | Recharger la configuration (`.env`) et relancer le Hub et les apps actives — par recreate (un simple `restart` ne relit pas le `.env`) |
 | `doctor [--fix]` | État du parc : méta, pointeurs des composants, apps. ℹ = information, rien à faire ; ✗ = problème avec son remède. Sur un déploiement (composant au gitlink du méta), « mise à jour disponible » est une information : la mise à jour passe par le méta d'abord |
+| `repair [--yes]` | **Auto-réparation** : catégorise les findings du doctor, applique les remèdes sûrs (branches mergées, submodules sur déploiement, apps propres en fast-forward), laisse les cas ambigus en « pending » (état + journal dans `~/.config/hubctl/repair/`). Planifié chaque nuit à 04:30 (`hubctl-repair.timer`) ; l'agent update expose `GET /repair/status` et `POST /repair/run|apply` pour le Hub |
 | `update <cible…>` | Mettre à jour une cible : `hub`, un ou plusieurs slugs d'app, `*`/`all` = Hub + toutes les apps (git pull + rebuild + rollback auto ; sans cible : usage, rien n'exécuté) |
 | `atelier <app> [--maj] [--prod]` | Cycle atelier d'une app (créer, tester, déployer) |
 | `atelier --close-all [--yes]` | Fermer TOUS les ateliers actifs (confirmation globale ; `--yes` pour scripter) |

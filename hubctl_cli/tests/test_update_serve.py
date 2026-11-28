@@ -15,6 +15,10 @@ que dans update_state.json.
 Contrat HTTP (spec §4.1) : GET /health sans auth, GET /update/status
 (?refresh=1 → force), GET /update/job, POST /update/run — auth header
 X-Atelier-Token (401 absent / 403 invalide), même recette atelier_serve.
+Task 4 (auto-repair) : GET /repair/status (état disque du dernier cycle,
+404 {"state": "idle"} si jamais de cycle), POST /repair/run (cycle async,
+409 si job update ou cycle repair en cours), POST /repair/apply (remède
+par identifiant de la whitelist du moteur — jamais une commande).
 """
 import importlib
 import json
@@ -28,7 +32,7 @@ from pathlib import Path
 
 import pytest
 
-from hubctl_cli import park_checks
+from hubctl_cli import park_checks, repair_engine
 from hubctl_cli import update_serve
 
 
@@ -499,23 +503,40 @@ TEST_TOKEN = "tok-test-123"
 
 
 @contextmanager
-def _running_server(tmp_path: Path, script: str = FAKE_HUBCTL):
+def _running_server(tmp_path: Path, script: str = FAKE_HUBCTL, *,
+                    parc: Path | None = None):
     """Serveur update_serve sur port 0 (thread daemon, recette tests
-    atelier_serve) : yield {port, parc, marker, state_file, log_dir} ;
-    arrêt propre (shutdown + server_close) en sortie de contexte."""
+    atelier_serve) : yield {port, parc, marker, state_file, log_dir,
+    repair_state_dir} ; arrêt propre (shutdown + server_close) en sortie
+    de contexte.
+
+    Task 4 : ``parc`` permet d'injecter un parc RÉEL (endpoints /repair,
+    qui exécutent le moteur sur de vrais repos git) ; sans lui, le parc
+    factice à faux binaire ``hubctl`` est construit comme avant. Le
+    state_dir repair est le défaut de ``serve()`` : le parent du
+    state_file update (même racine d'état).
+    """
     token_file = tmp_path / "atelier_token"
     token_file.write_text(TEST_TOKEN + "\n", encoding="utf-8")
-    parc, marker = _fake_parc(tmp_path, script=script)
+    if parc is None:
+        parc, marker = _fake_parc(tmp_path, script=script)
+    else:
+        marker = tmp_path / "marker"  # pas de faux binaire : non utilisé
     state_file = tmp_path / "update_state.json"
     log_dir = tmp_path / "update_logs"
+    repair_state_dir = state_file.parent
     server = update_serve.build_server(0, token_file, parc_root=parc,
                                        state_file=state_file, log_dir=log_dir)
+    # Task 4 : state_dir repair — posé ICI et par build_server une fois
+    # implémenté (même valeur : le parent du state_file update, défaut de
+    # serve()) ; posé en attribut pour rester neutre côté tests existants.
+    server.repair_state_dir = repair_state_dir
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         yield {"port": server.server_address[1], "parc": parc,
                "marker": marker, "state_file": state_file,
-               "log_dir": log_dir}
+               "log_dir": log_dir, "repair_state_dir": repair_state_dir}
     finally:
         server.shutdown()
         server.server_close()
@@ -663,3 +684,244 @@ def test_dry_run_global_option_contract():
     with pytest.raises(SystemExit) as exc:
         build_parser().parse_args(["update", "hub", "--dry-run"])
     assert exc.value.code == 2  # usage + « unrecognized arguments »
+
+
+# ── Endpoints /repair/* (Task 4, plan auto-repair) ──────────────────────────
+
+
+def _add_app(parc: Path, tmp_path: Path,
+             slug: str = "monapp") -> tuple[Path, Path]:
+    """App clonée d'un origin local sous ``APPS/<slug>`` → (app, origin)
+    (motif ``test_repair_engine._add_app`` : dépôts git réels jetables)."""
+    origin = _init_repo(tmp_path / f"origin_{slug}")
+    _commit(origin, "base.txt", "base")
+    app = parc / "APPS" / slug
+    app.parent.mkdir(parents=True, exist_ok=True)
+    _git("clone", str(origin), str(app), cwd=parc)
+    return app, origin
+
+
+def _rev_parse(repo: Path, ref: str = "HEAD") -> str:
+    import subprocess
+
+    out = subprocess.run(["git", "rev-parse", ref], cwd=repo, check=True,
+                         capture_output=True, text=True)
+    return out.stdout.strip()
+
+
+def _wait_repair_cycle(port: int, timeout: float = 30.0) -> dict:
+    """Poll GET /repair/status jusqu'au verdict du cycle (success/failed) —
+    le cycle tourne dans le worker du ThreadPoolExecutor, sa fin est
+    asynchrone (motif ``_wait_state``). Timeout → échec avec le dernier
+    état lu pour le diagnostic."""
+    deadline = time.monotonic() + timeout
+    state: dict = {}
+    while time.monotonic() < deadline:
+        code, state = _request(port, "GET", "/repair/status")
+        assert code in (200, 404)
+        if state.get("cycle_state") in ("success", "failed"):
+            return state
+        time.sleep(0.05)
+    pytest.fail(f"verdict du cycle repair non atteint en {timeout} s "
+                f"(dernier: {state})")
+
+
+def test_repair_status_no_auth_401(tmp_path):
+    """GET /repair/status SANS header → 401 ; token invalide → 403 — même
+    auth X-Atelier-Token que les routes /update (contrat §4.1), erreur
+    JSON propre (pas de connexion coupée)."""
+    with _running_server(tmp_path) as srv:
+        code, payload = _request(srv["port"], "GET", "/repair/status",
+                                 token=None)
+        assert code == 401
+        assert payload
+        code, payload = _request(srv["port"], "GET", "/repair/status",
+                                 token="mauvais-token")
+        assert code == 403
+        # la route existe : le 401/403 n'est pas un 404 « route inconnue »
+        # déguisé (appel authentifié → statut ou idle, jamais route inconnue)
+        code, payload = _request(srv["port"], "GET", "/repair/status")
+        assert payload != {"erreur": "route inconnue"}
+
+
+def test_repair_status_idle_404_when_never_run(tmp_path):
+    """Jamais de cycle (état disque absent) → 404 JSON ``{"state": "idle"}``
+    : la sonde HUB_base (spec §cross-repo) y lit « fonctionnalité absente
+    ou jamais lancée » → UI masquée, dégradation gracieuse."""
+    with _running_server(tmp_path) as srv:
+        code, payload = _request(srv["port"], "GET", "/repair/status")
+    assert code == 404
+    assert payload == {"state": "idle"}
+
+
+def test_repair_status_reads_state_file(tmp_path):
+    """GET /repair/status relit le DISQUE (``<state_dir>/repair/state.json``)
+    : un état écrit par le one-shot du timer (le daemon n'a exécuté AUCUN
+    cycle) est servi tel quel — statut et /repair/apply fonctionnent même
+    sans cycle daemon (spec §décision 2)."""
+    with _running_server(tmp_path) as srv:
+        rdir = srv["repair_state_dir"] / "repair"
+        rdir.mkdir(parents=True, exist_ok=True)
+        written = {"cycle_state": "success",
+                   "generated_at": "2026-11-28T04:30:00+01:00",
+                   "counters": {"applied": 2, "deferred": 1, "failed": 0,
+                                "pending": 1, "manual": 0, "ok": 5},
+                   "applied_ids": ["app.monapp:en retard d'origin/main"]}
+        repair_engine._write_state(rdir / "state.json", written)
+
+        code, payload = _request(srv["port"], "GET", "/repair/status")
+    assert code == 200
+    assert payload == written
+
+
+def test_repair_run_202_then_success(tmp_path):
+    """POST /repair/run → 202 immédiat (job async sur le worker unique) ;
+    le moteur écrit l'état disque ``running`` → ``success`` ; GET
+    /repair/status le lit avec ``log_path`` + ``tail`` embarqués (même
+    convention que le job update) ; verdict → la garde est levée, un
+    second cycle repart."""
+    parc, _sub, _sub_origin = _make_parc(tmp_path)  # parc réel, aligné
+    with _running_server(tmp_path, parc=parc) as srv:
+        port = srv["port"]
+        code, payload = _request(port, "POST", "/repair/run")
+        assert code == 202
+        assert payload["job"]["state"] == "running"
+
+        state = _wait_repair_cycle(port)
+        assert state["cycle_state"] == "success"
+        assert state["counters"]["applied"] == 0  # parc aligné : rien à faire
+        assert state["log_path"] and Path(state["log_path"]).exists()
+        assert state["tail"], "tail du log embarquée (convention job update)"
+
+        # verdict posé → un nouveau cycle est accepté (garde levée)
+        code, payload = _request(port, "POST", "/repair/run")
+        assert code == 202
+        assert _wait_repair_cycle(port)["cycle_state"] == "success"
+
+
+def test_repair_run_409_while_update_job_running(tmp_path):
+    """POST /repair/run → 409 tant qu'un job update tourne (``_JOB_RUNNING``
+    puis ``update_state.json`` running frais — jamais parallèle à un
+    update, spec §décision 6) ; verdict update → la garde retombe ;
+    cycle repair déjà en cours (état disque FRAIS, ex. one-shot du timer)
+    → 409 ; ``running`` STALE (garde d'obsolescence) → plus « en cours »
+    → 202."""
+    with _running_server(tmp_path, script=FAKE_HUBCTL_SLOW) as srv:
+        port = srv["port"]
+        code, payload = _request(port, "POST", "/update/run")
+        assert code == 202
+
+        # job update en cours → refus immédiat du cycle repair
+        code, payload = _request(port, "POST", "/repair/run")
+        assert code == 409
+        assert payload["detail"] == "update deja en cours"
+
+        # verdict update sur disque → la garde update retombe
+        deadline = time.monotonic() + 10
+        job: dict = {}
+        while time.monotonic() < deadline:
+            code, job = _request(port, "GET", "/update/job")
+            assert code == 200
+            if job.get("state") == "success":
+                break
+            time.sleep(0.05)
+        assert job.get("state") == "success"
+
+        # cycle repair « déjà en cours » : état disque FRAIS écrit par le
+        # one-shot du timer (le daemon n'a rien lancé lui-même)
+        rdir = srv["repair_state_dir"] / "repair"
+        rdir.mkdir(parents=True, exist_ok=True)
+        repair_engine._write_state(rdir / "state.json", {
+            "cycle_state": "running",
+            "started_at": datetime.now().astimezone()
+            .isoformat(timespec="seconds")})
+        code, payload = _request(port, "POST", "/repair/run")
+        assert code == 409
+        assert payload["detail"] == "cycle de reparation deja en cours"
+
+        # même état mais STALE → plus un cycle vivant → le run passe
+        stale = (datetime.now().astimezone()
+                 - timedelta(seconds=repair_engine._CYCLE_STALE_AFTER + 600)
+                 ).isoformat(timespec="seconds")
+        repair_engine._write_state(rdir / "state.json", {
+            "cycle_state": "running", "started_at": stale})
+        code, payload = _request(port, "POST", "/repair/run")
+        assert code == 202
+        assert _wait_repair_cycle(port)["cycle_state"] in ("success", "failed")
+
+
+def test_repair_apply_unknown_id_refused(tmp_path):
+    """POST /repair/apply avec un id inconnu ou une payload-commande →
+    200 ``{"applied": False, "reason": ...}`` SANS exécution (whitelist :
+    seules les actions auto-safe du dernier cycle sont applicables) ;
+    body sans ``finding_id`` lisible → 400."""
+    parc, _sub, _sub_origin = _make_parc(tmp_path)
+    with _running_server(tmp_path, parc=parc) as srv:
+        port = srv["port"]
+        # état disque = cycle one-shot réussi (parc aligné : rien à appliquer)
+        done = repair_engine.run_repair(parc,
+                                        state_dir=srv["repair_state_dir"])
+        assert done["state"] == "success"
+
+        # id inconnu → refus
+        code, payload = _request(port, "POST", "/repair/apply",
+                                 body={"finding_id": "app.introuvable:x"})
+        assert code == 200
+        assert payload["applied"] is False
+        assert "inconnu" in payload["reason"]
+
+        # payload contenant une commande → JAMAIS exécutée : l'id ne
+        # référence rien de la liste du moteur, la clé « cmd » est ignorée
+        code, payload = _request(port, "POST", "/repair/apply",
+                                 body={"finding_id":
+                                       "rm -rf / && git push --force",
+                                       "cmd": "git reset --hard"})
+        assert code == 200
+        assert payload["applied"] is False
+        assert "inconnu" in payload["reason"]
+
+        # body sans finding_id exploitable → 400
+        code, payload = _request(port, "POST", "/repair/apply",
+                                 body={"cmd": "git reset --hard"})
+        assert code == 400
+        assert payload
+
+
+def test_repair_apply_executes_whitelisted_action(tmp_path):
+    """POST /repair/apply avec l'id d'une action auto-safe connue du
+    dernier cycle (différé car un update tournait — état écrit par le
+    one-shot) → 200 ``{"applied": True, ...}`` : le pull fast-forward
+    s'exécute réellement et l'état disque trace l'application."""
+    parc, _sub, _sub_origin = _make_parc(tmp_path)
+    app, app_origin = _add_app(parc, tmp_path)
+    _commit(app_origin, "release.txt", "v2")  # l'app passe en retard
+    with _running_server(tmp_path, parc=parc) as srv:
+        # cycle « one-shot » différé (update en cours, état frais) — écrit
+        # par le moteur HORS daemon : /repair/apply relit le disque
+        fresh = datetime.now().astimezone().isoformat(timespec="seconds")
+        srv["state_file"].write_text(
+            json.dumps({"state": "running", "started_at": fresh}),
+            encoding="utf-8")
+        deferred = repair_engine.run_repair(parc,
+                                            state_dir=srv["repair_state_dir"])
+        assert deferred["state"] == "success"
+        assert deferred["counters"]["deferred"] == 1
+        (action,) = deferred["results"]
+        fid = action["id"]
+        assert _rev_parse(app) != _rev_parse(app_origin, "main"), \
+            "précondition : le cycle différé n'a rien tiré"
+
+        code, payload = _request(srv["port"], "POST", "/repair/apply",
+                                 body={"finding_id": fid})
+        assert code == 200
+        assert payload["applied"] is True
+        assert payload["result"]["status"] == "applied"
+        assert _rev_parse(app) == _rev_parse(app_origin, "main"), \
+            "le pull fast-forward a réellement été exécuté"
+
+        # l'état disque trace l'application (applied_ids + résultat ajouté)
+        code, state = _request(srv["port"], "GET", "/repair/status")
+        assert code == 200
+        assert fid in state["applied_ids"]
+        assert any(r.get("id") == fid and r.get("status") == "applied"
+                   for r in state["results"])
