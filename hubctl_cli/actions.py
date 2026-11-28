@@ -4769,8 +4769,45 @@ def _stop_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
     return rc == 0
 
 
+def _ws_container_ids(ws_slug: str) -> list[str] | None:
+    """IDs des conteneurs du projet compose ``ws_slug`` (y compris arrêtés).
+
+    Détection par LABEL ``com.docker.compose.project`` — JAMAIS ``--filter
+    name=`` : c'est un match sous-chaîne, un projet frère contenant le slug
+    en sous-chaîne bloquerait la suppression à tort (faux « zombie »).
+
+    Retourne None si l'état docker est inconnu (docker ps en échec/timeout) :
+    l'appelant doit alors refuser l'unlink — même convention prudente que
+    ``_ws_used_subnets`` (on ne détruit jamais le marqueur à l'aveugle).
+    """
+    try:
+        r = subprocess.run(
+            ["docker", "ps", "-a",
+             "--filter", f"label=com.docker.compose.project={ws_slug}",
+             "--format", "{{.ID}}"],
+            capture_output=True, text=True, timeout=10)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None
+    if r.returncode != 0:
+        return None
+    return [line.strip() for line in r.stdout.splitlines() if line.strip()]
+
+
 def _remove_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
-    """Supprime un atelier : docker compose -p X-ws down -v + suppression .workshop.env."""
+    """Supprime un atelier : ``down -v`` + garde anti-zombie + suppression
+    ``.workshop.env`` + purge de la fiche Hub (best-effort — design
+    « cycle atelier sans fantôme » 2026-11-28).
+
+    Garde anti-zombie : l'unlink n'a lieu que si plus AUCUN conteneur du
+    projet compose ne subsiste (détection par label compose, cf.
+    ``_ws_container_ids``) — après un ``stop`` de rattrapage sinon. Le
+    marqueur ``.workshop.env`` reste la vérité : un atelier à moitié détruit
+    reste gérable (start/stop/remove), jamais orphelin.
+
+    La purge registre est best-effort et ne fait JAMAIS échouer la
+    suppression (l'atelier est déjà détruit à ce stade) ; la garde
+    anti-zombie, elle, peut faire échouer — c'est voulu.
+    """
     con = console or _console
     ws_slug = _ws_project(app_slug)
 
@@ -4783,11 +4820,44 @@ def _remove_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
         ["docker", "compose", "-p", ws_slug, "-f", str(compose_file), "down", "-v"],
         cwd=str(app_dir), dry_run=dry_run, console=con, timeout=60, env=compose_env)
 
-    # Supprimer .workshop.env
     env_path = _ws_env_path(app_slug)
     con.print(f"[bold]→ Suppression config atelier ({env_path.name})…[/bold]")
     if not dry_run:
+        # ── Garde anti-zombie : jamais d'unlink avec un conteneur subsistant ──
+        remaining = _ws_container_ids(ws_slug)
+        if remaining:
+            con.print(f"[yellow]⚠ {len(remaining)} conteneur(s) « {ws_slug} » encore "
+                      "présent(s) après down -v — tentative d'arrêt (docker stop)…[/yellow]")
+            utils.run_shell(["docker", "stop", *remaining],
+                            dry_run=False, console=con, timeout=60)
+            remaining = _ws_container_ids(ws_slug)
+        if remaining is None:
+            con.print(f"[red]✗ État docker inconnu (docker ps en échec) — suppression de "
+                      f"« {ws_slug} » annulée (on ne détruit jamais .workshop.env à "
+                      "l'aveugle).[/red]")
+            return False
+        if remaining:
+            con.print(f"[red]✗ Suppression incomplète : {len(remaining)} conteneur(s) du "
+                      f"projet « {ws_slug} » subsistent après down -v + stop "
+                      f"({', '.join(remaining[:5])}).[/red]")
+            con.print(f"[dim]  Diagnostiquez : docker ps -a --filter "
+                      f"label=com.docker.compose.project={ws_slug}[/dim]")
+            con.print("[yellow]⚠ .workshop.env conservé — l'atelier reste gérable ; "
+                      "relancez la suppression une fois le blocage levé.[/yellow]")
+            return False
+
+        # Atelier intégralement détruit côté docker → unlink du marqueur
         env_path.unlink(missing_ok=True)
+
+        # ── Purge de la fiche Hub — best-effort, JAMAIS bloquant ──
+        # Un verdict non-200 (Hub injoignable / ancien / whitelist IP) laisse
+        # un fantôme : purgé automatiquement à la prochaine création de cet
+        # atelier (fail-hard y oblige), sinon à supprimer via l'UI Hub.
+        ok, verdict = _ws_purge_registry(ws_slug, console=con)
+        if not ok:
+            con.print(f"[yellow]⚠ Fiche Hub « {ws_slug} » non purgée ({verdict}) — "
+                      "elle sera purgée automatiquement à la prochaine création de cet "
+                      "atelier ; sinon la supprimer via l'UI Hub.[/yellow]")
 
     con.print(f"[green]✓ Atelier « {ws_slug} » supprimé.[/green]")
     return True

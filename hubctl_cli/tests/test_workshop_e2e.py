@@ -774,9 +774,14 @@ class TestShipNominal:
         _git(git_app, "push", "-q", "origin", "main")
         _ws_setup(git_app, monkeypatch)  # atelier testant main@HEAD, origin/main == HEAD
         prev = _git(git_app, "rev-parse", "HEAD").stdout.strip()
+        # Purge registre + détection zombie simulées : l'atelier tmp n'existe
+        # ni dans docker ni au registre Hub (et le Hub RÉEL de la machine ne
+        # doit JAMAIS recevoir un DELETE de test).
         with patch.object(actions_mod.utils, "run_shell", side_effect=_docker_ok), \
              patch.object(actions_mod, "app_make", return_value=0) as am, \
-             patch.object(actions_mod, "_health_check", return_value=True):
+             patch.object(actions_mod, "_health_check", return_value=True), \
+             patch.object(actions_mod, "_ws_container_ids", return_value=[]), \
+             patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")) as pr:
             assert _ship_workshop(None, "wstest") is True
         # build + up prod via make, dans cet ordre
         targets = [c.args[1] for c in am.call_args_list]
@@ -784,6 +789,8 @@ class TestShipNominal:
         # atelier supprimé : plus de .workshop.env (unlink RÉEL dans tmp_path ;
         # le down -v est simulé par _docker_ok)
         assert not (git_app / ".workshop.env").exists()
+        # purge registre faite avec le ws_slug (cycle sans fantôme)
+        assert pr.call_args.args[0] == "wstest-ws"
         # git toujours sur main@commit testé
         assert _git(git_app, "rev-parse", "HEAD").stdout.strip() == prev
 

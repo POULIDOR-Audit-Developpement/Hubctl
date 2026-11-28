@@ -18,6 +18,7 @@ Contrat :
 - ship : échec explicite si le cleanup atelier échoue (déploiement ✓ ≠
   cleanup ✗ — jamais de « ✓ Atelier supprimé » trompeur).
 """
+from unittest import mock
 from unittest.mock import patch
 
 import pytest
@@ -71,3 +72,140 @@ class TestWsPurgeRegistry:
         # Ni 0 ni 403 ni 404 : verdict générique http-<code> (ex. 502 d'un proxy)
         monkeypatch.setattr(actions_mod, "_hub_api", lambda *a, **k: (502, None))
         assert _ws_purge_registry("wstest-ws") == (False, "http-502")
+
+
+# ── Patterns partagés (git RÉEL en tmp_path, docker SIMULÉ — cf.
+#    test_workshop_e2e.py : rev-parse vérifiable, aucun conteneur lancé) ──
+
+import subprocess as _subprocess_module
+from pathlib import Path
+
+
+def _git(app: Path, *args: str) -> _subprocess_module.CompletedProcess:
+    return _subprocess_module.run(["git", "-C", str(app), *args],
+                                  capture_output=True, text=True, timeout=15)
+
+
+@pytest.fixture()
+def git_app(tmp_path):
+    """Mini-repo git APPS/wstest cloné depuis un bare origin (1 commit)."""
+    apps = tmp_path / "APPS"
+    app = apps / "wstest"
+    app.mkdir(parents=True)
+    (app / "docker-compose.yml").write_text("services: {}\n")
+    (app / ".env").write_text("API_PORT=9000\nFRONTEND_PORT=4200\n")
+    _git(app, "init", "-q", "-b", "main")
+    _git(app, "config", "user.email", "test@example.com")
+    _git(app, "config", "user.name", "test")
+    (app / "f.txt").write_text("v1\n")
+    _git(app, "add", "-A")
+    _git(app, "commit", "-qm", "v1")
+    origin = apps / "origin.git"
+    _subprocess_module.run(["git", "clone", "-q", "--bare", str(app), str(origin)],
+                           capture_output=True, timeout=15)
+    _git(app, "remote", "add", "origin", str(origin))
+    _git(app, "fetch", "-q", "origin")
+    _git(app, "branch", "--set-upstream-to=origin/main", "main")
+    return app
+
+
+def _ws_setup(git_app: Path, monkeypatch):
+    """Prépare .workshop.env + patche hub_state.APPS_DIR vers le tmp_path."""
+    (git_app / ".workshop.env").write_text(
+        "APP_SLUG=wstest-ws\nAPI_PORT=10000\nFRONTEND_PORT=5200\n"
+        "FRONTEND_HTTPS_PORT=5201\nWS_REF=main\nWS_COMMIT="
+        + _git(git_app, "rev-parse", "HEAD").stdout.strip() + "\n"
+    )
+    monkeypatch.setattr(actions_mod.hub_state, "APPS_DIR", git_app.parent)
+    monkeypatch.setattr(actions_mod.hub_state, "check_docker", lambda: True)
+
+
+# ── C2 : _remove_workshop — anti-zombie + purge registre best-effort ──
+
+from hubctl_cli.actions import _remove_workshop
+
+
+class TestRemoveWorkshopPurge:
+    """Suppression d'atelier : purge registre (best-effort, JAMAIS bloquante).
+
+    Ordre : down -v → garde anti-zombie → unlink .workshop.env → purge fiche
+    Hub. Un verdict de purge non-200 dégrade en WARNING avec les deux remèdes
+    (purge auto à la prochaine création / suppression via UI Hub) mais la
+    suppression locale reste un succès (l'atelier est déjà détruit).
+    """
+
+    def test_remove_purges_registry_on_success(self, git_app, monkeypatch):
+        _ws_setup(git_app, monkeypatch)
+        purge_calls = []
+        monkeypatch.setattr(
+            actions_mod, "_ws_purge_registry",
+            lambda ws, console=None: purge_calls.append(ws) or (True, "ok"))
+        monkeypatch.setattr(actions_mod, "_ws_container_ids", lambda ws: [])
+        with patch.object(actions_mod.utils, "run_shell", return_value=0) as rs:
+            assert _remove_workshop(None, "wstest") is True
+        # purge appelée avec le ws_slug du projet compose
+        assert purge_calls == ["wstest-ws"]
+        # unlink fait : plus de .workshop.env
+        assert not (git_app / ".workshop.env").exists()
+        # le down -v est bien passé avant
+        downs = [c.args[0] for c in rs.call_args_list
+                 if c.args and c.args[0][:2] == ["docker", "compose"] and "down" in c.args[0]]
+        assert downs and all("-v" in d for d in downs)
+
+    def test_remove_warns_but_succeeds_when_hub_unreachable(self, git_app, monkeypatch):
+        from rich.console import Console
+        _ws_setup(git_app, monkeypatch)
+        monkeypatch.setattr(
+            actions_mod, "_ws_purge_registry",
+            lambda ws, console=None: (False, "injoignable"))
+        monkeypatch.setattr(actions_mod, "_ws_container_ids", lambda ws: [])
+        con = Console(record=True, width=140)
+        with patch.object(actions_mod.utils, "run_shell", return_value=0):
+            assert _remove_workshop(con, "wstest") is True
+        # WARNING avec le remède « prochaine création » (design §0)
+        assert "prochaine création" in con.export_text()
+        # unlink fait malgré tout : la purge ne fait JAMAIS échouer
+        assert not (git_app / ".workshop.env").exists()
+
+    def test_remove_refuses_unlink_when_containers_remain(self, git_app, monkeypatch):
+        """Anti-zombie : conteneurs subsistants après down -v + stop → PAS
+        d'unlink (le marqueur reste la vérité : l'atelier reste gérable),
+        purge jamais appelée, retour False."""
+        _ws_setup(git_app, monkeypatch)
+        purge_calls = []
+        monkeypatch.setattr(
+            actions_mod, "_ws_purge_registry",
+            lambda ws, console=None: purge_calls.append(ws) or (True, "ok"))
+        monkeypatch.setattr(actions_mod, "_ws_container_ids", lambda ws: ["abc123"])
+        with patch.object(actions_mod.utils, "run_shell", return_value=0) as rs:
+            assert _remove_workshop(None, "wstest") is False
+        # unlink NON exécuté
+        assert (git_app / ".workshop.env").exists()
+        # tentative de stop UNIQUEMENT (pas d'unlink → pas de purge)
+        stops = [c.args[0] for c in rs.call_args_list
+                 if c.args and c.args[0][:2] == ["docker", "stop"]]
+        assert stops == [["docker", "stop", "abc123"]]
+        assert purge_calls == []
+
+    def test_remove_zombie_filter_uses_compose_label(self, git_app, monkeypatch):
+        """Détection zombie par LABEL compose — JAMAIS ``--filter name=``
+        (match sous-chaîne : un projet frère contenant le slug en sous-chaîne
+        bloquerait la suppression à tort)."""
+        _ws_setup(git_app, monkeypatch)
+        monkeypatch.setattr(
+            actions_mod, "_ws_purge_registry", lambda ws, console=None: (True, "ok"))
+        cmds = []
+
+        def fake_run(cmd, *a, **k):
+            cmds.append(list(cmd))
+            return mock.Mock(returncode=0, stdout="")
+
+        monkeypatch.setattr(actions_mod.subprocess, "run", fake_run)
+        with patch.object(actions_mod.utils, "run_shell", return_value=0):
+            assert _remove_workshop(None, "wstest") is True
+        detections = [c for c in cmds if c[:2] == ["docker", "ps"]]
+        assert detections, "aucune détection de conteneurs restants"
+        for c in detections:
+            assert "label=com.docker.compose.project=wstest-ws" in c
+            assert "-a" in c  # y compris les conteneurs arrêtés
+            assert not ("--filter" in c and any(x.startswith("name=") for x in c)), c
