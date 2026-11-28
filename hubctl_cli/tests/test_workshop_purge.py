@@ -15,6 +15,9 @@ Contrat :
 - anti-zombie : ``.workshop.env`` n'est unlinké que si plus AUCUN conteneur
   du projet compose (détection par LABEL ``com.docker.compose.project``,
   jamais ``--filter name=`` : match sous-chaîne, faux positifs) ;
+- volumes externes : purge best-effort des volumes docker préfixés
+  ``{ws_slug}-`` (clone DB, volumes nommés) à la suppression — JAMAIS
+  bloquante, préfixe exact, dry-run sans effet de bord ;
 - ship : échec explicite si le cleanup atelier échoue (déploiement ✓ ≠
   cleanup ✗ — jamais de « ✓ Atelier supprimé » trompeur).
 """
@@ -354,3 +357,118 @@ class TestShipCleanupFailure:
         assert "✓ Atelier « wstest-ws » supprimé" not in text
         # le marqueur reste la vérité (remove a refusé l'unlink)
         assert (git_app / ".workshop.env").exists()
+
+
+# ── C5 : _ws_remove_leftover_volumes — purge des volumes externes {ws_slug}-* ──
+
+from hubctl_cli.actions import _ws_remove_leftover_volumes
+
+
+def _volume_docker(volumes: list[str], rm_failures: set[str] | None = None):
+    """subprocess.run simulé : ``docker volume ls``/``rm`` pilotés par ``volumes``.
+
+    Retourne (fake_run, rm_ok, rm_cmds) — rm_ok = noms effectivement
+    supprimés, rm_cmds = toutes commandes ``docker volume rm`` émises.
+    """
+    rm_ok: list[str] = []
+    rm_cmds: list[list[str]] = []
+    rm_failures = rm_failures or set()
+
+    def fake_run(cmd, *args, **kwargs):
+        cmd = list(cmd)
+        if cmd[:3] == ["docker", "volume", "ls"]:
+            return mock.Mock(returncode=0, stdout="\n".join(volumes))
+        if cmd[:3] == ["docker", "volume", "rm"]:
+            rm_cmds.append(cmd)
+            name = cmd[3]
+            if name in rm_failures:
+                return mock.Mock(returncode=1, stdout="", stderr="Error response from daemon")
+            rm_ok.append(name)
+            return mock.Mock(returncode=0, stdout=name)
+        return mock.Mock(returncode=0, stdout="")
+
+    return fake_run, rm_ok, rm_cmds
+
+
+class TestWsVolumeCleanup:
+    """``down -v`` ne détruit que les volumes déclarés dans le compose : les
+    volumes EXTERNES créés par hubctl (clone DB ``docker volume create
+    {ws_slug}-postgres-data``, cf. ``_create_workshop``) et les volumes nommés
+    explicitement subsistent et s'accumulent à chaque cycle atelier (observé
+    en E2E le 28/11 : volume postgres résiduel après suppression).
+
+    Contrat : best-effort (un échec docker ne fait JAMAIS échouer la
+    suppression) ; sélection par PRÉFIXE EXACT ``{ws_slug}-`` — jamais une
+    sous-chaîne ni ``--filter name=`` seul (match sous-chaîne, faux positifs,
+    même famille que le zombie §2) ; dry-run sans effet de bord.
+    """
+
+    def test_volumes_prefixed_removed(self, monkeypatch):
+        """Seuls les volumes préfixés ``{ws}-`` sont supprimés ; un volume
+        non préfixé (sous-chaîne du slug incluse) n'est JAMAIS touché."""
+        fake_run, rm_ok, rm_cmds = _volume_docker(
+            ["wstest-ws-postgres-data", "wstest-ws-uploads-data", "autre-postgres-data"])
+        monkeypatch.setattr(actions_mod.subprocess, "run", fake_run)
+        removed = _ws_remove_leftover_volumes("wstest-ws")
+        # liste retournée exacte : les deux préfixés, ordre du ls
+        assert removed == ["wstest-ws-postgres-data", "wstest-ws-uploads-data"]
+        # et seuls eux ont fait l'objet d'un rm
+        assert rm_ok == ["wstest-ws-postgres-data", "wstest-ws-uploads-data"]
+        assert all("autre-postgres-data" not in c for c in rm_cmds)
+
+    def test_volumes_failure_is_best_effort(self, git_app, monkeypatch):
+        """rm en échec sur le 1er volume → WARNING mais le 2e supprimé quand
+        même, unlink et purge poursuivis, ``_remove_workshop`` retourne True
+        (JAMAIS bloquant)."""
+        from rich.console import Console
+        _ws_setup(git_app, monkeypatch)
+        con = Console(record=True, width=140)
+        # le helper (signature sans console) logue sur le _console du module
+        monkeypatch.setattr(actions_mod, "_console", con)
+        monkeypatch.setattr(
+            actions_mod, "_ws_purge_registry", lambda ws, console=None: (True, "ok"))
+        monkeypatch.setattr(actions_mod, "_ws_container_ids", lambda ws: [])
+        fake_run, rm_ok, _ = _volume_docker(
+            ["wstest-ws-postgres-data", "wstest-ws-uploads-data"],
+            rm_failures={"wstest-ws-postgres-data"})
+        monkeypatch.setattr(actions_mod.subprocess, "run", fake_run)
+        with patch.object(actions_mod.utils, "run_shell", return_value=0):
+            assert _remove_workshop(None, "wstest") is True
+        text = con.export_text()
+        # WARNING nommant le volume en échec + le 🧹 pour celui supprimé
+        assert "⚠" in text and "wstest-ws-postgres-data" in text
+        assert "🧹 Volumes atelier supprimés : wstest-ws-uploads-data" in text
+        # le 2e supprimé quand même, suppression jamais bloquée
+        assert rm_ok == ["wstest-ws-uploads-data"]
+        assert not (git_app / ".workshop.env").exists()
+
+    def test_volumes_dry_run_skips(self, monkeypatch):
+        """dry_run=True : aucun ``docker volume rm`` — parité dry-run sans
+        effet de bord."""
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            cmds.append(list(cmd))
+            return mock.Mock(returncode=0, stdout="wstest-ws-postgres-data\n")
+
+        monkeypatch.setattr(actions_mod.subprocess, "run", fake_run)
+        assert _ws_remove_leftover_volumes("wstest-ws", dry_run=True) == []
+        assert not any(c[:3] == ["docker", "volume", "rm"] for c in cmds)
+
+    def test_volumes_none_present_is_silent(self, git_app, monkeypatch):
+        """Aucun volume préfixé → aucune ligne de log volumes, aucun rm."""
+        from rich.console import Console
+        _ws_setup(git_app, monkeypatch)
+        con = Console(record=True, width=140)
+        monkeypatch.setattr(actions_mod, "_console", con)
+        monkeypatch.setattr(
+            actions_mod, "_ws_purge_registry", lambda ws, console=None: (True, "ok"))
+        monkeypatch.setattr(actions_mod, "_ws_container_ids", lambda ws: [])
+        fake_run, rm_ok, _ = _volume_docker(["autre-postgres-data", "hub_base_postgres_data"])
+        monkeypatch.setattr(actions_mod.subprocess, "run", fake_run)
+        with patch.object(actions_mod.utils, "run_shell", return_value=0):
+            assert _remove_workshop(None, "wstest") is True
+        text = con.export_text()
+        assert "Volumes atelier supprimés" not in text
+        assert "⚠" not in text
+        assert rm_ok == []

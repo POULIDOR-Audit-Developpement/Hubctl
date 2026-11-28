@@ -4828,10 +4828,64 @@ def _ws_container_ids(ws_slug: str) -> list[str] | None:
     return [line.strip() for line in r.stdout.splitlines() if line.strip()]
 
 
+def _ws_remove_leftover_volumes(ws_slug: str, *, dry_run: bool = False) -> list[str]:
+    """Supprime les volumes docker EXTERNES préfixés ``{ws_slug}-`` (best-effort).
+
+    ``down -v`` ne détruit que les volumes déclarés dans le compose : les
+    volumes externes créés par hubctl (clone DB ``docker volume create
+    {ws_slug}-postgres-data``, cf. ``_create_workshop``) et les volumes nommés
+    explicitement subsistent et s'accumulent à chaque cycle atelier. Sélection
+    par PRÉFIXE EXACT ``name.startswith(ws_slug + "-")`` — jamais une
+    sous-chaîne ni ``--filter name=`` seul (match sous-chaîne : un projet
+    frère contenant le slug en sous-chaîne serait détruit à tort, même
+    famille de faux positifs que la détection zombie).
+
+    Best-effort : tout échec docker (rc≠0, timeout, docker absent) n'échoue
+    JAMAIS — retourne les noms effectivement supprimés. Un ``rm`` en échec
+    est signalé en WARNING via ``_console`` (la signature n'expose pas de
+    console) mais la boucle se poursuit sur les volumes suivants.
+
+    ``dry_run=True`` : aucun effet de bord, retourne [] (parité dry-run).
+    """
+    if dry_run:
+        return []
+    try:
+        r = subprocess.run(
+            ["docker", "volume", "ls", "--format", "{{.Name}}"],
+            capture_output=True, text=True, timeout=10)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return []
+    if r.returncode != 0:
+        return []
+    names = [line.strip() for line in r.stdout.splitlines()
+             if line.strip() and line.strip().startswith(ws_slug + "-")]
+    removed: list[str] = []
+    failed: list[str] = []
+    for name in names:
+        try:
+            rr = subprocess.run(
+                ["docker", "volume", "rm", name],
+                capture_output=True, text=True, timeout=30)
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            failed.append(name)
+            continue
+        if rr.returncode == 0:
+            removed.append(name)
+        else:
+            failed.append(name)
+    if failed:
+        _console.print(
+            f"[yellow]⚠ Volumes atelier non supprimés (docker en échec) : "
+            f"{', '.join(failed)} — best-effort, la suppression de l'atelier "
+            "continue.[/yellow]")
+    return removed
+
+
 def _remove_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
     """Supprime un atelier : ``down -v`` + garde anti-zombie + suppression
-    ``.workshop.env`` + purge de la fiche Hub (best-effort — design
-    « cycle atelier sans fantôme » 2026-11-28).
+    ``.workshop.env`` + purge des volumes externes ``{ws_slug}-*`` + purge de
+    la fiche Hub (best-effort — design « cycle atelier sans fantôme »
+    2026-11-28).
 
     Garde anti-zombie : l'unlink n'a lieu que si plus AUCUN conteneur du
     projet compose ne subsiste (détection par label compose, cf.
@@ -4839,9 +4893,10 @@ def _remove_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
     marqueur ``.workshop.env`` reste la vérité : un atelier à moitié détruit
     reste gérable (start/stop/remove), jamais orphelin.
 
-    La purge registre est best-effort et ne fait JAMAIS échouer la
-    suppression (l'atelier est déjà détruit à ce stade) ; la garde
-    anti-zombie, elle, peut faire échouer — c'est voulu.
+    La purge des volumes externes (clone DB, volumes nommés) et la purge
+    registre sont best-effort et ne font JAMAIS échouer la suppression
+    (l'atelier est déjà détruit à ce stade) ; la garde anti-zombie, elle,
+    peut faire échouer — c'est voulu.
     """
     con = console or _console
     ws_slug = _ws_project(app_slug)
@@ -4883,6 +4938,14 @@ def _remove_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
 
         # Atelier intégralement détruit côté docker → unlink du marqueur
         env_path.unlink(missing_ok=True)
+
+        # ── Volumes externes préfixés {ws_slug}- — best-effort, JAMAIS bloquant ──
+        # down -v ne détruit que les volumes du compose : le clone DB (volume
+        # externe) et les volumes nommés explicitement s'accumuleraient sinon
+        # (observé en E2E le 28/11 : volume postgres résiduel après suppression).
+        removed_vols = _ws_remove_leftover_volumes(ws_slug)
+        if removed_vols:
+            con.print(f"🧹 Volumes atelier supprimés : {', '.join(removed_vols)}")
 
         # ── Purge de la fiche Hub — best-effort, JAMAIS bloquant ──
         # Un verdict non-200 (Hub injoignable / ancien / whitelist IP) laisse
