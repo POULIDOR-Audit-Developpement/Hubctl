@@ -218,6 +218,15 @@ from hubctl_cli.actions import _create_workshop
 
 _real_subprocess_run = _subprocess_module.run
 
+_real_run_shell = actions_mod.utils.run_shell
+
+
+def _docker_ok(cmd, **kwargs):
+    """run_shell side-effect : docker simulé OK, git réellement exécuté."""
+    if cmd[:1] == ["docker"]:
+        return 0
+    return _real_run_shell(cmd, **kwargs)
+
 
 def _sub_docker_ok(cmd, *args, **kwargs):
     """subprocess.run side-effect : docker simulé (aucun volume réel), git réel."""
@@ -308,9 +317,40 @@ class TestCreateWorkshopPurgeFailHard:
         monkeypatch.setattr(
             actions_mod, "_ws_purge_registry",
             lambda ws, console=None: purge_calls.append(ws) or (True, "ok"))
-        with patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
+        with patch.object(actions_mod.utils, "run_shell", return_value=0), \
              patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=set()):
             assert _create_workshop(None, "wstest", dry_run=True) is True
         assert purge_calls == []
+
+
+# ── C4 : _ship_workshop — échec explicite si cleanup atelier échoué ──
+
+from hubctl_cli.actions import _ship_workshop
+
+
+class TestShipCleanupFailure:
+    """Déploiement prod réussi ≠ cleanup atelier réussi : jamais un
+    « ✓ Atelier supprimé » trompeur (anti-goal « suppression silencieusement
+    partielle »). ``--close-all`` compte déjà les False — inchangé.
+    """
+
+    def test_ship_fails_explicitly_when_remove_fails(self, git_app, monkeypatch):
+        from rich.console import Console
+        _ws_setup(git_app, monkeypatch)
+        con = Console(record=True, width=140)
+        with patch.object(actions_mod.utils, "run_shell", side_effect=_docker_ok), \
+             patch.object(actions_mod, "app_make", return_value=0), \
+             patch.object(actions_mod, "_health_check", return_value=True), \
+             patch.object(actions_mod, "_remove_workshop", return_value=False) as rw:
+            assert _ship_workshop(con, "wstest") is False
+        rw.assert_called_once()
+        text = con.export_text()
+        assert "déployée" in text  # bilan : prod déployée ✓
+        assert "suppression d'atelier incomplète" in text
+        assert "atelier conservé pour diagnostic" in text
+        # jamais le succès trompeur
+        assert "✓ Atelier « wstest-ws » supprimé" not in text
+        # le marqueur reste la vérité (remove a refusé l'unlink)
+        assert (git_app / ".workshop.env").exists()

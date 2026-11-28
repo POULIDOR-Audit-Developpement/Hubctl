@@ -4500,14 +4500,23 @@ def _ship_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
             return _ship_rollback(con, app_slug, prev_branch, prev_commit,
                                   reason="Health prod échoué", dry_run=dry_run)
 
-        # 7. CLEANUP atelier (down -v + .workshop.env — seul usage légitime de -v)
+        # 7. CLEANUP atelier (down -v + garde anti-zombie + purge registre —
+        #    seul usage légitime de -v)
         con.print(f"[bold]→ Suppression de l'atelier « {ws_slug} » (ports + disque libérés)…[/bold]")
-        _remove_workshop(con, app_slug, dry_run=dry_run)
+        removed = _remove_workshop(con, app_slug, dry_run=dry_run)
 
-        # 8. BILAN
+        # 8. BILAN — déploiement prod réussi ≠ cleanup réussi : jamais un
+        #    « ✓ Atelier supprimé » trompeur (anti-goal « suppression
+        #    silencieusement partielle », design §5).
         version_file = app_dir / "VERSION"
         new_version = version_file.read_text().strip() if version_file.exists() else "?"
         con.print(f"[green]✓ Prod « {app_slug} » déployée : {prev_version} → {new_version} (main @ {ws_commit[:8]}).[/green]")
+        if not removed:
+            con.print("[red]✗ suppression d'atelier incomplète — atelier conservé pour "
+                      "diagnostic.[/red]")
+            con.print("[dim]  Diagnostiquez le blocage (docker ps -a) puis relancez la "
+                      "suppression ; `--close-all` compte déjà les échecs.[/dim]")
+            return False
         con.print(f"[green]✓ Atelier « {ws_slug} » supprimé.[/green]")
         return True
     except KeyboardInterrupt:
