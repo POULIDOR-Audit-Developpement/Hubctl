@@ -23,6 +23,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from hubctl_cli import hub_state, utils, env_manager, socle
+from hubctl_cli import repair_engine
 from hubctl_cli.docker_pools import docker0_gateway, network_prune
 from hubctl_cli import park_checks
 
@@ -3620,6 +3621,90 @@ def action_doctor(console=None, *, fix: bool = False, assume_yes: bool = False,
     con.print(f"[red]✗ {len(problems)} problème(s) — lancez `hubctl doctor --fix` "
               "ou appliquez les remèdes ci-dessus[/red]")
     return 1
+
+
+def action_repair(console=None, *, assume_yes: bool = False,
+                  parc_root: Path | None = None,
+                  apps: list[str] | None = None,
+                  dry_run: bool = False) -> int:
+    """Auto-réparation one-shot du parc (plan auto-repair, Task 3).
+
+    Checks doctor → les remèdes **auto-safe** sont appliqués et journalisés
+    par ``repair_engine.run_repair`` (pull fast-forward des apps propres,
+    branches mergées d'HUB_base, submodules/méta en déploiement) ; le reste
+    est rapporté sans être touché : ``⚠`` pending (needs-approval, remède
+    textuel pour un humain) et ``ℹ`` manual/différé. ``--dry-run`` (option
+    globale, passée par le dispatch) : tout est différé, rien n'est appliqué,
+    l'état disque n'est pas modifié.
+
+    Retour : 0 = sain ou réparé sans pending ; 1 = pending ou échec du cycle
+    (lock occupé compris). Apps par défaut : clones détectés sous
+    ``<parc>/APPS`` (même motif que ``action_doctor``).
+    """
+    con = console or _console
+    root = Path(parc_root) if parc_root else hub_state.PARC_ROOT
+    if apps is None:
+        apps_dir = root / "APPS"
+        apps = sorted(
+            p.name for p in apps_dir.iterdir()
+            if p.is_dir() and (p / ".git").exists()
+        ) if apps_dir.is_dir() else []
+
+    summary = repair_engine.run_repair(root, assume_yes=assume_yes,
+                                       apps=apps, dry_run=dry_run)
+    state = summary.get("state")
+
+    if state == "busy":
+        con.print("[red]✗ une autre réparation est en cours (lock occupé) — "
+                  "pas de nouvelle tentative[/red]")
+        return 1
+    if state == "failed":
+        con.print(f"[red]✗ cycle de réparation en échec : "
+                  f"{summary.get('error', 'erreur inconnue')}[/red]")
+        return 1
+
+    if dry_run:
+        con.print("[bold]--dry-run : rien n'est appliqué, état non modifié[/bold]")
+
+    for r in summary.get("results", []):
+        target = r.get("app") or r.get("kind") or "?"
+        if r["status"] == "applied":
+            con.print(f"[green]✓ {escape(target)} — appliqué : "
+                      f"{escape(r.get('reason') or '')}[/green]")
+        elif r["status"] == "deferred":
+            con.print(f"[cyan]ℹ {escape(target)} — différé : "
+                      f"{escape(r.get('reason') or '')}[/cyan]")
+        else:
+            con.print(f"[red]✗ {escape(target)} — échec : "
+                      f"{escape(r.get('reason') or '')}[/red]")
+
+    for p in summary.get("pending", []):
+        line = (f"[yellow]⚠ {escape(p['check'])} — "
+                f"{escape(p['detail'])}[/yellow]")
+        if p.get("remedy"):
+            line += (f"\n    [yellow]remède (validation humaine) : "
+                     f"{escape(p['remedy'])}[/yellow]")
+        con.print(line)
+
+    for m in summary.get("manual", []):
+        con.print(f"[cyan]ℹ {escape(m['check'])} — {escape(m['detail'])}[/cyan]")
+
+    counters = summary.get("counters", {})
+    con.print(f"[bold]{counters.get('applied', 0)} réparé(s), "
+              f"{counters.get('pending', 0)} en attente de validation, "
+              f"{counters.get('deferred', 0) + counters.get('manual', 0)} "
+              "informatif(s)/différé(s)[/bold]")
+
+    if dry_run:
+        con.print("[green]✓ simulation terminée[/green]")
+        return 0
+    if counters.get("pending"):
+        con.print("[yellow]⚠ des remèdes attendent une validation humaine — "
+                  "`hubctl doctor` pour le détail, /repair/apply côté Hub "
+                  "pour appliquer un remède[/yellow]")
+        return 1
+    con.print("[green]✓ parc sain ou réparé, rien en attente[/green]")
+    return 0
 
 
 # ── Workshop (ateliers Docker Compose -p) ──

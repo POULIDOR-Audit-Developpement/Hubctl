@@ -13,7 +13,7 @@ from hubctl_cli import actions, animation, atelier_serve, menu, update_serve
 from hubctl_cli.actions import (
     action_start_all, action_stop_all, action_restart, action_update_all, action_update,
     action_atelier, action_atelier_close_all, action_bootstrap, action_vpn,
-    action_doctor, action_app_install, action_app_remove,
+    action_doctor, action_repair, action_app_install, action_app_remove,
 )
 from hubctl_cli.canvas import Canvas
 from hubctl_cli.coffre import Vault
@@ -83,6 +83,15 @@ def build_parser() -> argparse.ArgumentParser:
                                help="Appliquer les remèdes sûrs (réalignement HUB_base, "
                                     "branches mergées)")
     doctor_parser.add_argument("--yes", dest="doctor_yes", action="store_true",
+                               help="Appliquer sans confirmation interactive")
+
+    # repair — auto-réparation one-shot du parc (bloc cloné de doctor)
+    repair_parser = sub.add_parser(
+        "repair",
+        help="Auto-reparation du parc : applique les remedes sures du doctor "
+             "(pull fast-forward des apps propres, branches mergees, "
+             "submodules en deploiement), journalise le reste en attente")
+    repair_parser.add_argument("--yes", dest="repair_yes", action="store_true",
                                help="Appliquer sans confirmation interactive")
 
     # atelier
@@ -535,6 +544,16 @@ def _run(args) -> int:
                                  assume_yes=args.doctor_yes)
         except Exception as e:
             print(f"❌ doctor a échoué : {e}")
+            return 1
+
+    if args.command == "repair":
+        from rich.console import Console as RichConsole
+        console = RichConsole()
+        try:
+            return action_repair(console=console, assume_yes=args.repair_yes,
+                                 dry_run=global_dry_run)
+        except Exception as e:
+            print(f"❌ repair a échoué : {e}")
             return 1
 
     if args.command == "atelier":
