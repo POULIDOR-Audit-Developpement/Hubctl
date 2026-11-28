@@ -3664,6 +3664,72 @@ def action_doctor(console=None, *, fix: bool = False, assume_yes: bool = False,
     return 1
 
 
+def action_uninstall(console=None, *, assume_yes: bool = False,
+                     force: bool = False, levels: list[str] | None = None,
+                     parc_root: Path | None = None,
+                     dry_run: bool = False) -> int:
+    """Désinstallation de la dette système de l'installation (plan
+    uninstall-clean, Task 2) : unités systemd, état ``~/.config/hubctl/``,
+    marker shell — par niveaux confirmés, JAMAIS les volumes/DB docker.
+
+    Affiche l'inventaire puis délègue à ``uninstall.run_uninstall`` (garde
+    conteneurs Hub actifs → refus sauf ``--force`` ; ``--yes`` court-circuite
+    les confirmations mais PAS les gardes ; ``--dry-run`` global : rien
+    n'est exécuté). Unités/état surchargeables par ``HUBCTL_UNITS_DIR`` /
+    ``HUBCTL_STATE_DIR``. Retour : 0 = fait / rien à faire / dry-run ;
+    1 = refus de garde ou échec d'exécution.
+    """
+    from hubctl_cli import uninstall as uninstall_mod
+
+    con = console or _console
+    root = Path(parc_root) if parc_root else hub_state.PARC_ROOT
+
+    inv = uninstall_mod.inventory()
+    con.print("[bold]Inventaire de la dette système hubctl :[/bold]")
+    con.print(f"  unités systemd : "
+              + (", ".join(inv["units"]) if inv["units"] else "aucune"))
+    state_txt = ("présent" if inv["state_dir_exists"] else "absent")
+    if inv["state_dir_exists"]:
+        state_txt += f" ({inv['state_files']} fichier(s))"
+    con.print(f"  état ~/.config/hubctl : {state_txt}")
+    con.print(f"  marker shell (~/.bashrc) : "
+              + ("présent" if inv["bashrc_marker"] else "absent"))
+    con.print(f"  ~/.config/poulidor : "
+              + ("présent" if inv["poulidor_dir"] else "absent"))
+    if dry_run:
+        con.print("[yellow]--dry-run : les commandes sont générées mais rien "
+                  "n'est exécuté.[/yellow]")
+
+    result = uninstall_mod.run_uninstall(root, levels=levels,
+                                         assume_yes=assume_yes, force=force,
+                                         dry_run=dry_run)
+    if "refused" in result:
+        con.print(f"[red]✗ Refusé : {result['refused']}[/red]")
+        return 1
+
+    failed = False
+    cancelled = False
+    for level in ("units", "state", "shell"):
+        if level not in result:
+            continue
+        entry = result[level]
+        if entry.get("failed"):
+            failed = True
+            icon = "[red]✗[/red]"
+        elif entry.get("cancelled"):
+            cancelled = True
+            icon = "[yellow]•[/yellow]"
+        else:
+            icon = "[green]✓[/green]" if entry["applied"] else "[yellow]•[/yellow]"
+        con.print(f"{icon} {level} : {entry['detail']}")
+        for cmd in entry["cmds"]:
+            con.print(f"    [dim]$ {' '.join(cmd)}[/dim]")
+    if dry_run:
+        con.print("[dim]dry-run terminé — relance sans --dry-run pour "
+                  "appliquer.[/dim]")
+    return 1 if (failed or cancelled) else 0
+
+
 def action_repair(console=None, *, assume_yes: bool = False,
                   parc_root: Path | None = None,
                   apps: list[str] | None = None,
