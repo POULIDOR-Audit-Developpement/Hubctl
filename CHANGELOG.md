@@ -1,3 +1,27 @@
+## [0.26.0] - 28 novembre 2026
+### 🗑️ Désinstallation propre : `hubctl uninstall` (fin de la dette système)
+
+- **Ajout : `hubctl uninstall [--yes] [--force] [--units|--state|--shell]`** — retire ce
+  que l'installation a déposé sur l'hôte, par niveaux confirmés :
+  * **unités** : `disable --now` + suppression des unités systemd `hubctl-*` (atelier,
+    update, repair service + timer) + `daemon-reload` — runner CI opt-in averti à part ;
+  * **état** : purge de `~/.config/hubctl/` (token atelier, état/logs update, journal
+    repair) ;
+  * **shell** : retrait du marker `~/.bashrc` + `~/.config/poulidor/parc.sh`
+    (chirurgie sur les 2 lignes du marker seulement).
+- **Garde-fous** : refus si conteneurs Hub actifs (sauf `--force`) — jamais de
+  désinstallation à chaud ; **jamais** les volumes docker (données), **jamais**
+  `/etc/docker/daemon.json` (avertissements manuels) ; exécution par commandes
+  structurées (aucune entrée utilisateur flowée vers le shell) ; idempotent.
+- **Codes de sortie structurés** : « annulé » et « échec » portent des flags
+  (`cancelled`/`failed`) — un script/CI sans TTY ni `--yes` reçoit **rc 1**, pas un
+  succès silencieux (aligné sur `app remove`).
+- Companion : `sudo ./install.sh --uninstall` (méta) orchestre la désinstallation
+  complète côté root + délégation hubctl.
+- Suite complète : **1057 passed, 7 skipped** ; review fraîche (2 Important codes de
+  sortie corrigés) ; smoke réel : refus live sur Hub en marche, `--force` idempotent.
+
+
 ## [0.25.0] - 28 novembre 2026
 ### 🛠️ Auto-réparation du parc : `hubctl repair`, timer 04:30, `/repair/*` sur l'agent update
 
