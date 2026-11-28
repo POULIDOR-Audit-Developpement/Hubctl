@@ -87,7 +87,7 @@
 - Modify: `hubctl_src/README.md` (ligne `uninstall` dans la table des commandes + avertissement volumes)
 
 - [ ] **Step 1: Suite complète** — `pytest hubctl_cli/tests -q` → PASS.
-- [ ] **Step 2: Smoke** — `HUBCTL_STATE_DIR=$(mktemp -d) HUBCTL_UNITS_DIR=$(mktemp -d) ./hubctl uninstall --yes` sur hôte factice → rapport « rien à faire », exit 0.
+- [ ] **Step 2: Smoke** — `HUBCTL_STATE_DIR=$(mktemp -d) HUBCTL_UNITS_DIR=$(mktemp -d) HOME=$(mktemp -d) ./hubctl uninstall --yes` sur hôte factice (HOME isolé : le vrai bashrc de l'hôte ne doit jamais être touché par un smoke) → rapport « rien à faire », exit 0.
 - [ ] **Step 3: Commit** — `git commit -m "docs(uninstall): commande + garde-fous"`
 
 ## Notes d'exécution
