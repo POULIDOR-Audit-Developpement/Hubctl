@@ -209,3 +209,108 @@ class TestRemoveWorkshopPurge:
             assert "label=com.docker.compose.project=wstest-ws" in c
             assert "-a" in c  # y compris les conteneurs arrêtés
             assert not ("--filter" in c and any(x.startswith("name=") for x in c)), c
+
+
+# ── C3 : _create_workshop — purge fail-hard du fantôme en tête ──
+
+from hubctl_cli.actions import _create_workshop
+
+
+_real_subprocess_run = _subprocess_module.run
+
+
+def _sub_docker_ok(cmd, *args, **kwargs):
+    """subprocess.run side-effect : docker simulé (aucun volume réel), git réel."""
+    if cmd[:1] == ["docker"]:
+        return mock.Mock(returncode=0)
+    return _real_subprocess_run(cmd, *args, **kwargs)
+
+
+class TestCreateWorkshopPurgeFailHard:
+    """Création d'atelier : purge idempotente du fantôme registre AVANT
+    l'allocation/up, verdicts fail-hard (design §0) — créer un atelier sans
+    registre propre reproduirait l'incident 401 (réinscription en boucle).
+    """
+
+    def _setup_create(self, git_app, monkeypatch):
+        monkeypatch.setattr(actions_mod.hub_state, "APPS_DIR", git_app.parent)
+        monkeypatch.setattr(actions_mod.hub_state, "check_docker", lambda: True)
+
+    def test_create_failhard_when_purge_injoignable(self, git_app, monkeypatch):
+        self._setup_create(git_app, monkeypatch)
+        monkeypatch.setattr(actions_mod, "_hub_api", lambda *a, **k: (0, None))
+        # downstream patché : en état rouge (purge absente) le chemin « succès »
+        # reste rapide et hermétique ; en état vert ce code est inatteint.
+        with patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]) as fp, \
+             patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
+             patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
+             patch.object(actions_mod, "_health_check", return_value=True), \
+             patch.object(actions_mod.subprocess, "run", side_effect=_sub_docker_ok):
+            assert _create_workshop(None, "wstest") is False
+        # AUCUN run_shell (compose/volume) après le refus : rien n'a démarré
+        rs.assert_not_called()
+        # l'allocation n'a pas non plus eu lieu (refus avant tout effet de bord)
+        fp.assert_not_called()
+        assert not (git_app / ".workshop.env").exists()
+
+    def test_create_failhard_403_message_whitelist(self, git_app, monkeypatch):
+        """403 = garde IP : le message doit nommer APP_WHITELIST_NETWORKS."""
+        from rich.console import Console
+        self._setup_create(git_app, monkeypatch)
+        monkeypatch.setattr(
+            actions_mod, "_hub_api", lambda *a, **k: (403, {"detail": "réseau Docker uniquement"}))
+        con = Console(record=True, width=140)
+        with patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
+             patch.object(actions_mod, "_health_check", return_value=True), \
+             patch.object(actions_mod.subprocess, "run", side_effect=_sub_docker_ok):
+            assert _create_workshop(con, "wstest") is False
+        assert "APP_WHITELIST_NETWORKS" in con.export_text()
+        rs.assert_not_called()
+
+    def test_create_failhard_404_message_hub_ancien(self, git_app, monkeypatch):
+        """404 = Hub sans l'endpoint (version skew) : refus + « mettre à jour »."""
+        from rich.console import Console
+        self._setup_create(git_app, monkeypatch)
+        monkeypatch.setattr(
+            actions_mod, "_hub_api", lambda *a, **k: (404, {"detail": "Not Found"}))
+        con = Console(record=True, width=140)
+        with patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
+             patch.object(actions_mod, "_health_check", return_value=True), \
+             patch.object(actions_mod.subprocess, "run", side_effect=_sub_docker_ok):
+            assert _create_workshop(con, "wstest") is False
+        text = con.export_text()
+        assert "mettre à jour" in text and "HUB_base" in text
+        rs.assert_not_called()
+
+    def test_create_ok_with_ghost_purged(self, git_app, monkeypatch):
+        """Fantôme purgé (200 deleted=true) → la création continue, log
+        « purge fantôme » affiché."""
+        from rich.console import Console
+        self._setup_create(git_app, monkeypatch)
+        monkeypatch.setattr(
+            actions_mod, "_hub_api", lambda *a, **k: (200, {"deleted": True}))
+        con = Console(record=True, width=140)
+        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+             patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
+             patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
+             patch.object(actions_mod.utils, "run_shell", return_value=0), \
+             patch.object(actions_mod, "_health_check", return_value=True), \
+             patch.object(actions_mod.subprocess, "run", side_effect=_sub_docker_ok):
+            assert _create_workshop(con, "wstest") is True
+        assert "purge fantôme" in con.export_text()
+        assert (git_app / ".workshop.env").exists()
+
+    def test_create_dry_run_ne_purge_pas(self, git_app, monkeypatch):
+        """--dry-run : aucun effet de bord — la purge (DELETE réel) est skipée."""
+        self._setup_create(git_app, monkeypatch)
+        purge_calls = []
+        monkeypatch.setattr(
+            actions_mod, "_ws_purge_registry",
+            lambda ws, console=None: purge_calls.append(ws) or (True, "ok"))
+        with patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+             patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
+             patch.object(actions_mod, "_ws_used_subnets", return_value=set()):
+            assert _create_workshop(None, "wstest", dry_run=True) is True
+        assert purge_calls == []

@@ -4562,6 +4562,32 @@ def _create_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
 
     con.print(f"[bold]→ Création de l'atelier « {ws_slug} »…[/bold]")
 
+    # ── Purge idempotente d'un éventuel fantôme registre — FAIL-HARD ──
+    # Un atelier recyclé doit TOUJOURS obtenir une inscription fraîche
+    # (credentials M2M neufs) : la fiche {slug}-ws au registre est purgée
+    # AVANT tout allocation/up. Tout verdict non-ok refuse la création
+    # (même philosophie que l'allocation subnet fail-hard) : créer sans
+    # registre propre reproduirait l'incident du 28/11/2026 (réinscription
+    # 401 en boucle, flood d'audit). Dry-run : aucun effet de bord (pas de
+    # DELETE réel), le garde s'appliquera à la création effective.
+    if not dry_run:
+        purged, verdict = _ws_purge_registry(ws_slug, console=con)
+        if not purged:
+            if verdict == "403-whitelist":
+                con.print(f"[red]✗ Purge du fantôme registre « {ws_slug} » refusée (403) : "
+                          "la whitelist Hub (APP_WHITELIST_NETWORKS) ne couvre pas "
+                          "l'appel hubctl depuis l'hôte.[/red]")
+            elif verdict == "404-hub-ancien":
+                con.print(f"[red]✗ Hub trop ancien : endpoint de purge absent, mettre à "
+                          "jour HUB_base.[/red]")
+            else:
+                con.print(f"[red]✗ Hub injoignable — purge du fantôme registre "
+                          f"« {ws_slug} » impossible ({verdict}).[/red]")
+            con.print("[dim]  Création annulée : un atelier n'est créé que sur un registre "
+                      "propre (sinon : inscription fantôme, réinscription 401 en "
+                      "boucle).[/dim]")
+            return False
+
     try:
         # 1. Allouer des ports libres pour l'atelier
         prod_env = env_manager.read_env(app_dir / ".env")

@@ -855,7 +855,8 @@ class TestCreateWorkshopTracing:
         (git_app / "VERSION").write_text("0.2.0\n")
         # _find_free_subnet/_ws_used_subnets patchés : herméticité (pas de
         # docker network ls réel ni lecture du parc)
-        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+        with patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")), \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
              patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
@@ -885,7 +886,8 @@ class TestCreateWorkshopTracing:
         # chemin « pas un repo git ».
         # _find_free_subnet/_ws_used_subnets patchés : herméticité (get_apps
         # sinon lirait le parc réel de la machine).
-        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+        with patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")), \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
              patch.object(actions_mod.utils, "run_shell", return_value=0), \
@@ -904,7 +906,8 @@ class TestCreateWorkshopTracing:
         """
         monkeypatch.setattr(actions_mod.hub_state, "APPS_DIR", git_app.parent)
         monkeypatch.setattr(actions_mod.hub_state, "check_docker", lambda: True)
-        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+        with patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")), \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_find_free_subnet", return_value="10.210.9.0/24"), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
              patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
@@ -929,7 +932,8 @@ class TestCreateWorkshopTracing:
         """
         monkeypatch.setattr(actions_mod.hub_state, "APPS_DIR", git_app.parent)
         monkeypatch.setattr(actions_mod.hub_state, "check_docker", lambda: True)
-        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+        with patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")), \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_find_free_subnet", return_value=None), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
              patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
@@ -949,7 +953,8 @@ class TestCreateWorkshopTracing:
         """
         monkeypatch.setattr(actions_mod.hub_state, "APPS_DIR", git_app.parent)
         monkeypatch.setattr(actions_mod.hub_state, "check_docker", lambda: True)
-        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+        with patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")), \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=None), \
              patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
              patch.object(actions_mod, "_health_check", return_value=True), \
@@ -970,7 +975,8 @@ class TestCreateWorkshopTracing:
         monkeypatch.setattr(actions_mod.hub_state, "check_docker", lambda: True)
         # git_app fournit un compose « services: {} » sans APP_SUBNET
         con = Console(record=True, width=120)
-        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+        with patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")), \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
              patch.object(actions_mod.utils, "run_shell", return_value=0), \
@@ -988,7 +994,8 @@ class TestCreateWorkshopTracing:
             "networks:\n  app-network:\n    subnet: ${APP_SUBNET:?}\n"
         )
         con = Console(record=True, width=120)
-        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+        with patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")), \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
              patch.object(actions_mod.utils, "run_shell", return_value=0), \
@@ -1009,7 +1016,8 @@ class TestCreateWorkshopOverrides:
         monkeypatch.setattr(actions_mod.hub_state, "APPS_DIR", git_app.parent)
         monkeypatch.setattr(actions_mod.hub_state, "check_docker", lambda: True)
         monkeypatch.setenv("DATABASE_URL", "postgresql://secret")  # hôte non transmis
-        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+        with patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")), \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
              patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
@@ -1159,7 +1167,8 @@ class TestWorkshopHttpsE2E:
         _git(git_app, "commit", "-qm", "override https")
         monkeypatch.setattr(actions_mod.hub_state, "APPS_DIR", git_app.parent)
         monkeypatch.setattr(actions_mod.hub_state, "check_docker", lambda: True)
-        with patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
+        with patch.object(actions_mod, "_ws_purge_registry", return_value=(True, "ok")), \
+             patch.object(actions_mod, "_find_free_port", side_effect=[10000, 5200]), \
              patch.object(actions_mod, "_find_free_subnet", return_value="10.210.0.0/24"), \
              patch.object(actions_mod, "_ws_used_subnets", return_value=set()), \
              patch.object(actions_mod.utils, "run_shell", return_value=0) as rs, \
