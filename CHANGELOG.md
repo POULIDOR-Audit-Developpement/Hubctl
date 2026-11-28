@@ -1,6 +1,7 @@
 ## [0.27.1] - 28 novembre 2026
-### ⚡ Purge des volumes externes d'atelier — plus de résidus à la suppression
+### 🏭 Cycle atelier sans fantôme — purge registre, anti-zombie, volumes externes (hubctl 0.27.x)
 
+- **purge registre** : helper `_ws_purge_registry` (endpoint interne Hub `DELETE /api/apps/workshop-registry/{slug}-ws`, verdicts `ok`/`injoignable`/`403-whitelist`/`404-hub-ancien`/`http-<code>`, ne lève jamais) ; **suppression** : anti-zombie par label compose + unlink conditionnel + purge best-effort ; **création** : purge idempotente fail-hard du fantôme en tête ; **ship** : échec explicite si cleanup incomplet ; contexte : incident du 28/11 — atelier recyclé sur fiche fantôme → 401 de réinscription en boucle (une app du parc) ;
 - **Ajout : `_ws_remove_leftover_volumes(ws_slug, *, dry_run)`** — `down -v` ne
   détruit que les volumes déclarés dans le compose : les volumes **externes**
   créés par hubctl (clone DB `docker volume create {ws}-postgres-data`) et les
