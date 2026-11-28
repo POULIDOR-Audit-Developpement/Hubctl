@@ -473,6 +473,162 @@ def test_apply_finding_action_whitelist(tmp_path):
     assert "déjà appliqué" in again["reason"]
 
 
+# ── Minors review (plan 2026-11-28-minor-fixes, Task 1) ──────────────────────
+
+
+def test_categorize_fetch_ko_uses_shared_constant(tmp_path, monkeypatch):
+    """R1 : le wording « fetch origin impossible » vit dans UNE constante
+    partagée ``park_checks._DETAIL_FETCH_KO`` — producteur (``check_app_repo``)
+    et consommateur (catégorisation repair) la lisent : remplacer la
+    constante change les deux comportements (aucune chaîne recopiée)."""
+    from hubctl_cli import park_checks
+
+    assert park_checks._DETAIL_FETCH_KO == "fetch origin impossible"
+
+    parc = _make_parc(tmp_path)
+    app, _origin = _add_app(parc, tmp_path)
+    # remote cassé (chemin inexistant) → fetch en échec au check doctor
+    _git("remote", "set-url", "origin",
+         str(tmp_path / "origin_absent_inexistant"), cwd=app)
+
+    finding = check_app_repo(app)
+    assert finding.ok is False
+    assert finding.detail.startswith(park_checks._DETAIL_FETCH_KO), \
+        "le check produit son détail DEPUIS la constante"
+    plan = repair_engine.categorize([finding], parc)
+    assert plan["auto_safe"] == []
+    (entry,) = plan["needs_approval"]
+    assert entry["check"] == "app.monapp"
+
+    # la constante remplacée : producteur ET consommateur suivent — le même
+    # pipeline (check → catégorisation) reste cohérent sous le nouveau
+    # wording, preuve qu'ils lisent la MÊME constante et pas deux chaînes
+    monkeypatch.setattr(park_checks, "_DETAIL_FETCH_KO", "sonde wording fetch")
+    finding2 = check_app_repo(app)
+    assert finding2.detail.startswith("sonde wording fetch"), \
+        "le détail du check suit la constante"
+    plan2 = repair_engine.categorize([finding2], parc)
+    assert [e["check"] for e in plan2["needs_approval"]] == ["app.monapp"], \
+        "producteur et consommateur changent ENSEMBLE (une seule source)"
+
+    # et l'ANCIEN wording (chaîne copiée en dur côté moteur) n'est plus
+    # reconnu : la constante est bien l'unique clé de catégorisation
+    vieu_x = Finding(check="app.monapp", ok=False,
+                     detail="fetch origin impossible : erreur réseau")
+    plan_vieux = repair_engine.categorize([vieu_x], parc)
+    assert plan_vieux["needs_approval"] == [], \
+        "la catégorisation lit la constante, plus une chaîne copiée en dur"
+
+
+def test_categorize_app_branch_not_main_is_needs_approval(tmp_path):
+    """R2 : app épinglée sur une branche non-main (ancêtre d'origin/main),
+    checkout propre → needs_approval (« réalignement manuel »), JAMAIS un
+    fast-forward silencieux d'une branche épinglée ; sur ``main`` →
+    auto_safe (comportement existant, non régressé)."""
+    parc = _make_parc(tmp_path)
+    app, origin = _add_app(parc, tmp_path)
+    _commit(origin, "release.txt", "v2")  # origin avance, HEAD local ancêtre
+    _git("checkout", "-b", "hotfix-ancien", cwd=app)
+
+    finding = check_app_repo(app)
+    assert finding.ok is False
+    assert "retard" in finding.detail, \
+        "précondition : ancêtre d'origin/main (pas « divergent »)"
+
+    plan = repair_engine.categorize([finding], parc)
+    assert plan["auto_safe"] == [], \
+        "branche épinglée non main : jamais auto_safe"
+    (entry,) = plan["needs_approval"]
+    assert entry["id"] == f"{finding.check}:{finding.detail[:64]}"
+    assert "branche courante non main" in entry["detail"]
+    assert "réalignement manuel" in entry["detail"]
+
+    # non-régression : même app revenue sur main → auto_safe pull_ff_only
+    _git("checkout", "main", cwd=app)
+    plan_main = repair_engine.categorize([check_app_repo(app)], parc)
+    assert plan_main["needs_approval"] == []
+    (action,) = plan_main["auto_safe"]
+    assert action["kind"] == "pull_ff_only"
+    assert action["app"] == "monapp"
+
+
+def test_cycle_stale_constant_imported():
+    """R3 : la garde d'obsolescence d'un cycle ``running`` importe la
+    constante de update_serve (une seule source de vérité, jamais deux
+    valeurs qui divergent silencieusement)."""
+    from hubctl_cli import update_serve
+
+    assert repair_engine._CYCLE_STALE_AFTER is update_serve._JOB_STALE_AFTER
+
+
+def test_history_rotates_when_large(tmp_path):
+    """R5 : un ``history.jsonl`` > 1 Mo est renommé ``history.jsonl.1``
+    avant le prochain append — le journal repart propre, l'historique est
+    conservé (rotation, jamais troncature)."""
+    parc = _make_parc(tmp_path)
+    app, origin = _add_app(parc, tmp_path)
+    _commit(origin, "release.txt", "v2")
+    sd = _state_dir(tmp_path)
+    rdir = sd / "repair"
+    rdir.mkdir(parents=True)
+    vieux_journal = "x" * 1_000_001  # > 1_000_000 octets
+    (rdir / "history.jsonl").write_text(vieux_journal, encoding="utf-8")
+
+    result = repair_engine.run_repair(parc, state_dir=sd)
+    assert result["state"] == "success"
+
+    rotated = rdir / "history.jsonl.1"
+    assert rotated.is_file(), "le journal trop gros a été renommé .1"
+    assert rotated.read_text(encoding="utf-8") == vieux_journal, \
+        "rotation = renommage, l'historique est intact"
+    fresh = [line for line in (rdir / "history.jsonl")
+             .read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert fresh, "le nouveau journal démarre avec le cycle courant"
+    assert all({"at", "type"} <= set(json.loads(line)) for line in fresh)
+    assert sum(1 for line in fresh
+               if json.loads(line)["type"] == "cycle") == 1
+
+
+def test_daemon_merge_does_not_clobber_fresher_disk_state(tmp_path):
+    """R4a : le worker daemon fusionne ``log_path``/``tail`` dans
+    ``repair/state.json`` SEULEMENT si l'état disque est toujours celui de
+    SON cycle (``generated_at`` vu) — un état plus frais écrit entre-temps
+    (one-shot du timer) n'est JAMAIS écrasé."""
+    from hubctl_cli import update_serve
+
+    parc = _make_parc(tmp_path)
+    app, origin = _add_app(parc, tmp_path)
+    _commit(origin, "release.txt", "v2")
+    sd = _state_dir(tmp_path)
+    log_path = sd / "repair-daemon.log"
+    log_path.write_text("## cycle repair (daemon) — parc : x\n"
+                        "## verdict : success\n", encoding="utf-8")
+
+    # le cycle réel écrit par le moteur (comme le worker daemon le ferait)
+    summary = repair_engine.run_repair(parc, state_dir=sd)
+    assert summary["state"] == "success"
+    seen = summary["generated_at"]
+
+    # cas nominal : l'état disque est celui vu par le job → fusion posée
+    assert update_serve._merge_repair_log(sd, log_path, seen) is True
+    state = repair_engine.read_repair_state(sd)
+    assert state["log_path"] == str(log_path)
+    assert state["tail"] == ["## cycle repair (daemon) — parc : x",
+                             "## verdict : success"]
+
+    # un écrivain concurrent (one-shot du timer) écrit un état PLUS FRAIS
+    concurrent = {k: v for k, v in repair_engine.read_repair_state(sd).items()
+                  if k not in ("log_path", "tail")}
+    concurrent["generated_at"] = "2099-01-01T00:00:00+00:00"
+    update_serve._write_state(sd / "repair" / "state.json", concurrent)
+
+    assert update_serve._merge_repair_log(sd, log_path, seen) is False, \
+        "état disque plus frais : la fusion est refusée"
+    state2 = repair_engine.read_repair_state(sd)
+    assert state2["generated_at"] == "2099-01-01T00:00:00+00:00"
+    assert "log_path" not in state2, "l'état plus frais n'a pas été écrasé"
+
+
 def test_detached_head_submodule_align_runs_attached_defers(tmp_path):
     """``submodule_align`` : S'EXÉCUTE sur un déploiement (HEAD détaché) ;
     sur un checkout de développement (attaché) → différé, le worktree de

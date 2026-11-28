@@ -354,3 +354,178 @@ def test_run_uninstall_reports_failed_flag(tmp_path):
                            run_cmds=lambda cmds: False)
     assert result["units"].get("failed") is True
     assert result["units"].get("applied") is not True
+
+
+# ── Minors review (plan 2026-11-28-minor-fixes, Task 2) ──────────────────────
+
+
+def test_shell_level_also_removes_leading_blank_line(tmp_path):
+    """U1 : la ligne vide collée AU-DESSUS du bloc marker est retirée avec
+    le bloc — pas de ligne vide orpheline laissée dans le bashrc."""
+    home = tmp_path / "home"
+    home.mkdir()
+    bashrc = home / ".bashrc"
+    bashrc.write_text(
+        "# ~/.bashrc perso\n"
+        "\n"
+        "# POULIDOR — sourcing portable (auto-installé par hubctl init)\n"
+        "[ -f ~/.config/poulidor/parc.sh ] && source ~/.config/poulidor/parc.sh\n"
+        "alias ll='ls -la'\n",
+        encoding="utf-8")
+    fake, captured, _probes = _fake_executor()
+
+    result = uninstall.run_uninstall(tmp_path / "parc", levels=["shell"],
+                                     units_dir=tmp_path / "absent",
+                                     state_dir=tmp_path / "absent",
+                                     home=home, run_cmds=fake,
+                                     confirm=lambda msg: True)
+    assert result["shell"]["applied"] is True
+    assert bashrc.read_text(encoding="utf-8") == (
+        "# ~/.bashrc perso\nalias ll='ls -la'\n"), \
+        "le bloc marker ET sa ligne vide de séparation sont retirés"
+    # même contrat au niveau unitaire de _strip_marker_lines
+    cleaned, dropped = uninstall._strip_marker_lines(
+        "a\n"
+        "\n"
+        "# POULIDOR — sourcing portable\n"
+        "[ -f ~/.config/poulidor/parc.sh ] && source ~/.config/poulidor/parc.sh\n"
+        "b\n")
+    assert cleaned == "a\nb\n"
+    assert dropped == 3
+    assert captured == []
+
+
+def test_state_dir_pathological_refused(tmp_path, monkeypatch):
+    """U3 : un ``state_dir`` pathologique (résolu = ``/``, = $HOME ou =
+    cwd) est refusé AVANT tout rmtree — ``failed=True`` + « chemin refusé »,
+    aucune destruction (défense en profondeur d'un bug d'environnement)."""
+    import types
+
+    fake_home = tmp_path / "home"
+    (fake_home / ".config" / "hubctl").mkdir(parents=True)
+    (fake_home / ".bashrc").write_text("echo x\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))  # Path.home() → le tmp factice
+    rmtree_calls: list[Path] = []
+    monkeypatch.setattr(uninstall, "shutil", types.SimpleNamespace(
+        rmtree=lambda p, **_k: rmtree_calls.append(Path(p))))
+
+    for cible in (fake_home, Path("/"), Path.cwd()):
+        result = uninstall._run_state_level(state_dir=cible, dry_run=False,
+                                            assume_yes=True,
+                                            confirm=lambda msg: True)
+        assert result["applied"] is False, f"{cible} : rien n'est appliqué"
+        assert result.get("failed") is True, f"{cible} : refus structuré"
+        assert "chemin refusé" in result["detail"]
+        assert rmtree_calls == [], f"{cible} : aucun rmtree (dir préservé)"
+    assert fake_home.exists(), "le HOME factice existe encore après les refus"
+
+    # intégration : run_uninstall remonte le refus du niveau state tel quel
+    integ = uninstall.run_uninstall(tmp_path / "parc", levels=["state"],
+                                    assume_yes=True, force=True,
+                                    units_dir=tmp_path / "units",
+                                    state_dir=fake_home, home=fake_home,
+                                    run_cmds=lambda cmds: False,
+                                    confirm=lambda msg: True)
+    assert integ["state"]["failed"] is True
+    assert "chemin refusé" in integ["state"]["detail"]
+
+
+def test_units_present_includes_bak_units(tmp_path):
+    """U4 : les unités ``hubctl-*.bak-*`` préexistantes (re-rendus à moitié
+    faits) sont détectées par ``_units_present`` → listées à l'inventaire et
+    retirées par le niveau units."""
+    units_dir = tmp_path / "units"
+    units_dir.mkdir()
+    (units_dir / "hubctl-update.service").write_text("[Unit]\n", encoding="utf-8")
+    (units_dir / "hubctl-atelier.service.bak-20260101").write_text(
+        "[Unit]\n", encoding="utf-8")
+
+    present = uninstall._units_present(units_dir)
+    assert (units_dir / "hubctl-update.service") in present
+    assert (units_dir / "hubctl-atelier.service.bak-20260101") in present
+
+    inv = uninstall.inventory(units_dir=units_dir,
+                              state_dir=tmp_path / "absent",
+                              home=tmp_path / "home",
+                              run_cmds=lambda cmds: False)
+    assert "hubctl-atelier.service.bak-20260101" in inv["units"]
+
+    fake, captured, _probes = _fake_executor()
+    result = uninstall.run_uninstall(tmp_path / "parc", levels=["units"],
+                                     units_dir=units_dir,
+                                     state_dir=tmp_path / "absent",
+                                     home=tmp_path / "home", run_cmds=fake,
+                                     confirm=lambda msg: True)
+    assert result["units"]["applied"] is True
+    bak = str(units_dir / "hubctl-atelier.service.bak-20260101")
+    assert ["sudo", "rm", bak] in captured, "l'unité .bak est retirée aussi"
+    assert not (units_dir / "hubctl-atelier.service.bak-20260101").exists()
+    _assert_no_forbidden_cmds(captured)
+
+
+def test_inventory_precomputed_single_probe(tmp_path):
+    """U2 : ``run_uninstall(inventory=…)`` réutilise l'inventaire
+    précalculé — le garde lit ``hub_containers_running`` SANS nouvelle
+    sonde ``docker ps`` ; ``action_uninstall`` passe SON inventaire
+    d'affichage (une seule sonde au total)."""
+    import inspect
+
+    from hubctl_cli import actions
+
+    units_dir, state_dir, home = _make_dirty_host(tmp_path)
+    inv = {"units": ["hubctl-atelier.service", "hubctl-repair.timer"],
+           "state_dir_exists": True, "state_files": 2, "bashrc_marker": True,
+           "poulidor_dir": True, "hub_containers_running": True}
+
+    # inventaire précalculé « conteneurs actifs » → refus sans aucune sonde
+    fake, captured, probes = _fake_executor(containers_running=True)
+    refused = uninstall.run_uninstall(tmp_path / "parc", levels=["units"],
+                                      units_dir=units_dir, state_dir=state_dir,
+                                      home=home, run_cmds=fake,
+                                      confirm=lambda msg: True, inventory=inv)
+    assert "conteneurs" in refused["refused"]
+    assert refused["inventory"] is inv, "l'inventaire passé est réutilisé tel quel"
+    assert probes == [], "aucune sonde : le garde lit l'inventaire précalculé"
+    assert captured == []
+
+    # valeur False précalculée → la garde passe, toujours aucune sonde
+    fake2, captured2, probes2 = _fake_executor(containers_running=True)
+    applied = uninstall.run_uninstall(tmp_path / "parc", levels=["units"],
+                                      units_dir=units_dir, state_dir=state_dir,
+                                      home=home, run_cmds=fake2,
+                                      confirm=lambda msg: True,
+                                      inventory={**inv,
+                                                 "hub_containers_running": False})
+    assert applied["units"]["applied"] is True
+    assert probes2 == [], "le garde ne sonde pas docker quand l'inventaire est fourni"
+    _assert_no_forbidden_cmds(captured2)
+
+    # action_uninstall réutilise SON inventaire d'affichage (sonde unique)
+    assert "inventory=inv" in inspect.getsource(actions.action_uninstall)
+
+
+def test_dispatch_state_flag_maps_to_level():
+    """U5 : le dispatch mappe chaque drapeau sur son niveau individuel
+    (units/state/shell) ; la règle globale « sans drapeau : les 3 niveaux »
+    vit dans l'aide du subparser — plus dupliquée dans l'aide de --units."""
+    import argparse
+    import inspect
+
+    from hubctl_cli import __main__ as cli_main
+
+    src = inspect.getsource(cli_main._run)
+    assert '("units", args.uninstall_units)' in src
+    assert '("state", args.uninstall_state)' in src
+    assert '("shell", args.uninstall_shell)' in src
+
+    parser = cli_main.build_parser()
+    sub = next(a for a in parser._actions
+               if isinstance(a, argparse._SubParsersAction))
+    uparser = sub.choices["uninstall"]
+    units_flag = next(a for a in uparser._actions
+                      if a.dest == "uninstall_units")
+    assert "les 3 niveaux" not in units_flag.help, \
+        "l'aide de --units est courte : la règle globale n'y est plus dupliquée"
+    assert "les 3 niveaux" in (uparser.description or ""), \
+        "la règle « sans drapeau : les 3 niveaux » vit dans la description " \
+        "du subparser"

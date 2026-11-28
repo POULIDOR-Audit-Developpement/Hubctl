@@ -517,6 +517,39 @@ def _repair_engine():
     return repair_engine
 
 
+def _merge_repair_log(repair_state_dir: Path, log_path: Path,
+                      seen_generated_at: str | None) -> bool:
+    """Fusionne ``log_path`` + ``tail`` dans l'état disque du dernier cycle
+    (``repair/state.json``) — retourne ``True`` si la fusion a été écrite.
+
+    Garde anti-écrasement (R4a) : l'état n'est fusionné que si
+    ``cycle_state`` est final (``success``/``failed``) ET que
+    ``generated_at`` sur disque est TOUJOURS celui vu par ce job
+    (``seen_generated_at``, l'horodatage du cycle que le worker vient de
+    faire tourner). Un état plus frais écrit entre-temps — typiquement le
+    one-shot du timer qui a posé SON cycle pendant le job daemon — n'est
+    JAMAIS écrasé par un merge obsolète : le worker renonce simplement à
+    poser ses champs de log (le statut continue de refléter l'autre cycle).
+    ``seen_generated_at=None`` (état illisible au départ du job) : garde
+    désactivée, comportement historique. Échec d'écriture (OSError) →
+    ``False`` : l'état écrit par le moteur reste la source de vérité.
+    """
+    engine = _repair_engine()
+    state = engine.read_repair_state(Path(repair_state_dir))
+    if state.get("cycle_state") not in ("success", "failed"):
+        return False
+    if (seen_generated_at is not None
+            and state.get("generated_at") != seen_generated_at):
+        return False  # état disque plus frais : pas de clobber
+    try:
+        _write_state(Path(repair_state_dir) / "repair" / "state.json",
+                     {**state, "log_path": str(log_path),
+                      "tail": _log_tail(log_path)})
+    except OSError:
+        return False
+    return True
+
+
 def _run_repair_job(parc_root: Path, repair_state_dir: Path,
                     log_path: Path) -> None:
     """Thread worker (:func:`start_repair`) : exécute UN cycle
@@ -527,9 +560,11 @@ def _run_repair_job(parc_root: Path, repair_state_dir: Path,
     (``cycle_state`` running → success/failed, écriture atomique) : le
     worker n'y touche qu'en SURCOUCHE — ``log_path`` + ``tail`` (les
     ``_TAIL_LINES`` dernières lignes, même convention que le job update),
-    fusionnés dans l'état final success/failed. ``busy`` (lock occupé par
-    le one-shot du timer) → RIEN écrit : l'état disque appartient à
-    l'autre processus, le statut continue de refléter SON cycle.
+    fusionnés via :func:`_merge_repair_log` SEULEMENT si l'état disque est
+    toujours celui de ce cycle (garde R4a : pas d'écrasement d'un état
+    plus frais). ``busy`` (lock occupé par le one-shot du timer) → RIEN
+    écrit : l'état disque appartient à l'autre processus, le statut
+    continue de refléter SON cycle.
     stdout+stderr du cycle → ``log_path`` (en-tête + verdict posés par le
     worker). Toute sortie de job — même en erreur — relâche
     ``_JOB_RUNNING`` : pas de 409 fantôme après un crash.
@@ -551,12 +586,8 @@ def _run_repair_job(parc_root: Path, repair_state_dir: Path,
                         state_dir=Path(repair_state_dir))
                 log.write(f"## verdict : {summary.get('state')}\n")
             if summary.get("state") in ("success", "failed"):
-                state = engine.read_repair_state(repair_state_dir)
-                if state.get("cycle_state") in ("success", "failed"):
-                    _write_state(
-                        Path(repair_state_dir) / "repair" / "state.json",
-                        {**state, "log_path": str(log_path),
-                         "tail": _log_tail(log_path)})
+                _merge_repair_log(Path(repair_state_dir), log_path,
+                                  summary.get("generated_at"))
         except OSError:
             pass  # log inexorable : l'état écrit par le moteur reste la
                   # source de vérité (le cycle a tourné avant toute écriture)
@@ -810,6 +841,10 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 # transporte JAMAIS une commande — toute clé autre que
                 # « finding_id » est ignorée, l'exécution reste côté
                 # actions structurées du moteur (spec §anti-goals).
+                # R7 (documenté, non changé) : l'application est SYNCHRONE
+                # dans le thread HTTP — un remède lent bloque la réponse
+                # (clic humain) ; côté Hub (Plan 2), prévoir un timeout
+                # généreux sur ce POST.
                 finding_id = self._read_finding_id()
                 if finding_id is None:
                     return self._send_json(

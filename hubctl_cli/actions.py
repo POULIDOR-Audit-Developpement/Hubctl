@@ -3700,9 +3700,11 @@ def action_uninstall(console=None, *, assume_yes: bool = False,
         con.print("[yellow]--dry-run : les commandes sont générées mais rien "
                   "n'est exécuté.[/yellow]")
 
+    # U2 (sonde unique) : l'inventaire AFFICHÉ est réutilisé par la garde —
+    # run_uninstall ne re-sonde pas ``docker ps`` une deuxième fois.
     result = uninstall_mod.run_uninstall(root, levels=levels,
                                          assume_yes=assume_yes, force=force,
-                                         dry_run=dry_run)
+                                         dry_run=dry_run, inventory=inv)
     if "refused" in result:
         con.print(f"[red]✗ Refusé : {result['refused']}[/red]")
         return 1

@@ -93,10 +93,14 @@ def _unit_names() -> list[str]:
 
 def _units_present(units_dir: Path | str | None) -> list[Path]:
     """Unités réellement présentes : les 4 constantes (dans leur ordre de
-    déclaration) + les runners CI opt-in (``actions.runner.*.service``)."""
+    déclaration) + les runners CI opt-in (``actions.runner.*.service``) +
+    les restes de re-rendus ``hubctl-*.bak-*`` (U4 : une sauvegarde de
+    re-rendu à moitié faite reste une unité installée — détectée puis
+    retirée par le niveau units, jamais oubliée)."""
     udir = _units_dir(units_dir)
     present = [udir / name for name in _unit_names() if (udir / name).is_file()]
     present += sorted(udir.glob("actions.runner.*.service"))
+    present += sorted(udir.glob("hubctl-*.bak-*"))
     return present
 
 
@@ -165,6 +169,12 @@ def inventory(*, units_dir: Path | str | None = None,
     }
 
 
+# Alias du scanner d'inventaire : le paramètre ``inventory`` de
+# ``run_uninstall`` (U2 — inventaire précalculé réutilisé) masque sinon le
+# nom de la fonction dans son corps.
+_scan_inventory = inventory
+
+
 # ── Retrait chirurgical du marker bashrc ─────────────────────────────────────
 
 
@@ -172,14 +182,22 @@ def _strip_marker_lines(text: str) -> tuple[str, int]:
     """Retire les lignes contenant ``poulidor/parc.sh`` ET la ligne
     commentaire ``# POULIDOR — sourcing portable`` qui les précède — le
     reste du bashrc est rendu à l'identique. Retour ``(texte, nb_retirées)``.
+
+    U1 : la ligne VIDE collée au-dessus du bloc (séparation souvent posée
+    par l'installation) part avec le bloc — pas de ligne vide orpheline
+    laissée derrière le retrait chirurgical.
     """
     lines = text.splitlines()
     drop: set[int] = set()
     for i, line in enumerate(lines):
         if MARKER_CHAIN in line:
             drop.add(i)
+            block_start = i
             if i > 0 and lines[i - 1].lstrip().startswith(_MARKER_COMMENT):
                 drop.add(i - 1)
+                block_start = i - 1
+            if block_start > 0 and lines[block_start - 1].strip() == "":
+                drop.add(block_start - 1)
     if not drop:
         return text, 0
     kept = [line for i, line in enumerate(lines) if i not in drop]
@@ -251,8 +269,22 @@ def _run_units_level(*, units_dir, dry_run, assume_yes, executor, confirm) -> di
 
 def _run_state_level(*, state_dir, dry_run, assume_yes, confirm) -> dict:
     """État ``~/.config/hubctl`` : suppression récursive python (pas une
-    commande shell — fichiers de l'utilisateur, pas de sudo nécessaire)."""
+    commande shell — fichiers de l'utilisateur, pas de sudo nécessaire).
+
+    U3 : garde en TÊTE de niveau — un ``state_dir`` pathologique (résolu
+    = ``/``, = ``$HOME`` ou = cwd) est refusé AVANT tout ``rmtree`` :
+    ``{"applied": False, "failed": True}``, aucune destruction (défense en
+    profondeur contre un ``HUBCTL_STATE_DIR`` mal réglé)."""
     sd = _state_dir(state_dir)
+    resolved = sd.resolve()
+    interdits = (Path("/").resolve(), Path.home().resolve(),
+                 Path.cwd().resolve())
+    if resolved in interdits:
+        return {"applied": False, "failed": True,
+                "detail": f"chemin refusé : {sd} est un chemin pathologique "
+                          "(/, $HOME ou cwd) — destruction récursive "
+                          "interdite",
+                "cmds": []}
     if not sd.is_dir():
         return {"applied": False,
                 "detail": "état ~/.config/hubctl absent — rien à faire",
@@ -346,7 +378,8 @@ def run_uninstall(parc_root: Path, *, levels: list[str] | None = None,
                   units_dir: Path | str | None = None,
                   state_dir: Path | str | None = None,
                   home: Path | str | None = None,
-                  run_cmds=None, confirm=None) -> dict:
+                  run_cmds=None, confirm=None,
+                  inventory: dict | None = None) -> dict:
     """Désinstallation par niveaux confirmés : ``levels ⊆ {units, state,
     shell}`` (défaut : les 3). Retour ``{niveau: {"applied", "detail",
     "cmds"}}`` + ``{"inventory": …}`` ; en cas de garde levée :
@@ -357,7 +390,11 @@ def run_uninstall(parc_root: Path, *, levels: list[str] | None = None,
     - ``dry_run`` : commandes générées et rapportées, rien n'est exécuté ni
       confirmé ;
     - ``run_cmds``/``confirm`` injectables (défauts : utils.run_shell avec
-      rappel « à relancer à la main », prompt input).
+      rappel « à relancer à la main », prompt input) ;
+    - ``inventory`` (U2) : inventaire précalculé (shape de
+      :func:`inventory`, ex. celui que ``action_uninstall`` vient d'afficher)
+      → réutilisé TEL QUEL : le garde lit ``hub_containers_running`` et
+      AUCUNE nouvelle sonde ``docker ps`` n'est émise (sonde unique).
     """
     levels = list(levels) if levels is not None else list(_LEVELS)
     invalid = [level for level in levels if level not in _LEVELS]
@@ -367,8 +404,10 @@ def run_uninstall(parc_root: Path, *, levels: list[str] | None = None,
     executor = run_cmds if run_cmds is not None else _default_run_cmds
     confirm_fn = confirm if confirm is not None else _default_confirm
 
-    inv = inventory(units_dir=units_dir, state_dir=state_dir, home=home,
-                    parc_root=parc_root, run_cmds=run_cmds)
+    inv = (inventory if inventory is not None
+           else _scan_inventory(units_dir=units_dir, state_dir=state_dir,
+                                home=home, parc_root=parc_root,
+                                run_cmds=run_cmds))
     if inv["hub_containers_running"] and not force:
         return {"refused": "des conteneurs Hub (hub-*) sont actifs — "
                            "désinstallation refusée à chaud : arrête le Hub "

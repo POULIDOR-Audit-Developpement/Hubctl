@@ -28,7 +28,9 @@
 
 [Unit]
 Description=hubctl auto-reparation du parc (remedes surs)
-After=network-online.target
+# R6 : docker.service dans After — le cycle observe (et update hub manipule)
+# l'état docker ; au boot, ne pas démarrer avant que le daemon soit prêt.
+After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]

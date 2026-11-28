@@ -175,6 +175,13 @@ def _current_branch(repo: Path) -> str | None:
     return None if out in (None, "HEAD") else out
 
 
+# Wording EXACT du préfixe de détail d'un fetch en échec sur une app
+# (``check_app_repo``). Constante partagée (R1) : ``repair_engine._categorize_app``
+# la lit pour catégoriser needs-approval — remplacer la constante change les
+# deux comportements ensemble, jamais l'un sans l'autre.
+_DETAIL_FETCH_KO = "fetch origin impossible"
+
+
 def _detached_head(repo: Path) -> bool | None:
     """HEAD détaché ? ``None`` quand git ne sait pas répondre (dépôt illisible).
 
@@ -422,9 +429,12 @@ def check_app_repo(app_path: Path) -> Finding:
 
     frc, _, ferr = _run("git", "fetch", "--prune", "origin", cwd=app_path)
     if frc != 0:
-        # I2 : pas de diagnostic destructeur sur des refs périmées
+        # I2 : pas de diagnostic destructeur sur des refs périmées ; le
+        # préfixe du détail est LA constante partagée (_DETAIL_FETCH_KO) :
+        # la catégorisation repair (repair_engine._categorize_app) la lit
+        # pour reconnaître ce cas — une seule source de vérité du wording.
         return Finding(check=f"app.{name}", ok=False,
-                       detail="fetch origin impossible : "
+                       detail=f"{_DETAIL_FETCH_KO} : "
                               + (_significant_line(ferr) or "erreur réseau"),
                        remedy=_fetch_failure_remedy(app_path, ferr))
 

@@ -48,7 +48,7 @@ from hubctl_cli.park_checks import (
     _dirty_tracked,
     list_merged_local_branches,
 )
-from hubctl_cli.update_serve import read_job_state
+from hubctl_cli.update_serve import _JOB_STALE_AFTER, read_job_state
 
 # Les SEULES actions que le moteur sait exécuter — whitelist fermée : toute
 # autre valeur de ``kind`` est refusée (apply_finding_action inclus).
@@ -59,10 +59,17 @@ AUTO_SAFE_KINDS = (
     "checkout_main_meta",
 )
 
-# Garde d'obsolescence d'un état ``running`` (même valeur que
-# ``update_serve._JOB_STALE_AFTER`` = timeout job + marge) : un cycle dont
-# ``started_at`` date de plus que ça ne peut plus être vivant.
-_CYCLE_STALE_AFTER: float = 3900.0
+# Garde d'obsolescence d'un état ``running`` : importée de
+# ``update_serve._JOB_STALE_AFTER`` (= timeout job + marge) — R3 : UNE seule
+# constante partagée, les deux gardes vieillissent ensemble, jamais deux
+# valeurs qui divergent silencieusement. (Aucun cycle d'import :
+# update_serve n'importe repair_engine qu'en tardif, ``_repair_engine()``.)
+_CYCLE_STALE_AFTER: float = _JOB_STALE_AFTER
+
+# Rotation du journal (R5) : au-delà de cette taille, ``history.jsonl`` est
+# renommé ``history.jsonl.1`` avant le prochain append — le journal repart
+# propre, l'historique est conservé (jamais tronqué).
+_HISTORY_ROTATE_BYTES: int = 1_000_000
 
 
 def _now_iso() -> str:
@@ -109,7 +116,10 @@ def _categorize_app(finding: Finding, parc_root: Path) -> tuple[str, dict | None
     - fetch origin en échec (remote cassé/mal configuré) → needs_approval ;
     - checkout sale (modifications suivies) → needs_approval ;
     - ``.workshop.env`` présent (atelier actif) → needs_approval ;
-    - en retard, propre et fast-forward → auto_safe ``pull_ff_only`` ;
+    - en retard, propre et fast-forward sur ``main`` → auto_safe
+      ``pull_ff_only`` ; sur une AUTRE branche courante → needs_approval
+      (« réalignement manuel » — R2 : jamais de fast-forward silencieux
+      d'une branche épinglée) ;
     - divergent (HEAD pas ancêtre d'origin/main) → needs_approval ;
     - tout le reste → manual.
     """
@@ -119,7 +129,11 @@ def _categorize_app(finding: Finding, parc_root: Path) -> tuple[str, dict | None
 
     if not (app_path / ".git").exists():
         return "manual", entry
-    if finding.detail.startswith("fetch origin impossible"):
+    # R1 : le wording du fetch KO est LA constante partagée de park_checks
+    # (lue par attribut : monkeypatcher la constante change aussi la
+    # catégorisation — le producteur et le consommateur ne peuvent plus
+    # diverger).
+    if finding.detail.startswith(park_checks._DETAIL_FETCH_KO):
         return "needs_approval", entry
     if _dirty_tracked(app_path):
         return "needs_approval", entry
@@ -132,6 +146,16 @@ def _categorize_app(finding: Finding, parc_root: Path) -> tuple[str, dict | None
         rc, _, _ = park_checks._run("git", "merge-base", "--is-ancestor",
                                     "HEAD", "origin/main", cwd=app_path)
         if rc == 0:
+            # R2 : un fast-forward silencieux ne s'applique qu'à ``main`` —
+            # une app épinglée sur une autre branche (même ancêtre
+            # d'origin/main) est réalignée par un humain, jamais à 04:30.
+            branch = park_checks._current_branch(app_path)
+            if branch is not None and branch != "main":
+                return "needs_approval", {**entry,
+                                          "detail": (f"{entry['detail']} — "
+                                                     f"branche courante non "
+                                                     f"main ({branch}) : "
+                                                     "réalignement manuel")}
             return "auto_safe", {"id": _finding_id(finding),
                                  "kind": "pull_ff_only", "app": slug}
         return "needs_approval", entry
@@ -231,10 +255,22 @@ def _write_state(state_file: Path, payload: dict) -> None:
 
 def _append_history(repair_dir: Path, line: dict) -> None:
     """Une ligne JSONL de plus dans ``history.jsonl`` (append) — le journal
-    ne se réécrit jamais : traçabilité complète des actions et cycles."""
+    ne se réécrit jamais : traçabilité complète des actions et cycles.
+
+    Rotation (R5) : si le fichier dépasse ``_HISTORY_ROTATE_BYTES`` (1 Mo),
+    il est renommé ``history.jsonl.1`` (``os.replace`` — atomique, même
+    motif que l'état) AVANT l'append : le journal actif repart propre et
+    l'historique est conservé intact, jamais tronqué."""
     repair_dir = Path(repair_dir)
     repair_dir.mkdir(parents=True, exist_ok=True)
-    with (repair_dir / "history.jsonl").open("a", encoding="utf-8") as fh:
+    history = repair_dir / "history.jsonl"
+    try:
+        oversized = history.stat().st_size > _HISTORY_ROTATE_BYTES
+    except OSError:
+        oversized = False  # absent/illisible : pas de rotation à faire
+    if oversized:
+        os.replace(history, history.with_suffix(".jsonl.1"))
+    with history.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
