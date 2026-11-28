@@ -99,7 +99,11 @@ def build_parser() -> argparse.ArgumentParser:
         "uninstall",
         help="Retirer la dette systeme de l'installation : unites systemd, "
              "etat ~/.config/hubctl, marker shell — JAMAIS les volumes/DB "
-             "docker (export/backup recommande avant : hubctl vault backup_all)")
+             "docker (export/backup recommande avant : hubctl vault backup_all)",
+        description="Retire la dette systeme par niveaux : --units (unites "
+                    "systemd), --state (etat ~/.config/hubctl), --shell "
+                    "(marker bashrc) — sans drapeau de niveau : les 3 "
+                    "niveaux. JAMAIS les volumes/DB docker.")
     uninstall_parser.add_argument("--yes", dest="uninstall_yes", action="store_true",
                                   help="Appliquer sans confirmation interactive "
                                        "(ne court-circuite PAS la garde "
@@ -107,8 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     uninstall_parser.add_argument("--units", dest="uninstall_units", action="store_true",
                                   help="Ne traiter que les unites systemd "
                                        "(hubctl-atelier/update/repair + timer, "
-                                       "runners CI) — sans drapeau de niveau : "
-                                       "les 3 niveaux")
+                                       "runners CI)")
     uninstall_parser.add_argument("--state", dest="uninstall_state", action="store_true",
                                   help="Ne traiter que l'etat ~/.config/hubctl")
     uninstall_parser.add_argument("--shell", dest="uninstall_shell", action="store_true",

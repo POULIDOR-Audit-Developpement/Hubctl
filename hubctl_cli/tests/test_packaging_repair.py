@@ -37,6 +37,15 @@ def test_repair_service_sandbox_hardening():
     assert "/home/@REAL_USER@/.config/hubctl" in svc
 
 
+def test_repair_service_after_includes_docker():
+    """R6 : l'unit repair démarre APRÈS docker.service — le cycle lance des
+    commandes git mais le daemon observe l'état docker (et update hub via
+    le méta le manipule) : sans l'ordre, un démarrage au boot peut lire un
+    docker pas prêt."""
+    svc = _read("hubctl-repair.service")
+    assert "After=network-online.target docker.service" in svc
+
+
 def test_repair_timer_daily_0430_persistent():
     timer = _read("hubctl-repair.timer")
     # L'horaire est substitué au rendu depuis le .env parc (REPAIR_TIMER_ONELINER,
