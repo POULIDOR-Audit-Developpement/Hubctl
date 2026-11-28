@@ -1,3 +1,12 @@
+## [0.26.1] - 28 novembre 2026
+### 🔧 Minors des reviews (repair + uninstall) — défense en profondeur
+
+- **repair** : wording fetch du doctor porté par une constante partagée (`park_checks._DETAIL_FETCH_KO`, producteur = consommateur) ; une app sur **branche courante non main** (ancêtre d'origin/main) passe en « pending » au lieu d'être fast-forwardée silencieusement ; `_CYCLE_STALE_AFTER` importé de `update_serve` (plus de littéral dupliqué) ; rotation de `history.jsonl` à 1 Mo (une génération `.jsonl.1`) ; merge d'état du daemon extrait et gardé par `generated_at` (plus d'écrasement d'un état disque plus frais) ; docstring `/repair/apply` (synchrone — timeout côté Hub au Plan 2).
+- **uninstall** : garde `rmtree` pathologique (`/`, `$HOME`, cwd résolus → refus propre, jamais détruit) ; les unités `hubctl-*.bak-*` préexistantes sont détectées et retirées ; l'inventaire d'affichage est réutilisé par le garde (une seule sonde docker) ; retrait bashrc incluant la ligne vide collée au bloc marker ; mapping flags→niveaux testé au dispatch.
+- **systemd** : `hubctl-repair.service` gagne `After=docker.service` (jamais de `Requires=` : dégradation gracieuse conservée) — unit re-rendue au prochain `update hub`.
+- Suite complète : **1068 passed, 7 skipped** ; review fraîche « Ready » (invariance métier vérifiée hunk par hunk).
+
+
 ## [0.26.0] - 28 novembre 2026
 ### 🗑️ Désinstallation propre : `hubctl uninstall` (fin de la dette système)
 
