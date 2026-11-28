@@ -1648,6 +1648,43 @@ def _hub_api(method: str, path: str, *, token: str | None = None,
         return status, text
 
 
+def _ws_purge_registry(ws_slug: str, console=None) -> tuple[bool, str]:
+    """Purge la fiche Hub d'un atelier ({slug}-ws) via l'endpoint interne
+    ``DELETE /api/apps/workshop-registry/{ws_slug}`` (réseau Docker uniquement,
+    même modèle de sécurité que ``/register`` — pas de bearer).
+
+    Retourne ``(True, "ok")`` si 200 ; ``(False, verdict)`` sinon, verdict ∈
+    ``{"injoignable", "403-whitelist", "404-hub-ancien", "http-<code>"}``
+    (table de verdicts §0 du design 2026-11-28). Ne lève jamais : l'appelant
+    décide — fail-hard à la création, WARNING best-effort à la suppression.
+
+    ``console`` (optionnel) : log du résultat 200 (« purge fantôme: oui/non »
+    selon ``deleted`` — le corps de réponse n'est visible que dans ce helper).
+    Les verdicts non-200 ne sont PAS journalisés ici : chaque appelant a son
+    propre message (erreur fail-hard à la création, WARNING avec remèdes à la
+    suppression).
+    """
+    status, data = _hub_api("DELETE", f"/api/apps/workshop-registry/{ws_slug}",
+                            timeout=10)
+    if status == 200:
+        deleted = bool(data.get("deleted")) if isinstance(data, dict) else False
+        if console is not None:
+            if deleted:
+                console.print(f"[green]✓ purge fantôme: oui — fiche « {ws_slug} » "
+                              "purgée du registre Hub.[/green]")
+            else:
+                console.print(f"[dim]purge fantôme: non — aucune fiche « {ws_slug} » "
+                              "au registre Hub.[/dim]")
+        return True, "ok"
+    if status == 0:
+        return False, "injoignable"
+    if status == 403:
+        return False, "403-whitelist"
+    if status == 404:
+        return False, "404-hub-ancien"
+    return False, f"http-{status}"
+
+
 def _hub_admin_login(username: str, password: str) -> tuple[int, str | None, float]:
     """POST /api/auth/login → (statut, jeton d'accès, expiration en secondes epoch).
 
