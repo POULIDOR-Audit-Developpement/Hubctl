@@ -177,7 +177,7 @@ def test_group_mount_writes_manifest_and_reuses(tmp_path, monkeypatch):
     assert rec.root == "app-exemple"
     assert rec.mounted == ["app-exemple"]
     assert rec.reused == ["app-dep-v3"]
-    assert rec.edges == [["app-exemple", "app-dep"]]
+    assert rec.edges == [["app-dep", "app-exemple"]]
     assert rec.created_at  # ISO UTC tracé
 
 
@@ -190,7 +190,7 @@ def test_group_mount_rollback_on_partial_failure(bubble_apps, monkeypatch):
 
     def fake_create(c, slug, dry_run=False):
         created.append(slug)
-        return slug != "app-exemple"  # app-cpta ok (1er trié), app-exemple échoue
+        return slug != "app-dep-v3"  # app-cpta ok (1er trié), app-dep-v3 échoue (2e)
 
     monkeypatch.setattr(actions_mod, "_create_workshop", fake_create)
     monkeypatch.setattr(actions_mod, "_remove_workshop",
@@ -198,7 +198,7 @@ def test_group_mount_rollback_on_partial_failure(bubble_apps, monkeypatch):
 
     rc = actions_mod._atelier_group_mount(_con(), "app-exemple")
     assert rc == 1
-    assert created == ["app-cpta", "app-exemple"]  # ordre trié, arrêt au 1er échec
+    assert created == ["app-cpta", "app-dep-v3"]  # ordre trié, arrêt au 1er échec
     assert removed == ["app-cpta"]            # rollback du seul monté par CETTE opération
     assert not ws_groups.manifest_path().exists()  # aucun manifeste sur échec
 
@@ -255,7 +255,7 @@ def test_group_mount_folder_exact_wins_over_foreign_slug(bubble_apps, monkeypatc
     rec = ws_groups.get_group("app-dep")
     assert rec is not None and rec.root == "app-dep"
     # Bulle du slug « app-dep » : app-exemple (consommateur) + app-cpta (transitif)
-    assert sorted(created) == ["app-cpta", "app-exemple", "app-dep"]
+    assert sorted(created) == ["app-cpta", "app-dep", "app-exemple"]
 
 
 def test_group_mount_user_refusal_returns_zero(bubble_apps, monkeypatch):

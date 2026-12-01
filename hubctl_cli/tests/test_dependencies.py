@@ -107,12 +107,12 @@ def test_resolve_group_two_directions_transitive(apps):
     ]
     plan = dependencies.resolve_group("app-exemple", edges)
     # Bulle transitive 2 directions, triée, root inclus
-    assert plan.members == ["app-cpta", "gotenberg", "app-exemple", "app-dep"]
+    assert plan.members == ["app-cpta", "app-dep", "app-exemple", "gotenberg"]
     # Arêtes non orientées, dédupliquées, triées
     assert plan.edges == [
         ("app-cpta", "app-exemple"),
-        ("gotenberg", "app-dep"),
-        ("app-exemple", "app-dep"),
+        ("app-dep", "app-exemple"),
+        ("app-dep", "gotenberg"),
     ]
     # root=app-exemple : dep directe app-dep, dependent app-cpta
     assert plan.direct_deps == ["app-dep"]
