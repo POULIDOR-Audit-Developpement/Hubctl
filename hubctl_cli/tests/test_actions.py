@@ -1481,12 +1481,18 @@ def test_close_all_sans_ateliers(monkeypatch):
 
 
 def test_close_all_ferme_chaque_atelier(monkeypatch):
-    """Un atelier par app détectée, dans l'ordre, via _remove_workshop."""
+    """Un atelier par app détectée, dans l'ordre, via _remove_workshop.
+
+    NB : APPS_DIR n'est pas patché ici (historique) — depuis Task 5 le succès
+   vide le manifeste des groupes : on isole ``clear_all`` pour que la suite
+    n'efface jamais l'état réel du parc.
+    """
     monkeypatch.setattr(actions.hub_state, "get_workshop_apps",
                         lambda: [_ws_app("app-exemple"), _ws_app("suivi-exemple")])
     monkeypatch.setattr(actions, "_ws_read_env",
                         lambda slug: {"APP_SLUG": f"{slug}-ws", "WS_REF": "main",
                                       "WS_COMMIT": "abc12345def67890"})
+    monkeypatch.setattr(actions.ws_groups, "clear_all", lambda: None)
     removed = []
     monkeypatch.setattr(actions, "_remove_workshop",
                         lambda c, slug, dry_run=False: removed.append(slug) or True)
@@ -1559,13 +1565,15 @@ def test_close_all_confirmation_negative(monkeypatch):
 
 
 def test_close_all_confirmation_positive(monkeypatch):
-    """Réponse positive à la confirmation → fermeture."""
+    """Réponse positive à la confirmation → fermeture (clear_all isolé : les
+    chemins non patchés ici ne doivent jamais toucher le manifeste réel)."""
     import builtins
     import sys
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(builtins, "input", lambda *a: "o")
     monkeypatch.setattr(actions.hub_state, "get_workshop_apps", lambda: [_ws_app("app-exemple")])
     monkeypatch.setattr(actions, "_ws_read_env", lambda slug: {})
+    monkeypatch.setattr(actions.ws_groups, "clear_all", lambda: None)
     removed = []
     monkeypatch.setattr(actions, "_remove_workshop",
                         lambda c, slug, dry_run=False: removed.append(slug) or True)

@@ -4416,7 +4416,8 @@ def _ws_update_rollback(console, app_slug: str, prev_branch: str | None,
     return False
 
 
-def _ship_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
+def _ship_workshop(console, app_slug: str, *, dry_run: bool = False,
+                   oui: bool = False) -> bool:
     """Déploie origin/main en prod après validation atelier, puis supprime l'atelier.
 
     Garde-fous : l'atelier doit être sain, avoir testé « main », et origin/main
@@ -4519,6 +4520,9 @@ def _ship_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
                       "suppression ; `--close-all` compte déjà les échecs.[/dim]")
             return False
         con.print(f"[green]✓ Atelier « {ws_slug} » supprimé.[/green]")
+        # Atelier groupé (Task 5) : la racine shipée referme le groupe monté
+        # par l'opération (satellites encore actifs), bilan manifeste.
+        _after_remove_bookkeeping(con, app_slug, dry_run=dry_run, oui=oui)
         return True
     except KeyboardInterrupt:
         con.print("\n[yellow]⚠ Interrompu — rollback prod best-effort.[/yellow]")
@@ -5060,6 +5064,34 @@ def _ws_group_capacity_check(console, count: int, *, dry_run: bool = False) -> b
     return True
 
 
+def _confirm_or_refuse(con, prompt: str, *, oui: bool, refuse_msg: str,
+                       cancel_msg: str) -> int | None:
+    """Confirmation interactive partagée des flux atelier groupés (montage
+    groupe, fermeture de groupe, ``--close-all``) — même pattern partout :
+    ``oui`` → confirmé d'office ; hors TTY sans ``oui`` → refus explicite ;
+    TTY → prompt ``[o/N]`` (EOF/Ctrl-C ou réponse négative → annulation).
+
+    Retour : None = confirmé → continuer ; 2 = refusé hors TTY ;
+    0 = annulé par l'utilisateur. Les libellés restent à l'appelant
+    (wording propre à chaque flux), le comportement est unique.
+    """
+    import sys as _sys
+    if oui:
+        return None
+    if not _sys.stdin.isatty():
+        con.print(refuse_msg)
+        return 2
+    try:
+        answer = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        con.print("[dim]Annulé.[/dim]")
+        return 0
+    if answer not in ("o", "oui", "y", "yes"):
+        con.print(cancel_msg)
+        return 0
+    return None
+
+
 def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
                          oui: bool = False) -> int:
     """Monte la bulle atelier complète d'une app : deps + consommateurs
@@ -5076,7 +5108,6 @@ def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
     capacité insuffisante, confirmation hors TTY sans ``oui``).
     """
     con = console or _console
-    import sys as _sys
 
     # ── 1. GROUPE : résolution du dossier racine ──
     dirs = dependencies.resolve_app_dirs(root_folder)
@@ -5133,19 +5164,14 @@ def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
         con.print(f"[yellow]{warning}[/yellow]")
     con.print(f"[dim]  Coût : {len(to_mount)} clones DB, builds jusqu'à 600 s/app.[/dim]")
 
-    if not dry_run and not oui:
-        if not _sys.stdin.isatty():
-            con.print("[red]✗ Mode non interactif : ajoutez --yes pour confirmer "
-                      "le montage du groupe.[/red]")
-            return 2
-        try:
-            answer = input(f"Monter le groupe ({len(to_mount)} apps) ? [o/N] : ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            con.print("[dim]Annulé.[/dim]")
-            return 0
-        if answer not in ("o", "oui", "y", "yes"):
-            con.print("[dim]Annulé — rien de monté.[/dim]")
-            return 0
+    if not dry_run:
+        verdict = _confirm_or_refuse(
+            con, f"Monter le groupe ({len(to_mount)} apps) ? [o/N] : ", oui=oui,
+            refuse_msg="[red]✗ Mode non interactif : ajoutez --yes pour confirmer "
+                       "le montage du groupe.[/red]",
+            cancel_msg="[dim]Annulé — rien de monté.[/dim]")
+        if verdict is not None:
+            return verdict
 
     # ── 5. MONTAGE séquentiel + rollback partiel ──
     mounted_now: list[str] = []
@@ -5179,22 +5205,126 @@ def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
     return 0
 
 
-def _after_remove_bookkeeping(console, folder: str, *, dry_run: bool = False) -> None:
-    """Bilan manifeste après toute suppression mono-app d'atelier (Task 4 ;
-    branchée dans le menu choix 3, ``_ship_workshop`` et ``--close-all`` par
-    Task 5).
+def _close_group(console, root_folder: str, *, dry_run: bool = False,
+                 oui: bool = False) -> int:
+    """Referme le groupe atelier d'une racine (Task 5, M3 — spec §4).
+
+    Récap AVANT fermeture : à fermer = ``mounted`` du record ayant encore un
+    ``.workshop.env`` ; les apps ``reused`` (préexistantes au montage) ne sont
+    JAMAIS touchées — warning « laissées ouvertes ». Idempotent : une app sans
+    ``.workshop.env`` est skip. La fermeture = ``_remove_workshop`` par app
+    (SEUL lieu légitime du ``down -v`` — cette fonction n'invoque jamais
+    docker elle-même). Un échec n'interrompt pas la boucle : le manifeste est
+    mis à jour avec le sous-ensemble restant (les apps réellement fermées
+    sortent du record) → rc 1 + bilan explicite ; succès complet → le groupe
+    est retiré du manifeste (``ws_groups.remove_group``, jamais de JSON
+    direct).
+
+    Retour : 0 = fermé / rien à fermer / refus utilisateur / dry-run ;
+    1 = échecs partiels (manifeste à jour) ; 2 = refusé hors TTY sans ``oui``.
+    """
+    con = console or _console
+
+    rec = ws_groups.get_group(root_folder)
+    if rec is None:
+        return 0  # pas une racine de groupe : rien à fermer (idempotent)
+
+    # ── RÉCAP (avant toute action) ──
+    to_close = [d for d in rec.mounted if _ws_exists(d)]
+    left_open = [d for d in rec.reused if _ws_exists(d)]
+    already_gone = [d for d in rec.mounted if d not in to_close]
+    con.print(f"[bold]Fermeture du groupe atelier « {root_folder} » :[/bold]")
+    con.print(f"  À fermer ({len(to_close)}) : {', '.join(to_close) or '—'}")
+    if already_gone:
+        con.print(f"  Déjà fermées ({len(already_gone)}) : "
+                  f"{', '.join(already_gone)} (idempotent — skip)")
+    if left_open:
+        con.print(f"[yellow]  ⚠ Réutilisées laissées ouvertes ({len(left_open)}) : "
+                  f"{', '.join(left_open)} — préexistantes au montage, fermables "
+                  "via --close-all.[/yellow]")
+    con.print("[dim]  Coût : destruction des DB des clones (down -v) — "
+              "la prod reste intacte.[/dim]")
+
+    # ── CONFIRMATION (même pattern que le montage ; dry-run = plan seul) ──
+    if not dry_run:
+        verdict = _confirm_or_refuse(
+            con, f"Fermer le groupe ({len(to_close)} atelier(s)) ? [o/N] : ",
+            oui=oui,
+            refuse_msg="[red]✗ Mode non interactif : ajoutez --yes pour confirmer "
+                       "la fermeture du groupe.[/red]",
+            cancel_msg="[dim]Annulé — aucun atelier fermé.[/dim]")
+        if verdict is not None:
+            return verdict
+
+    # ── FERMETURE séquentielle (échec partiel : on continue) ──
+    closed_ok: list[str] = []
+    failed: list[str] = []
+    for folder in to_close:
+        try:
+            if _remove_workshop(con, folder, dry_run=dry_run):
+                closed_ok.append(folder)
+                continue
+            con.print(f"[red]✗ « {folder} » : suppression en échec.[/red]")
+            failed.append(folder)
+        except Exception as e:  # même tolérance que --close-all
+            con.print(f"[red]✗ « {folder} » : {e}[/red]")
+            failed.append(folder)
+
+    # ── MANIFESTE (jamais modifié en dry-run ; écritures via ws_groups) ──
+    if not dry_run:
+        if failed:
+            rec.mounted = sorted(failed)
+            ws_groups.add_or_replace(rec)
+            con.print(f"[yellow]⚠ Fermeture partielle du groupe « {root_folder} » : "
+                      f"{len(failed)} échec(s) sur {len(to_close)} — "
+                      f"{', '.join(sorted(failed))} conservé(s) au manifeste ; "
+                      "relancez la fermeture (ou --close-all).[/yellow]")
+            return 1
+        ws_groups.remove_group(root_folder)
+        if to_close:
+            con.print(f"[green]✓ Groupe atelier « {root_folder} » fermé : "
+                      f"{len(closed_ok)} atelier(s) supprimé(s).[/green]")
+        else:
+            con.print(f"[green]✓ Groupe atelier « {root_folder} » : rien à fermer "
+                      "(déjà fermé) — fiche retirée du manifeste.[/green]")
+    return 0
+
+
+def _after_remove_bookkeeping(console, folder: str, *, dry_run: bool = False,
+                              oui: bool = False) -> None:
+    """Bilan manifeste après toute suppression mono-app d'atelier (branché
+    dans le menu choix 3 et post-``_ship_workshop``).
 
     - ``folder`` est la racine d'un groupe → fermeture groupée
-      (``_close_group``, définie par Task 5 — résolue dynamiquement pour
-      rester un no-op sûr tant que Task 5 n'est pas mergée) ;
-    - sinon (satellite) → ``ws_groups.detach_app(folder)`` : sort le dossier
-      des groupes du manifeste, racines touchées annoncées en warning.
+      (``_close_group`` : les satellites montés par l'opération sont refermés,
+      le record est purgé ou réduit aux échecs) ; règle pinnée
+      « racine de B + satellite de A » : la racine supprimée sort AUSSI des
+      AUTRES groupes (``ws_groups.detach_app``), warning par groupe touché ;
+    - sinon (satellite supprimé individuellement) → ``ws_groups.detach_app``
+      seul : sort le dossier des groupes du manifeste, JAMAIS de fermeture de
+      groupe ; racines touchées annoncées en warning.
+
+    En dry-run : plan affiché, aucun write manifeste. Le rc interne de
+    ``_close_group`` n'est pas propagé (chemins menu/--prod → exit 0,
+    comportement historique inchangé).
     """
     con = console or _console
     if ws_groups.get_group(folder) is not None:
-        closer = globals().get("_close_group")
-        if closer is not None:
-            closer(con, folder, dry_run=dry_run)
+        _close_group(con, folder, dry_run=dry_run, oui=oui)
+        if dry_run:
+            return
+        # Racine parfois satellite d'un AUTRE groupe : elle doit en sortir
+        # (son atelier n'existe plus). Le sien vient d'en faire le bilan —
+        # on ne détache que si un autre groupe la mentionne (mounted/reused).
+        others = [g.root for g in ws_groups.load_groups()
+                  if g.root != folder and folder in (*g.mounted, *g.reused)]
+        if not others:
+            return
+        for root in ws_groups.detach_app(folder):
+            if root == folder:
+                continue  # fiche stale de son propre groupe (ex. fermeture refusée)
+            con.print(f"[yellow]⚠ « {folder} » retiré du groupe atelier « {root} » "
+                      "(manifeste mis à jour).[/yellow]")
         return
     if dry_run:
         return
@@ -5257,7 +5387,7 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
         _update_workshop(con, app_slug, ref or "main", dry_run=dry_run)
         return
     if prod:
-        _ship_workshop(con, app_slug, dry_run=dry_run)
+        _ship_workshop(con, app_slug, dry_run=dry_run, oui=oui)
         return
 
     # ── CRÉATION (atelier inexistant) ──
@@ -5303,9 +5433,13 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
     if choice == "1":
         _update_workshop(con, app_slug, "main", dry_run=dry_run)
     elif choice == "2":
-        _ship_workshop(con, app_slug, dry_run=dry_run)
+        _ship_workshop(con, app_slug, dry_run=dry_run, oui=oui)
     elif choice == "3":
-        _remove_workshop(con, app_slug, dry_run=dry_run)
+        # Atelier groupé (Task 5) : après une suppression réussie, bilan
+        # manifeste — racine d'un groupe → fermeture groupée ; satellite
+        # → detach seul. Échec de suppression → manifeste intact.
+        if _remove_workshop(con, app_slug, dry_run=dry_run):
+            _after_remove_bookkeeping(con, app_slug, dry_run=dry_run, oui=oui)
     else:
         con.print("[dim]Annulé.[/dim]")
 
@@ -5322,7 +5456,6 @@ def action_atelier_close_all(console, *, dry_run: bool = False, oui: bool = Fals
     2 = refusé (non interactif sans --oui).
     """
     con = console or _console
-    import sys as _sys
 
     apps = hub_state.get_workshop_apps()
     if not apps:
@@ -5338,20 +5471,15 @@ def action_atelier_close_all(console, *, dry_run: bool = False, oui: bool = Fals
         con.print(f"  • [bold]{app.name}[/bold] → {_ws_project(app.name)}"
                   f" (teste {ws_ref} @ {ws_commit}, code {app.version})")
 
-    if not oui:
-        if not _sys.stdin.isatty():
-            con.print("[red]✗ Mode non interactif : ajoutez --yes pour confirmer "
-                      "la fermeture en masse.[/red]")
-            return 2
-        try:
-            answer = input(f"Fermer {len(apps)} atelier(s) ? Les DB des clones seront "
-                           "détruites (la prod reste intacte) [o/N] : ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            con.print("[dim]Annulé.[/dim]")
-            return 0
-        if answer not in ("o", "oui", "y", "yes"):
-            con.print("[dim]Annulé — aucun atelier fermé.[/dim]")
-            return 0
+    verdict = _confirm_or_refuse(
+        con, f"Fermer {len(apps)} atelier(s) ? Les DB des clones seront "
+             "détruites (la prod reste intacte) [o/N] : ",
+        oui=oui,
+        refuse_msg="[red]✗ Mode non interactif : ajoutez --yes pour confirmer "
+                   "la fermeture en masse.[/red]",
+        cancel_msg="[dim]Annulé — aucun atelier fermé.[/dim]")
+    if verdict is not None:
+        return verdict
 
     failures = 0
     for app in apps:
@@ -5369,6 +5497,11 @@ def action_atelier_close_all(console, *, dry_run: bool = False, oui: bool = Fals
                   "relancez la commande pour les restants.[/yellow]")
         return 1
     con.print(f"[green]✓ {len(apps)} atelier(s) fermé(s) — base propre.[/green]")
+    if not dry_run:
+        # Atelier groupé (Task 5) : tout est fermé → le manifeste des groupes
+        # n'a plus d'objet. En dry-run (et si des ateliers restent ouverts en
+        # échec partiel, rc 1), il est conservé.
+        ws_groups.clear_all()
     return 0
 
 # ── Task 2: nouvelles actions (start_all, stop_all, update_all, atelier) ──
