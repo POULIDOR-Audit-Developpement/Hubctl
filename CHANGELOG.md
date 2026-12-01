@@ -1,3 +1,10 @@
+## [0.28.1] - 1 décembre 2026
+
+### ⚡ Bulle = contacts directs (directive 01/12/2026)
+- `resolve_group` : la bulle d'un atelier groupé se limite aux **contacts directs** de l'app (déps directes + consommateurs directs) — fini l'expansion transitive : sur ce parc, la bulle transitive de l'app centrale de l'inventaire montait 25 ateliers ; ses contacts directs n'en montent que 4.
+- Le fantôme d'un contact **non-racine** ne génère plus de warning à la racine ; le filet de sécurité reste la vue ateliers (missing_deps par atelier actif).
+- Tests : contrat d'exclusion transitive épinglé (`gotenberg` hors bulle) ; suite **1131 passed, 0 failed, 7 skipped**.
+
 ## [0.28.0] - 1 décembre 2026
 ### 🫧 Atelier groupé — la bulle de dépendances 2 directions montée d'un coup (hubctl 0.28.0)
 

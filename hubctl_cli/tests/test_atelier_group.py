@@ -242,7 +242,8 @@ def test_group_mount_keyboard_interrupt_rolls_back_and_bilans(bubble_apps, monke
 def test_group_mount_folder_exact_wins_over_foreign_slug(bubble_apps, monkeypatch):
     """Priorité dossier-exact (même logique que _resolve_atelier_target) : un
     dossier APPS/app-dep exact gagne même si « app-dep » est AUSSI le slug
-    d'une autre app (app-dep-v3) — pas de refus « ambigu » à tort."""
+    d'une autre app (app-dep-v3) — pas de refus « ambigu » à tort. Contacts
+    directs du slug app-dep : app-exemple (consommateur) uniquement."""
     _make_app(bubble_apps, "app-dep", slug="app-dep")  # dossier exact = slug d'une autre app
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(builtins, "input", lambda *a: "o")
@@ -252,10 +253,10 @@ def test_group_mount_folder_exact_wins_over_foreign_slug(bubble_apps, monkeypatc
     rc = actions_mod._atelier_group_mount(_con(), "app-dep")
     assert rc == 0
     assert "app-dep-v3" not in created  # jamais résolu par le slug jumeau
+    assert "app-cpta" not in created  # consommateur d'app-exemple : hors bulle directe
     rec = ws_groups.get_group("app-dep")
     assert rec is not None and rec.root == "app-dep"
-    # Bulle du slug « app-dep » : app-exemple (consommateur) + app-cpta (transitif)
-    assert sorted(created) == ["app-cpta", "app-dep", "app-exemple"]
+    assert sorted(created) == ["app-dep", "app-exemple"]
 
 
 def test_group_mount_user_refusal_returns_zero(bubble_apps, monkeypatch):
