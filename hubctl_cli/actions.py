@@ -5205,7 +5205,7 @@ def _after_remove_bookkeeping(console, folder: str, *, dry_run: bool = False) ->
 
 def action_atelier(console, app_slug: str, *, dry_run: bool = False,
                    maj: bool = False, prod: bool = False, ref: str | None = None,
-                   solo: bool = False, oui: bool = False) -> None:
+                   solo: bool = False, oui: bool = False) -> int | None:
     """Atelier d'une app : créer / mettre à jour (--maj) / déployer en prod (--prod) / supprimer.
 
     - Atelier inexistant, sans flags → montage groupé (bulle deps + consommateurs,
@@ -5213,6 +5213,10 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
     - --maj [--ref R] → _update_workshop (test d'une montée de version sur le clone)
     - --prod → _ship_workshop (déploie origin/main validé, puis supprime l'atelier)
     - Sinon (interactif, TTY requis) → menu 4 choix
+
+    Retour : le rc du montage groupé (0 ok / 1 échec / 2 refusé) sur le chemin
+    création-groupe — pour que script/CI distinguent un refus d'un succès ;
+    None sur tous les autres chemins (comportement historique inchangé).
     """
     con = console or _console
     import sys as _sys
@@ -5264,8 +5268,9 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
             return
     elif not _ws_exists(app_slug):
         # Atelier groupé (Task 4) : bulle complète deps + consommateurs.
-        _atelier_group_mount(con, app_slug, dry_run=dry_run, oui=oui)
-        return
+        # Le rc (0/1/2) est retourné tel quel — un refus ne doit JAMAIS
+        # ressembler à un succès pour un script/CI (Global Constraints).
+        return _atelier_group_mount(con, app_slug, dry_run=dry_run, oui=oui)
 
     # ── MENU INTERACTIF (atelier existant) ──
     ws = _ws_read_env(app_slug)

@@ -237,6 +237,50 @@ def test_solo_bypasses_group(bubble_apps, monkeypatch):
     assert not ws_groups.manifest_path().exists()
 
 
+# ── Propagation du rc de refus jusqu'à l'exit process (fix revue round 1) ────
+
+
+def test_action_atelier_group_path_returns_refusal_rc(bubble_apps, monkeypatch):
+    """action_atelier, chemin création-groupe : retourne le rc du montage —
+    hors-TTY sans oui → 2 (script/CI doit pouvoir distinguer un refus)."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    rc = actions_mod.action_atelier(_con(), "app-exemple")
+    assert rc == 2
+
+
+def test_action_atelier_group_path_returns_capacity_rc(bubble_apps, monkeypatch):
+    """Refus de capacité → rc 2 remonté par action_atelier ; succès → 0."""
+    monkeypatch.setattr(actions_mod, "_ws_used_ports",
+                        lambda: set(range(10000, 10500)))  # 0 port API libre
+    rc = actions_mod.action_atelier(_con(), "app-exemple")
+    assert rc == 2
+
+    # Succès complet (oui=True, création simulée) → rc 0
+    monkeypatch.setattr(actions_mod, "_ws_used_ports", lambda: set())
+    monkeypatch.setattr(actions_mod, "_create_workshop",
+                        lambda c, slug, dry_run=False: True)
+    rc = actions_mod.action_atelier(_con(), "app-exemple", oui=True)
+    assert rc == 0
+
+
+def test_dispatch_atelier_propagates_group_refusal_rc(monkeypatch):
+    """Le dispatch `atelier` remonte le rc d'action_atelier tel quel (2 = refus
+    montage groupe) ; None (chemins menu/--maj/--prod/--solo) → 0."""
+    import hubctl_cli.__main__ as m
+    monkeypatch.setattr(m, "_resolve_mode", lambda args: "dev")
+    monkeypatch.setattr(m, "action_atelier", lambda **kwargs: 2)
+    assert m.main(["atelier", "shop"]) == 2
+
+
+def test_dispatch_atelier_none_rc_stays_zero(monkeypatch):
+    """action_atelier retournant None (menu, --maj, --prod, --solo) → exit 0,
+    comportement historique inchangé."""
+    import hubctl_cli.__main__ as m
+    monkeypatch.setattr(m, "_resolve_mode", lambda args: "dev")
+    monkeypatch.setattr(m, "action_atelier", lambda **kwargs: None)
+    assert m.main(["atelier", "shop"]) == 0
+
+
 # ── _after_remove_bookkeeping (consommé par Task 5) ──────────────────────────
 
 

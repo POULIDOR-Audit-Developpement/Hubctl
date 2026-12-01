@@ -636,10 +636,12 @@ def _run(args) -> int:
             print("❌ precisez un slug d'app, ou --close-all pour fermer tous les ateliers actifs.")
             return 2
         try:
-            action_atelier(console=console, app_slug=args.app, dry_run=global_dry_run,
-                           maj=args.atelier_maj, prod=args.atelier_prod, ref=args.ref,
-                           solo=args.atelier_solo, oui=args.atelier_yes)
-            return 0
+            rc = action_atelier(console=console, app_slug=args.app, dry_run=global_dry_run,
+                                maj=args.atelier_maj, prod=args.atelier_prod, ref=args.ref,
+                                solo=args.atelier_solo, oui=args.atelier_yes)
+            # Chemin création-groupe : rc du montage (0 ok / 1 échec / 2 refusé).
+            # None (menu, --maj, --prod, --solo) → 0, comportement historique.
+            return rc if isinstance(rc, int) else 0
         except Exception as e:
             print(f"❌ atelier a echoue : {e}")
             return 1
