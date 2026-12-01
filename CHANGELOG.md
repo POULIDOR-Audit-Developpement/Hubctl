@@ -31,7 +31,16 @@
   dans `_remove_workshop`, la prod n'est jamais touchée).
 - **Doc skills** : `app-workshop-mover` (§ « Atelier groupé ») et
   `app-dependencies` (isolation M2M AN-2, montage groupé automatique) mis à jour.
-- Suite complète : **1120 passed, 7 skipped** ; les 7 failed sont la baseline
+- **Fixes revue branche** : `GroupPlan.edges` restreint aux paires **de la
+  bulle** — une paire étrangère du parc ou un lien vers un slug fantôme ne
+  finit plus comme « lien du groupe » dans le manifeste ; Ctrl-C en milieu de
+  montage groupe → rollback des ateliers montés + bilan disque (`.workshop.env`
+  présents, vérité disque, rappel `./hubctl atelier --close-all`) puis KI
+  réémise ; résolution de l'entrée du montage groupe alignée sur
+  `_resolve_atelier_target` (dossier-exact prioritaire, même si son nom est le
+  slug d'une autre app) ; retrait du paramètre `dry_run` mort de
+  `_ws_group_capacity_check`. +4 tests.
+- Suite complète : **1124 passed, 7 skipped** ; les 7 failed sont la baseline
   préexistante de la suite, hors périmètre de cette release.
 
 ## [0.27.1] - 28 novembre 2026
