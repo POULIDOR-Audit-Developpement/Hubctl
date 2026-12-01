@@ -149,7 +149,11 @@ def build_parser() -> argparse.ArgumentParser:
                                 help="Avec --serve : fichier du token d'auth X-Atelier-Token "
                                      "(défaut : ~/.config/hubctl/atelier_token)")
     atelier_parser.add_argument("--yes", action="store_true", dest="atelier_yes", default=False,
-                                help="Avec --close-all : fermer sans confirmation interactive")
+                                help="Sans confirmation interactive : fermeture (--close-all) "
+                                     "ou montage du groupe atelier")
+    atelier_parser.add_argument("--solo", action="store_true", dest="atelier_solo", default=False,
+                                help="Montage mono-app historique : ne monter QUE l'app demandee, "
+                                     "sans la bulle de dependances (sans --solo : groupe complet)")
     atelier_parser.add_argument("--ref", default=None, metavar="REF",
                                 help="Branche ou tag a tester avec --maj (defaut: main)")
 
@@ -633,7 +637,8 @@ def _run(args) -> int:
             return 2
         try:
             action_atelier(console=console, app_slug=args.app, dry_run=global_dry_run,
-                           maj=args.atelier_maj, prod=args.atelier_prod, ref=args.ref)
+                           maj=args.atelier_maj, prod=args.atelier_prod, ref=args.ref,
+                           solo=args.atelier_solo, oui=args.atelier_yes)
             return 0
         except Exception as e:
             print(f"❌ atelier a echoue : {e}")

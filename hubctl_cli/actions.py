@@ -23,6 +23,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from hubctl_cli import hub_state, utils, env_manager, socle
+from hubctl_cli import dependencies, ws_groups
 from hubctl_cli import repair_engine
 from hubctl_cli.docker_pools import docker0_gateway, network_prune
 from hubctl_cli import park_checks
@@ -4961,17 +4962,270 @@ def _remove_workshop(console, app_slug: str, *, dry_run: bool = False) -> bool:
     return True
 
 
+# ── Atelier groupé (Task 4 / M2b — plan 2026-12-01-workshop-group-auto) ──
+# `./hubctl atelier X` monte la bulle complète de X : ses dépendances ET ses
+# consommateurs, transitivement (dépendances.py, lecture disque des
+# depends.yaml), avec confirmation, garde de capacité AVANT tout montage,
+# rollback partiel et manifeste APPS/.workshop-groups.json (ws_groups).
+# --solo conserve l'ancien montage mono-app. Ordre pinné (spec §2) :
+# GROUPE → ÉTAT → CAPACITÉ → CONFIRM → MONTAGE → ÉCHEC → MANIFEST.
+
+
+def _resolve_atelier_target(app_input: str) -> str | None:
+    """Résout l'entrée ``atelier X`` (nom de dossier OU slug APP_SLUG) en NOM
+    DE DOSSIER APPS/.
+
+    Priorité : nom de dossier exact (``APPS/<X>/`` existe) — utile quand le
+    nom de dossier ≠ slug ; sinon le slug est résolu via
+    ``dependencies.resolve_app_dirs``. Retourne None (avec message) si
+    inconnu, et si le slug est ambigu (>1 dossier) — jamais « premier trié ».
+    """
+    exact = hub_state.APPS_DIR / app_input
+    if exact.is_dir():
+        return app_input
+    dirs = dependencies.resolve_app_dirs(app_input)
+    if not dirs:
+        _console.print(f"[red]✗ App inconnue : « {app_input} » (ni dossier APPS/, "
+                       "ni slug APP_SLUG).[/red]")
+        return None
+    if len(dirs) > 1:
+        names = ", ".join(sorted(d.name for d in dirs))
+        _console.print(f"[red]✗ Slug « {app_input} » ambigu : {len(dirs)} dossiers "
+                       f"candidats ({names}) — précisez le nom de dossier exact.[/red]")
+        return None
+    return dirs[0].name
+
+
+def _ws_free_subnet_count(used_cidrs: set[str]) -> int:
+    """Nombre de /24 libres du pool atelier (10.210.0.0/24 ×_WS_SUBNET_COUNT),
+    même logique d'overlap que ``_find_free_subnet`` (CIDR malformés ignorés)."""
+    taken = []
+    for c in used_cidrs:
+        c = c.strip()
+        if not c:
+            continue
+        try:
+            taken.append(ipaddress.ip_network(c, strict=False))
+        except ValueError:
+            continue
+    free = 0
+    for i in range(_WS_SUBNET_COUNT):
+        cand = ipaddress.ip_network(f"{_WS_SUBNET_BASE}.{i}.0/24")
+        if not any(cand.overlaps(t) for t in taken):
+            free += 1
+    return free
+
+
+def _ws_group_capacity_check(console, count: int, *, dry_run: bool = False) -> bool:
+    """Capacité atelier pour monter ``count`` apps d'un coup — appelé AVANT
+    tout montage (refus explicite > choix silencieux).
+
+    Vrai si >= ``count`` ports API libres (10000-10499), >= ``count`` ports FE
+    (5200-5699) et >= ``count`` subnets libres du pool 10.210.0/24 ×64 ; les
+    ports utilisés = ``_ws_used_ports() | _ws_session_ports`` (ateliers
+    existants + allocations de la session). ``_ws_used_subnets()`` → None
+    (état docker inconnu) ⇒ refus : on n'alloue jamais un subnet à l'aveugle.
+    Sinon faux + raisons affichées.
+    """
+    con = console or _console
+    if count <= 0:
+        return True
+    used_ports = _ws_used_ports() | _ws_session_ports
+    free_api = sum(1 for p in range(_WS_API_PORT_START, _WS_API_PORT_END + 1)
+                   if p not in used_ports)
+    free_fe = sum(1 for p in range(_WS_FE_PORT_START, _WS_FE_PORT_END + 1)
+                  if p not in used_ports)
+    reasons: list[str] = []
+    if free_api < count:
+        reasons.append(f"ports API libres : {free_api} (< {count} requis, "
+                       f"plage {_WS_API_PORT_START}-{_WS_API_PORT_END})")
+    if free_fe < count:
+        reasons.append(f"ports FE libres : {free_fe} (< {count} requis, "
+                       f"plage {_WS_FE_PORT_START}-{_WS_FE_PORT_END})")
+    used_subnets = _ws_used_subnets()
+    if used_subnets is None:
+        reasons.append("état docker inconnu — pool de subnets invérifiable "
+                       "(on n'alloue jamais à l'aveugle)")
+    else:
+        free_subnets = _ws_free_subnet_count(used_subnets)
+        if free_subnets < count:
+            reasons.append(f"subnets libres : {free_subnets} (< {count} requis, "
+                           f"pool {_WS_SUBNET_BASE}.0/24 ×{_WS_SUBNET_COUNT})")
+    if reasons:
+        con.print(f"[red]✗ Capacité atelier insuffisante pour {count} app(s) — "
+                  "montage refusé (avant tout montage) :[/red]")
+        for reason in reasons:
+            con.print(f"  - {reason}")
+        return False
+    return True
+
+
+def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
+                         oui: bool = False) -> int:
+    """Monte la bulle atelier complète d'une app : deps + consommateurs
+    transitifs (Task 4, spec §2), en réutilisant ``_create_workshop`` /
+    ``_remove_workshop`` inchangées.
+
+    Ordre pinné : GROUPE → ÉTAT → CAPACITÉ → CONFIRM → MONTAGE → ÉCHEC →
+    MANIFEST. Les membres ayant déjà un ``.workshop.env`` sont réutilisés et
+    JAMAIS touchés. Sur le premier échec de création : rollback (ordre
+    inverse) des SEULS dossiers montés par CETTE opération.
+
+    Retour : 0 = monté (ou rien à faire / refus utilisateur / dry-run),
+    1 = échec (rollback partiel effectué), 2 = refusé (slug ambigu/inconnu,
+    capacité insuffisante, confirmation hors TTY sans ``oui``).
+    """
+    con = console or _console
+    import sys as _sys
+
+    # ── 1. GROUPE : résolution du dossier racine ──
+    dirs = dependencies.resolve_app_dirs(root_folder)
+    if len(dirs) > 1:
+        names = ", ".join(sorted(d.name for d in dirs))
+        con.print(f"[red]✗ Slug « {root_folder} » ambigu : {len(dirs)} dossiers "
+                  f"candidats ({names}) — montage refusé, précisez le nom de "
+                  "dossier exact.[/red]")
+        return 2
+    if len(dirs) == 1:
+        root_folder = dirs[0].name
+    else:
+        d = hub_state.APPS_DIR / root_folder
+        if not (d.is_dir() and (d / "docker-compose.yml").is_file()):
+            con.print(f"[red]✗ App inconnue : « {root_folder} » — montage refusé.[/red]")
+            return 2
+    root_slug = dependencies._app_slug(hub_state.APPS_DIR / root_folder)
+
+    # ── 2. ÉTAT : bulle transitive → à monter / réutilisées ──
+    plan = dependencies.resolve_group(root_slug)
+    to_mount: list[str] = []
+    reused: list[str] = []
+    for slug in plan.members:
+        if slug == root_slug:
+            folder = root_folder  # déjà résolu à l'étape 1 (dossier exact prioritaire)
+        else:
+            mdirs = dependencies.resolve_app_dirs(slug)
+            if len(mdirs) != 1:
+                # fantôme (0) ou ambigu (>1) : warning de resolve_group tracé,
+                # exclu du montage — jamais « premier trié ».
+                con.print(f"[yellow]⚠ {slug} : dossier non résoluble de façon unique "
+                          "— exclu du montage.[/yellow]")
+                continue
+            folder = mdirs[0].name
+        if _ws_exists(folder):
+            reused.append(folder)  # atelier existant : JAMAIS touché
+        else:
+            to_mount.append(folder)
+
+    # ── 3. CAPACITÉ : avant TOUT montage ──
+    if not _ws_group_capacity_check(con, len(to_mount), dry_run=dry_run):
+        return 2
+
+    # ── 4. RÉCAP + CONFIRMATION ──
+    direct = [s for s in plan.direct_deps if s != plan.root]
+    dependents = [s for s in plan.dependents if s != plan.root]
+    con.print(f"[bold]Groupe atelier « {plan.root} » (racine : {root_folder}) :[/bold]")
+    con.print(f"  Déps directes : {', '.join(direct) or '—'}")
+    con.print(f"  Consommateurs : {', '.join(dependents) or '—'}")
+    con.print(f"  À monter ({len(to_mount)}) : {', '.join(to_mount) or '—'}")
+    con.print(f"  Déjà en atelier ({len(reused)}) : {', '.join(reused) or '—'} "
+              "(réutilisées, jamais touchées)")
+    for warning in plan.warnings:
+        con.print(f"[yellow]{warning}[/yellow]")
+    con.print(f"[dim]  Coût : {len(to_mount)} clones DB, builds jusqu'à 600 s/app.[/dim]")
+
+    if not dry_run and not oui:
+        if not _sys.stdin.isatty():
+            con.print("[red]✗ Mode non interactif : ajoutez --yes pour confirmer "
+                      "le montage du groupe.[/red]")
+            return 2
+        try:
+            answer = input(f"Monter le groupe ({len(to_mount)} apps) ? [o/N] : ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            con.print("[dim]Annulé.[/dim]")
+            return 0
+        if answer not in ("o", "oui", "y", "yes"):
+            con.print("[dim]Annulé — rien de monté.[/dim]")
+            return 0
+
+    # ── 5. MONTAGE séquentiel + rollback partiel ──
+    mounted_now: list[str] = []
+    for folder in to_mount:
+        if _create_workshop(con, folder, dry_run=dry_run):
+            mounted_now.append(folder)
+            continue
+        con.print(f"[red]✗ Échec du montage de « {folder} » — rollback des "
+                  f"{len(mounted_now)} atelier(s) monté(s) par cette opération…[/red]")
+        for done in reversed(mounted_now):
+            try:
+                if _remove_workshop(con, done, dry_run=dry_run):
+                    continue
+                con.print(f"[red]✗ Rollback de « {done} » en échec.[/red]")
+            except Exception as e:
+                con.print(f"[red]✗ Rollback de « {done} » : {e}[/red]")
+        return 1
+
+    # ── 6. MANIFESTE (succès complet uniquement, jamais en dry-run) ──
+    if not dry_run:
+        ws_groups.add_or_replace(ws_groups.GroupRecord(
+            root=root_folder,
+            created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            mounted=sorted(mounted_now),
+            reused=sorted(reused),
+            # Auto-arête dégénérée (depends.yaml qui s'auto-référence) : filtrée.
+            edges=[list(e) for e in plan.edges if e[0] != e[1]],
+        ))
+        con.print(f"[green]✓ Groupe atelier monté : {len(mounted_now)} créé(s), "
+                  f"{len(reused)} réutilisé(s) — racine « {root_folder} ».[/green]")
+    return 0
+
+
+def _after_remove_bookkeeping(console, folder: str, *, dry_run: bool = False) -> None:
+    """Bilan manifeste après toute suppression mono-app d'atelier (Task 4 ;
+    branchée dans le menu choix 3, ``_ship_workshop`` et ``--close-all`` par
+    Task 5).
+
+    - ``folder`` est la racine d'un groupe → fermeture groupée
+      (``_close_group``, définie par Task 5 — résolue dynamiquement pour
+      rester un no-op sûr tant que Task 5 n'est pas mergée) ;
+    - sinon (satellite) → ``ws_groups.detach_app(folder)`` : sort le dossier
+      des groupes du manifeste, racines touchées annoncées en warning.
+    """
+    con = console or _console
+    if ws_groups.get_group(folder) is not None:
+        closer = globals().get("_close_group")
+        if closer is not None:
+            closer(con, folder, dry_run=dry_run)
+        return
+    if dry_run:
+        return
+    for root in ws_groups.detach_app(folder):
+        con.print(f"[yellow]⚠ « {folder} » retiré du groupe atelier « {root} » "
+                  "(manifeste mis à jour).[/yellow]")
+
+
 def action_atelier(console, app_slug: str, *, dry_run: bool = False,
-                   maj: bool = False, prod: bool = False, ref: str | None = None) -> None:
+                   maj: bool = False, prod: bool = False, ref: str | None = None,
+                   solo: bool = False, oui: bool = False) -> None:
     """Atelier d'une app : créer / mettre à jour (--maj) / déployer en prod (--prod) / supprimer.
 
-    - Atelier inexistant, sans flags → création (clone DB + 2e instance Compose)
+    - Atelier inexistant, sans flags → montage groupé (bulle deps + consommateurs,
+      Task 4) ; --solo → ancien montage mono-app ; --yes confirme sans prompt
     - --maj [--ref R] → _update_workshop (test d'une montée de version sur le clone)
     - --prod → _ship_workshop (déploie origin/main validé, puis supprime l'atelier)
     - Sinon (interactif, TTY requis) → menu 4 choix
     """
     con = console or _console
     import sys as _sys
+
+    # Task 4 (atelier groupé) : l'entrée peut être un slug (APP_SLUG du .env)
+    # autant qu'un nom de dossier — résolue tôt pour que les gardes suivantes
+    # (app_dir/compose) portent sur le vrai dossier. --solo et les flags
+    # --maj/--prod conservent la sémantique historique dossier-exact.
+    if not solo and not maj and not prod:
+        resolved = _resolve_atelier_target(app_slug)
+        if resolved is None:
+            return  # inconnu ou ambigu : message déjà affiché
+        app_slug = resolved
 
     app_dir = hub_state.APPS_DIR / app_slug
     ws_slug = _ws_project(app_slug)
@@ -5003,8 +5257,14 @@ def action_atelier(console, app_slug: str, *, dry_run: bool = False,
         return
 
     # ── CRÉATION (atelier inexistant) ──
-    if not _ws_exists(app_slug):
-        _create_workshop(con, app_slug, dry_run=dry_run)
+    if solo:
+        # Ancien comportement (--solo) : montage mono-app, exactement comme avant.
+        if not _ws_exists(app_slug):
+            _create_workshop(con, app_slug, dry_run=dry_run)
+            return
+    elif not _ws_exists(app_slug):
+        # Atelier groupé (Task 4) : bulle complète deps + consommateurs.
+        _atelier_group_mount(con, app_slug, dry_run=dry_run, oui=oui)
         return
 
     # ── MENU INTERACTIF (atelier existant) ──
