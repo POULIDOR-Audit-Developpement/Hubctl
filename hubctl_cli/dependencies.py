@@ -44,7 +44,7 @@ class DepEdge:
 class GroupPlan:
     root: str                       # slug
     members: list[str]              # slugs triés, root inclus
-    edges: list[tuple[str, str]]    # paires non orientées triées, dédupliquées (slugs)
+    edges: list[tuple[str, str]]    # paires non orientées DE LA BULLE, triées, dédupliquées (slugs)
     direct_deps: list[str]          # slugs triés
     dependents: list[str]           # slugs triés
     warnings: list[str]             # messages FR non bloquants
@@ -135,7 +135,9 @@ def resolve_group(root: str, edges: list[DepEdge] | None = None) -> GroupPlan:
     ``edges=None`` → les arêtes sont lues sur le disque (``build_edges()``).
     Les slugs traversés sans aucun dossier installé sont exclus des membres
     avec un warning (dépendance fantôme) ; un slug ambigu reste membre avec
-    un warning — les warnings ne sont JAMAIS bloquants."""
+    un warning — les warnings ne sont JAMAIS bloquants. Les ``edges`` du plan
+    ne contiennent que les paires **de la bulle** (les deux bouts membres) :
+    jamais une paire étrangère du parc ni un lien vers un fantôme."""
     if edges is None:
         edges = build_edges()
 
@@ -179,8 +181,15 @@ def resolve_group(root: str, edges: list[DepEdge] | None = None) -> GroupPlan:
                 f"⚠ {slug} : slug ambigu — {len(dirs)} dossiers candidats "
                 f"({names}) ; l'opération pourra demander laquelle utiliser")
 
-    # Arêtes non orientées, dédupliquées, triées ; deps/dependents du root.
-    undirected = sorted({(min(e.source, e.target), max(e.source, e.target)) for e in edges})
+    # Arêtes non orientées DE LA BULLE : restreintes aux membres effectifs du
+    # groupe — une paire étrangère du parc (aucun bout dans la bulle) ou un
+    # lien vers un slug fantôme (exclu des membres) ne doit jamais finir comme
+    # « lien du groupe » dans le manifeste. Dédupliquées, triées ;
+    # deps/dependents du root inchangés (vue d'ensemble, warnings à l'appui).
+    member_set = set(members)
+    undirected = sorted({(min(e.source, e.target), max(e.source, e.target))
+                         for e in edges
+                         if e.source in member_set and e.target in member_set})
     direct_deps = sorted({e.target for e in edges if e.source == root})
     dependents = sorted({e.source for e in edges if e.target == root})
 

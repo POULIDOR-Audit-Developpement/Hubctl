@@ -130,6 +130,27 @@ def test_resolve_group_cycle(apps):
     assert plan.edges == [("A", "B")]
 
 
+def test_resolve_group_edges_restricted_to_bubble(apps):
+    """Les edges du plan ne contiennent que les paires DE LA BULLE (revue) :
+    une paire étrangère D→E — D et E existant comme apps, hors bulle — n'y
+    figure JAMAIS (sinon le manifeste de groupe affiche des liens étrangers),
+    members inchangés ; une arête de la bulle vers un slug INCONNU reste hors
+    edges (fantôme : warning + exclusion, pas de régression)."""
+    for name in ("A", "B", "D", "E"):
+        _make_app(apps, name)
+    edges = [
+        DepEdge(source="A", target="B"),
+        DepEdge(source="B", target="A"),
+        DepEdge(source="D", target="E"),          # paire étrangère au parc
+        DepEdge(source="B", target="inconnu-x"),  # dep fantôme d'un membre
+    ]
+    plan = dependencies.resolve_group("A", edges)
+    assert plan.members == ["A", "B"]
+    # AUCUNE paire avec D ou E ; pas de lien vers le fantôme non plus
+    assert plan.edges == [("A", "B")]
+    assert any("inconnu-x" in w for w in plan.warnings)
+
+
 def test_resolve_group_unknown_slug_warning(apps):
     # edges=None → build_edges() lit le disque ; dep sans dossier → exclu + warning
     _make_app(
