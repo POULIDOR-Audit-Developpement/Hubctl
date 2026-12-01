@@ -6,8 +6,9 @@
 Fondation de l'« atelier groupé » (plan 2026-12-01-workshop-group-auto) :
 lit les ``depends.yaml`` des apps (``APPS/<dossier>/depends.yaml`` puis la
 variante ``backend/depends.yaml``, gabarit skill app-dependencies) et calcule
-la **bulle transitive 2 directions** d'une app — ses dépendances directes ET
-ses dependents, transitivement — pour opérer tout le groupe d'un coup.
+la **bulle des contacts directs** d'une app — ses dépendances directes ET
+ses consommateurs directs, sans expansion transitive (directive du
+01/12/2026 : ne pas monter la totalité du parc pour tester une app).
 
 Contrats :
 - tolérance : ``depends.yaml`` absent ou cassé → pas de dépendance (app
@@ -17,10 +18,9 @@ Contrats :
   fallback le nom du dossier (même convention que
   ``pra_restore._resolve_app_dir``) ; un slug porté par >1 dossier est
   **ambigu** (signalé, jamais bloquant) ;
-- ``resolve_group`` = DFS non orienté (les arêtes comptent dans les deux
-  sens) avec ``visited`` anti-cycle ; membres et arêtes triés pour un
-  résultat déterministe ; warnings non bloquants (déps fantômes exclus,
-  slugs ambigus inclus).
+- ``resolve_group`` = voisinage à 1 saut (les arêtes comptent dans les deux
+  sens) ; membres et arêtes triés pour un résultat déterministe ; warnings
+  non bloquants (déps fantômes exclus, slugs ambigus inclus).
 
 Consommateurs : Task 4 (action ``atelier`` groupée) et Task 5 (fermeture
 de groupe) — signatures pinnées, ne pas renommer.
@@ -129,11 +129,14 @@ def build_edges() -> list[DepEdge]:
 
 
 def resolve_group(root: str, edges: list[DepEdge] | None = None) -> GroupPlan:
-    """Bulle transitive 2 directions d'une app : ses dépendances et ses
-    dependents, récursivement (DFS non orienté + visited anti-cycle).
+    """Bulle des **contacts directs** d'une app : ses dépendances directes et
+    ses consommateurs directs — sans expansion transitive (directive du
+    01/12/2026 : monter la totalité du parc pour tester une app serait
+    contre-productif ; ex. réel : la bulle transitive de l'app centrale du parc = 25 ateliers,
+    ses contacts directs = 4).
 
     ``edges=None`` → les arêtes sont lues sur le disque (``build_edges()``).
-    Les slugs traversés sans aucun dossier installé sont exclus des membres
+    Les slugs en contact sans aucun dossier installé sont exclus des membres
     avec un warning (dépendance fantôme) ; un slug ambigu reste membre avec
     un warning — les warnings ne sont JAMAIS bloquants. Les ``edges`` du plan
     ne contiennent que les paires **de la bulle** (les deux bouts membres) :
@@ -141,30 +144,22 @@ def resolve_group(root: str, edges: list[DepEdge] | None = None) -> GroupPlan:
     if edges is None:
         edges = build_edges()
 
-    # Adjacence non orientée : chaque arête compte dans les deux sens.
-    adj: dict[str, set[str]] = {}
+    # Contacts directs de la racine : chaque arête incidente compte dans les
+    # deux sens (déps directes + consommateurs directs). Pas de DFS : un
+    # contact d'un contact n'est PAS un contact.
+    direct: set[str] = set()
     for e in edges:
-        adj.setdefault(e.source, set()).add(e.target)
-        adj.setdefault(e.target, set()).add(e.source)
-
-    # DFS itératif, visited anti-cycle.
-    visited: set[str] = set()
-    stack = [root]
-    while stack:
-        slug = stack.pop()
-        if slug in visited:
-            continue
-        visited.add(slug)
-        for nxt in sorted(adj.get(slug, ())):
-            if nxt not in visited:
-                stack.append(nxt)
+        if e.source == root:
+            direct.add(e.target)
+        if e.target == root:
+            direct.add(e.source)
 
     # Membres triés : la racine est toujours membre ; les slugs traversés
     # sont filtrés par existence disque (fantôme → warning + exclusion).
     slug_dirs = build_slug_dirs()
     members: list[str] = []
     warnings: list[str] = []
-    for slug in sorted(visited):
+    for slug in sorted(direct | {root}):
         if slug == root:
             members.append(slug)
             continue

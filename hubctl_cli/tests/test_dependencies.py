@@ -96,7 +96,7 @@ def test_build_slug_dirs_detects_ambiguity(apps):
 # ── resolve_group (bulle transitive 2 directions) ────────────────────────────
 
 
-def test_resolve_group_two_directions_transitive(apps):
+def test_resolve_group_direct_contacts_no_transitive_expansion(apps):
     # Les 4 slugs existent sur disque (sinon warning fantôme + exclusion)
     for name in ("app-exemple", "app-dep", "app-cpta", "gotenberg"):
         _make_app(apps, name)
@@ -106,13 +106,14 @@ def test_resolve_group_two_directions_transitive(apps):
         DepEdge(source="app-dep", target="gotenberg"),
     ]
     plan = dependencies.resolve_group("app-exemple", edges)
-    # Bulle transitive 2 directions, triée, root inclus
-    assert plan.members == ["app-cpta", "app-dep", "app-exemple", "gotenberg"]
-    # Arêtes non orientées, dédupliquées, triées
+    # Contacts directs uniquement : deps directes + consommateurs directs.
+    # gotenberg (dep d'un contact) est HORS bulle — pas d'expansion transitive
+    assert plan.members == ["app-cpta", "app-dep", "app-exemple"]
+    assert "gotenberg" not in plan.members
+    # Arêtes non orientées de la bulle, dédupliquées, triées
     assert plan.edges == [
         ("app-cpta", "app-exemple"),
         ("app-dep", "app-exemple"),
-        ("app-dep", "gotenberg"),
     ]
     # root=app-exemple : dep directe app-dep, dependent app-cpta
     assert plan.direct_deps == ["app-dep"]
@@ -135,7 +136,9 @@ def test_resolve_group_edges_restricted_to_bubble(apps):
     une paire étrangère D→E — D et E existant comme apps, hors bulle — n'y
     figure JAMAIS (sinon le manifeste de groupe affiche des liens étrangers),
     members inchangés ; une arête de la bulle vers un slug INCONNU reste hors
-    edges (fantôme : warning + exclusion, pas de régression)."""
+    edges. Sous sémantique contacts directs, le fantôme d'un NON-racine (B)
+    ne déclenche pas de warning : seuls les contacts de la racine sont
+    évalués — le filet de sécurité reste la vue ateliers (missing_deps)."""
     for name in ("A", "B", "D", "E"):
         _make_app(apps, name)
     edges = [
@@ -148,7 +151,7 @@ def test_resolve_group_edges_restricted_to_bubble(apps):
     assert plan.members == ["A", "B"]
     # AUCUNE paire avec D ou E ; pas de lien vers le fantôme non plus
     assert plan.edges == [("A", "B")]
-    assert any("inconnu-x" in w for w in plan.warnings)
+    assert not any("inconnu-x" in w for w in plan.warnings)
 
 
 def test_resolve_group_unknown_slug_warning(apps):
