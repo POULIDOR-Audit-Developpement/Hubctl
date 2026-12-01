@@ -1,3 +1,39 @@
+## [0.28.0] - 1 décembre 2026
+### 🫧 Atelier groupé — la bulle de dépendances 2 directions montée d'un coup (hubctl 0.28.0)
+
+- **Ajout : `hubctl_cli/dependencies.py`** — graphe des dépendances lu **sur disque**
+  (`depends.yaml` à la racine de l'app ou variante `backend/`) et **bulle transitive
+  2 directions** (`resolve_group`) : dépendances ET consommateurs, récursivement
+  (DFS non orienté + visited anti-cycle). Dépendance fantôme (aucune app installée
+  ne porte le slug) → warning + exclusion ; slug ambigu → warning ; warnings
+  jamais bloquants.
+- **Ajout : `hubctl_cli/ws_groups.py`** — manifeste des groupes atelier
+  `APPS/.workshop-groups.json` (load/save, `get_group`, `add_or_replace`,
+  `remove_group`, `detach_app`, `clear_all`), lu en lecture seule par la vue
+  ateliers du Hub.
+- **Montage groupé automatique** : `./hubctl atelier X` (sans flag) monte désormais
+  la **bulle complète** de X — récapitulatif avant confirmation, garde de capacité
+  AVANT tout montage (`_ws_group_capacity_check` : ports API 10000-10499, ports FE
+  5200-5699, subnets 10.210.0/24 ×64 — refus explicite plutôt que choix silencieux,
+  état docker inconnu ⇒ refus), ateliers préexistants réutilisés et JAMAIS touchés,
+  rollback (ordre inverse) des SEULS dossiers montés par l'opération au premier
+  échec. **`--solo`** redonne l'ancien montage mono-app.
+- **`_resolve_atelier_target`** : l'entrée `atelier X` accepte indifféremment le nom
+  de dossier APPS/ (priorité) ou le slug `APP_SLUG` du `.env` ; slug ambigu
+  (> 1 dossier) ou inconnu → refus nommé, jamais « premier trié ».
+- **rc propagé** (fix) : le rc du montage groupé (0 monté / 1 échec / 2 refusé —
+  slug ambigu, capacité insuffisante, confirmation hors TTY sans `--yes`) remonte
+  jusqu'à l'exit process : script/CI distinguent un refus d'un succès.
+- **Fermeture groupée** : la racine d'un groupe referme la bulle pilotée par le
+  manifeste (`_close_group` — récap avant fermeture, `reused` jamais touchés,
+  idempotent, échec non bloquant avec manifeste mis à jour, bilan explicite) ;
+  `--prod` (ship) et `--close-all` referment aussi les groupes (`down -v` uniquement
+  dans `_remove_workshop`, la prod n'est jamais touchée).
+- **Doc skills** : `app-workshop-mover` (§ « Atelier groupé ») et
+  `app-dependencies` (isolation M2M AN-2, montage groupé automatique) mis à jour.
+- Suite complète : **1120 passed, 7 skipped** ; les 7 failed sont la baseline
+  préexistante de la suite, hors périmètre de cette release.
+
 ## [0.27.1] - 28 novembre 2026
 ### 🏭 Cycle atelier sans fantôme — purge registre, anti-zombie, volumes externes (hubctl 0.27.x)
 
