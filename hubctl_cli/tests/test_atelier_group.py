@@ -9,11 +9,14 @@ MONTAGE → ÉCHEC → MANIFEST) :
   (APP_SLUG du .env) ; ambigu/inconnu → None avec message ;
 - ``_ws_group_capacity_check`` : >= N ports API (10000-10499) + >= N ports FE
   (5200-5699) + >= N subnets libres (10.210.0/24 ×64) ; docker inconnu → refus ;
-- ``_atelier_group_mount`` : rc 0 ok / 1 échec (rollback des seuls dossiers
-  montés par CETTE opération, ordre inverse) / 2 refusé (slug ambigu,
-  capacité, confirm hors TTY sans ``oui``) ; manifeste écrit UNIQUEMENT sur
+- ``_atelier_group_mount`` : rc 0 ok (monté, rien à faire, refus utilisateur
+  « n » ou dry-run) / 1 échec (rollback des seuls dossiers montés par CETTE
+  opération, ordre inverse) / 2 refusé (slug ambigu/inconnu, capacité,
+  confirm hors TTY sans ``oui``) ; Ctrl-C en milieu de série → même rollback +
+  bilan disque + KeyboardInterrupt réémise ; manifeste écrit UNIQUEMENT sur
   succès complet (jamais en dry-run) ; ateliers préexistants réutilisés,
-  JAMAIS touchés ;
+  JAMAIS touchés ; entrée résolue comme ``_resolve_atelier_target``
+  (dossier-exact prioritaire) ;
 - ``action_atelier(--solo)`` : ancien chemin mono-app conservé.
 
 Aucun docker réel : ``_create_workshop``/``_remove_workshop`` sont mockés
@@ -198,6 +201,75 @@ def test_group_mount_rollback_on_partial_failure(bubble_apps, monkeypatch):
     assert created == ["app-cpta", "app-exemple"]  # ordre trié, arrêt au 1er échec
     assert removed == ["app-cpta"]            # rollback du seul monté par CETTE opération
     assert not ws_groups.manifest_path().exists()  # aucun manifeste sur échec
+
+
+def test_group_mount_keyboard_interrupt_rolls_back_and_bilans(bubble_apps, monkeypatch):
+    """Ctrl-C en milieu de série (2e création) → même contrat que l'échec :
+    rollback best-effort du 1er monté (ordre inverse), AUCUN manifeste, PLUS
+    le bilan disque (vérité `.workshop.env` + rappel --close-all), puis KI
+    RÉEMISE (le CLI gère déjà KeyboardInterrupt)."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(builtins, "input", lambda *a: "o")
+    # app-dep-v3 préexistant → réutilisé et présent au bilan (vérité disque)
+    (bubble_apps / "app-dep-v3" / ".workshop.env").write_text(
+        "APP_SLUG=x-ws\nAPI_PORT=10000\nFRONTEND_PORT=5200\n", encoding="utf-8")
+    created, removed = [], []
+    outcomes = iter([True, KeyboardInterrupt()])
+
+    def fake_create(c, slug, dry_run=False):
+        created.append(slug)
+        outcome = next(outcomes)
+        if outcome is True:
+            return True
+        raise outcome  # KeyboardInterrupt (BaseException) réémise
+
+    monkeypatch.setattr(actions_mod, "_create_workshop", fake_create)
+    monkeypatch.setattr(actions_mod, "_remove_workshop",
+                        lambda c, slug, dry_run=False: removed.append(slug) or True)
+
+    con = _con()
+    with pytest.raises(KeyboardInterrupt):
+        actions_mod._atelier_group_mount(con, "app-exemple")
+    assert created == ["app-cpta", "app-exemple"]   # arrêt net à la 2e création
+    assert removed == ["app-cpta"]             # rollback du seul monté par CETTE opération
+    assert not ws_groups.manifest_path().exists()  # aucun manifeste sur interruption
+    printed = [str(c.args[0]) for c in con.print.call_args_list if c.args]
+    assert any("Bilan disque" in p for p in printed)          # bilan affiché
+    assert any("app-dep-v3" in p for p in printed)        # vérité disque (réutilisée)
+    assert any("--close-all" in p for p in printed)           # mention récupération
+
+
+def test_group_mount_folder_exact_wins_over_foreign_slug(bubble_apps, monkeypatch):
+    """Priorité dossier-exact (même logique que _resolve_atelier_target) : un
+    dossier APPS/app-dep exact gagne même si « app-dep » est AUSSI le slug
+    d'une autre app (app-dep-v3) — pas de refus « ambigu » à tort."""
+    _make_app(bubble_apps, "app-dep", slug="app-dep")  # dossier exact = slug d'une autre app
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(builtins, "input", lambda *a: "o")
+    created = []
+    monkeypatch.setattr(actions_mod, "_create_workshop",
+                        lambda c, slug, dry_run=False: created.append(slug) or True)
+    rc = actions_mod._atelier_group_mount(_con(), "app-dep")
+    assert rc == 0
+    assert "app-dep-v3" not in created  # jamais résolu par le slug jumeau
+    rec = ws_groups.get_group("app-dep")
+    assert rec is not None and rec.root == "app-dep"
+    # Bulle du slug « app-dep » : app-exemple (consommateur) + app-cpta (transitif)
+    assert sorted(created) == ["app-cpta", "app-exemple", "app-dep"]
+
+
+def test_group_mount_user_refusal_returns_zero(bubble_apps, monkeypatch):
+    """Confirmation refusée (réponse « n ») → rc 0, _create_workshop jamais
+    appelé, aucun manifeste (comportement historique, T4 carry)."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(builtins, "input", lambda *a: "n")
+    created = []
+    monkeypatch.setattr(actions_mod, "_create_workshop",
+                        lambda c, slug, dry_run=False: created.append(slug) or True)
+    rc = actions_mod._atelier_group_mount(_con(), "app-exemple")
+    assert rc == 0
+    assert created == []
+    assert not ws_groups.manifest_path().exists()
 
 
 def test_dry_run_mounts_nothing(bubble_apps, monkeypatch):

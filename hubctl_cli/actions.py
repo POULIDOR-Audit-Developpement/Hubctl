@@ -5020,7 +5020,7 @@ def _ws_free_subnet_count(used_cidrs: set[str]) -> int:
     return free
 
 
-def _ws_group_capacity_check(console, count: int, *, dry_run: bool = False) -> bool:
+def _ws_group_capacity_check(console, count: int) -> bool:
     """Capacité atelier pour monter ``count`` apps d'un coup — appelé AVANT
     tout montage (refus explicite > choix silencieux).
 
@@ -5092,6 +5092,33 @@ def _confirm_or_refuse(con, prompt: str, *, oui: bool, refuse_msg: str,
     return None
 
 
+def _rollback_mounted(con, mounted_now: list[str], *, dry_run: bool = False) -> None:
+    """Rollback best-effort (ordre inverse) des SEULS ateliers montés par CETTE
+    opération — partagé entre le chemin échec et le chemin Ctrl-C. Jamais
+    bloquant : un rollback en échec est signalé, la boucle continue."""
+    for done in reversed(mounted_now):
+        try:
+            if _remove_workshop(con, done, dry_run=dry_run):
+                continue
+            con.print(f"[red]✗ Rollback de « {done} » en échec.[/red]")
+        except Exception as e:
+            con.print(f"[red]✗ Rollback de « {done} » : {e}[/red]")
+
+
+def _ws_group_bilan_disque(con, folders: list[str]) -> None:
+    """Bilan des `.workshop.env` présents (vérité disque) après une interruption
+    (Ctrl-C) en milieu de montage groupe : aucun manifeste n'est écrit dans ce
+    cas — la liste réelle des ateliers restants fait foi, avec le rappel de
+    récupération ``./hubctl atelier --close-all`` (ne dépend pas du manifeste)."""
+    present = sorted(f for f in folders if _ws_exists(f))
+    con.print("[bold]Bilan disque — `.workshop.env` présents dans le groupe :[/bold]")
+    if present:
+        con.print(f"  {len(present)} atelier(s) encore en place : {', '.join(present)}")
+    else:
+        con.print("  aucun — tous les montages de cette opération ont été annulés.")
+    con.print("[dim]  Récupération : ./hubctl atelier --close-all.[/dim]")
+
+
 def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
                          oui: bool = False) -> int:
     """Monte la bulle atelier complète d'une app : deps + consommateurs
@@ -5099,9 +5126,14 @@ def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
     ``_remove_workshop`` inchangées.
 
     Ordre pinné : GROUPE → ÉTAT → CAPACITÉ → CONFIRM → MONTAGE → ÉCHEC →
-    MANIFEST. Les membres ayant déjà un ``.workshop.env`` sont réutilisés et
-    JAMAIS touchés. Sur le premier échec de création : rollback (ordre
-    inverse) des SEULS dossiers montés par CETTE opération.
+    MANIFEST. La résolution de l'entrée suit la même priorité que
+    ``_resolve_atelier_target`` : dossier APPS/ exact d'abord (même si son nom
+    est aussi le slug d'une autre app), sinon résolution par slug. Les membres
+    ayant déjà un ``.workshop.env`` sont réutilisés et JAMAIS touchés. Sur le
+    premier échec de création comme sur un Ctrl-C en milieu de série :
+    rollback (ordre inverse) des SEULS dossiers montés par CETTE opération —
+    le Ctrl-C ajoute le bilan disque puis RÉÉMET l'interruption (le CLI gère
+    déjà KeyboardInterrupt) ; aucun manifeste n'est écrit dans ces deux cas.
 
     Retour : 0 = monté (ou rien à faire / refus utilisateur / dry-run),
     1 = échec (rollback partiel effectué), 2 = refusé (slug ambigu/inconnu,
@@ -5109,21 +5141,12 @@ def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
     """
     con = console or _console
 
-    # ── 1. GROUPE : résolution du dossier racine ──
-    dirs = dependencies.resolve_app_dirs(root_folder)
-    if len(dirs) > 1:
-        names = ", ".join(sorted(d.name for d in dirs))
-        con.print(f"[red]✗ Slug « {root_folder} » ambigu : {len(dirs)} dossiers "
-                  f"candidats ({names}) — montage refusé, précisez le nom de "
-                  "dossier exact.[/red]")
-        return 2
-    if len(dirs) == 1:
-        root_folder = dirs[0].name
-    else:
-        d = hub_state.APPS_DIR / root_folder
-        if not (d.is_dir() and (d / "docker-compose.yml").is_file()):
-            con.print(f"[red]✗ App inconnue : « {root_folder} » — montage refusé.[/red]")
-            return 2
+    # ── 1. GROUPE : résolution du dossier racine (dossier exact prioritaire,
+    #    même logique/priorité que _resolve_atelier_target) ──
+    resolved = _resolve_atelier_target(root_folder)
+    if resolved is None:
+        return 2  # inconnu ou ambigu : message déjà affiché
+    root_folder = resolved
     root_slug = dependencies._app_slug(hub_state.APPS_DIR / root_folder)
 
     # ── 2. ÉTAT : bulle transitive → à monter / réutilisées ──
@@ -5148,7 +5171,7 @@ def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
             to_mount.append(folder)
 
     # ── 3. CAPACITÉ : avant TOUT montage ──
-    if not _ws_group_capacity_check(con, len(to_mount), dry_run=dry_run):
+    if not _ws_group_capacity_check(con, len(to_mount)):
         return 2
 
     # ── 4. RÉCAP + CONFIRMATION ──
@@ -5173,22 +5196,28 @@ def _atelier_group_mount(console, root_folder: str, *, dry_run: bool = False,
         if verdict is not None:
             return verdict
 
-    # ── 5. MONTAGE séquentiel + rollback partiel ──
+    # ── 5. MONTAGE séquentiel + rollback (échec OU Ctrl-C) ──
     mounted_now: list[str] = []
-    for folder in to_mount:
-        if _create_workshop(con, folder, dry_run=dry_run):
-            mounted_now.append(folder)
-            continue
-        con.print(f"[red]✗ Échec du montage de « {folder} » — rollback des "
-                  f"{len(mounted_now)} atelier(s) monté(s) par cette opération…[/red]")
-        for done in reversed(mounted_now):
-            try:
-                if _remove_workshop(con, done, dry_run=dry_run):
-                    continue
-                con.print(f"[red]✗ Rollback de « {done} » en échec.[/red]")
-            except Exception as e:
-                con.print(f"[red]✗ Rollback de « {done} » : {e}[/red]")
-        return 1
+    try:
+        for folder in to_mount:
+            if _create_workshop(con, folder, dry_run=dry_run):
+                mounted_now.append(folder)
+                continue
+            con.print(f"[red]✗ Échec du montage de « {folder} » — rollback des "
+                      f"{len(mounted_now)} atelier(s) monté(s) par cette opération…[/red]")
+            _rollback_mounted(con, mounted_now, dry_run=dry_run)
+            return 1
+    except KeyboardInterrupt:
+        # Garde-fou Ctrl-C (spec § garde-fous) : interruption en milieu de
+        # série → même contrat que l'échec (rollback best-effort des seuls
+        # montés de CETTE opération, ordre inverse) + bilan des `.workshop.env`
+        # présents (vérité disque, aucun manifeste écrit ici), puis réémission
+        # de l'interruption — le CLI gère déjà KeyboardInterrupt.
+        con.print(f"[yellow]⚠ Interruption (Ctrl-C) — rollback des {len(mounted_now)} "
+                  "atelier(s) monté(s) par cette opération…[/yellow]")
+        _rollback_mounted(con, mounted_now, dry_run=dry_run)
+        _ws_group_bilan_disque(con, to_mount + reused)
+        raise
 
     # ── 6. MANIFESTE (succès complet uniquement, jamais en dry-run) ──
     if not dry_run:
