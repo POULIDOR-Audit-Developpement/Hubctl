@@ -306,6 +306,57 @@ def test_status_cache_ttl(monkeypatch, tmp_path):
     assert len(fetches) > first_round
 
 
+def test_status_collect_parallel(monkeypatch, tmp_path):
+    """Cache miss (force=True) : la collecte des statuts (méta + submodules)
+    est PARALLÉLISÉE — chaque ``_component_status`` fait un ``git fetch``
+    réseau (~1,7 s × 7 dépôts ≈ 11 s en séquentiel, retour diagnostic).
+    La fake ci-dessous trace la concurrence réelle (compteur d'activité
+    sous Lock, sleep 0,2 s) : au moins 2 tâches doivent se chevaucher
+    (une implémentation séquentielle donne peak = 1) et la durée totale
+    doit rester sous la somme des durées individuelles."""
+    rels = ["HUB_base", "HUBCSS", "APPS/alpha", "APPS/beta", "DOCS_PORTAIL"]
+    for rel in rels:
+        (tmp_path / rel).mkdir(parents=True)
+    monkeypatch.setattr(update_serve.park_checks, "_submodule_paths",
+                        lambda _root: set(rels))
+
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def fake_status(parc_root: Path, rel: str) -> dict:
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.2)
+        with lock:
+            state["active"] -= 1
+        return {
+            "name": parc_root.name if rel == "." else Path(rel).name,
+            "path": rel,
+            "version": None,
+            "version_target": None,
+            "branch": None,
+            "commits_behind": 0,
+            "dirty": False,
+            "drifted": [],
+            "deployment": False,
+            "update_available": False,
+            "error": None,
+        }
+
+    monkeypatch.setattr(update_serve, "_component_status", fake_status)
+
+    start = time.monotonic()
+    status = update_serve.collect_update_status(tmp_path, force=True)
+    elapsed = time.monotonic() - start
+
+    # méta + les 5 submodules initialisés (répertoires présents) collectés
+    assert status["meta"]["path"] == "."
+    assert sorted(status["components"]) == sorted(rels)
+    assert state["peak"] >= 2  # concurrence prouvée (séquentiel → 1)
+    assert elapsed < 0.2 * (1 + len(rels))  # < somme des durées individuelles
+
+
 # ── État + exécution du job (Task 2, spec §5.2) ─────────────────────────────
 
 
