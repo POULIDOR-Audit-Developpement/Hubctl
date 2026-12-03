@@ -300,6 +300,15 @@ def collect_update_status(parc_root: Path, *, force: bool = False) -> dict:
     consommateur (sérialiseur HTTP) ne peut pas muter le cache interne.
     Les submodules déclarés mais jamais initialisés (répertoire absent)
     sont exclus de ``components``.
+
+    Le cycle fetch d'un cache miss est PARALLÉLISÉ : méta + submodules
+    sont sondés en même temps dans un ``ThreadPoolExecutor`` (workers
+    bornés — chaque tâche étant un ``git fetch`` réseau ~1,7 s, la
+    collecte d'un parc complet reste proche du coût d'UN dépôt). La
+    logique par dépôt reste exactement ``_component_status`` (jamais de
+    levée, contrats d'erreur inchangés) ; les résultats sont regroupés
+    dans le même ordre qu'avant et le cache n'est écrit qu'après
+    résolution complète.
     """
     global _STATUS_CACHE, _STATUS_TS
     parc_root = Path(parc_root)
@@ -307,12 +316,14 @@ def collect_update_status(parc_root: Path, *, force: bool = False) -> dict:
     if not force and _STATUS_CACHE is not None and (now - _STATUS_TS) < _STATUS_TTL:
         return copy.deepcopy(_STATUS_CACHE)
 
-    meta = _component_status(parc_root, ".")
-    components: dict[str, dict] = {}
-    for rel in sorted(park_checks._submodule_paths(parc_root)):
-        if not (parc_root / rel).is_dir():
-            continue
-        components[rel] = _component_status(parc_root, rel)
+    rels = [rel for rel in sorted(park_checks._submodule_paths(parc_root))
+            if (parc_root / rel).is_dir()]
+    tasks: list[str] = [".", *rels]  # "." = méta, en tête — même shape qu'avant
+    with ThreadPoolExecutor(max_workers=min(32, len(tasks))) as pool:
+        collected = list(pool.map(lambda rel: _component_status(parc_root, rel),
+                                  tasks))
+    meta = collected[0]
+    components: dict[str, dict] = dict(zip(rels, collected[1:]))
 
     status = {
         "service": "ok",
