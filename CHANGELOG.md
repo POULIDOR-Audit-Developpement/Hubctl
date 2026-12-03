@@ -1,3 +1,12 @@
+## [0.28.2] - 3 décembre 2026
+
+### ⚡ `update serve` : collecte de statut parallélisée (~11 s → ~2 s)
+- `collect_update_status` (`hubctl_cli/update_serve.py`) : le cycle de cache miss (TTL 60 s expiré ou `force=True`) sondait le méta + les 6 submodules **séquentiellement** — chaque dépôt coûte un `git fetch` réseau (~1,7 s) + ~6 subprocess git, soit ~11 s par collecte sur le parc réel ; c'était la latence d'affichage de la page « Mises à jour » du Hub à chaque `?refresh=1`.
+- Désormais méta + submodules sont sondés **en parallèle** dans un `ThreadPoolExecutor` (workers bornés `min(32, nb tâches)`, module déjà importé pour le worker de job) : la collecte d'un parc complet revient au coût du dépôt le plus lent.
+- Contrats inchangés : la logique par dépôt reste exactement `_component_status` (jamais de levée, erreurs isolées dans `error`), résultats dans le même ordre, cache mémoire écrit uniquement après résolution complète, `copy.deepcopy` au hit, sémantique `force` intacte.
+- Tests : `test_status_collect_parallel` épingle la concurrence (pic de tâches simultanées ≥ 2, une implémentation séquentielle échoue) — TDD rouge prouvé puis vert ; suite complète **1132 passed, 7 skipped**.
+- Complément front côté HUB_base 3.123.1 : l'ouverture de l'onglet Mises à jour ne force plus `?refresh=1` (servie par ce cache TTL).
+
 ## [0.28.1] - 1 décembre 2026
 
 ### ⚡ Bulle = contacts directs (directive 01/12/2026)
