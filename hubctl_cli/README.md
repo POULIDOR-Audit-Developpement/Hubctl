@@ -188,6 +188,15 @@ l'activation (créé par n'importe quel lancement de `./hubctl`).
 
 Toutes les confirmations sont des **choix** (Oui/Non), pas de la saisie libre.
 
+**Mettre à jour une app** : `./hubctl update app <slug>` (`--yes` hors terminal
+interactif) — même moteur et même transaction que le Hub : plan, point de
+restauration, bascule courte, porte de santé avec version attendue, retour
+arrière base comprise. `./hubctl update apps-scan` donne l'état du parc (apps
+gérées, non gérées avec leur raison, atelier actif, arbre suivi modifié) ;
+`./hubctl update "*"` fait le Hub puis les apps gérées, en série. Un atelier
+actif sur l'app (marqueur `.workshop.env`) refuse la mise à jour avant toute
+soumission.
+
 **Ajouter une app** : `./hubctl app install <url-git>` (une commande, l'app
 tourne — cf. ci-dessous). La retirer : `./hubctl app remove <slug>`
 (compose down -v, backup, dossier supprimé).
