@@ -27,6 +27,10 @@ from hubctl_cli import dependencies, ws_groups
 from hubctl_cli import repair_engine
 from hubctl_cli.docker_pools import docker0_gateway, network_prune
 from hubctl_cli import park_checks
+from hubctl_cli.engine_client import (
+    action_update_hub_via_engine,
+    action_update_source,
+)
 
 import string as _string_module
 
@@ -3617,11 +3621,16 @@ def _update_targets_pool(con, targets: list[str], *, dry_run: bool) -> int:
 
 
 def action_update(console=None, targets: list[str] | None = None, *,
-                  dry_run: bool = False) -> int:
+                  dry_run: bool = False, yes: bool = False) -> int:
     """Mise à jour ciblée : hub, une ou plusieurs apps (slug), ou tout (« * »/« all »).
 
     Sans cible, lève ValueError (le CLI affiche l'usage sans rien exécuter).
-    Retourne le nombre d'échecs (0 = succès).
+    Le Hub passe par le moteur de jobs (`action_update_hub_via_engine`,
+    tâche 15 — UNE seule soumission, jamais l'ancien chemin in-process) ;
+    les autres cibles gardent le chemin existant (livraison 2 pour les
+    apps). Le Hub est bloquant : en échec, les apps ne sont pas touchées
+    (elles dépendent du Hub pour le M2M). Retourne le nombre d'échecs ou le
+    code du moteur pour la cible hub (0/1/2/3/4).
     """
     con = console or _console
     if not targets:
@@ -3635,6 +3644,19 @@ def action_update(console=None, targets: list[str] | None = None, *,
         return 1
 
     _ensure_jwt_keys(console, dry_run=dry_run)
+
+    if "hub" in resolved:
+        # Tâche 15 : le Hub est mis à jour PAR le moteur — la CLI soumet,
+        # affiche le plan, approuve sur confirmation et suit le journal.
+        engine_rc = action_update_hub_via_engine(con, dry_run=dry_run, yes=yes)
+        resolved = [t for t in resolved if t != "hub"]
+        if engine_rc != 0:
+            if resolved:
+                con.print("[red]✗ Hub en échec — apps non mises à jour "
+                          "(elles dépendent du Hub).[/red]")
+            return engine_rc
+        if not resolved:
+            return 0
 
     return _update_targets_pool(con, resolved, dry_run=dry_run)
 

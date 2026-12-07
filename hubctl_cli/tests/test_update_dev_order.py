@@ -130,24 +130,29 @@ def test_rollback_reup_uses_dev_mode(monkeypatch):
 
 
 def test_update_all_hub_failure_blocks_apps(monkeypatch):
-    """`update all` : hub en échec → les apps ne sont jamais touchées."""
+    """`update all` : hub en échec (moteur, tâche 15) → les apps ne sont
+    jamais touchées (elles dépendent du Hub pour le M2M)."""
     executed: list[str] = []
 
-    def fake_update_target(con, name, *, dry_run):
-        executed.append(name)
-        return name != "hub"  # le hub échoue
+    def fake_engine(console, *, dry_run=False, yes=False, **kw):
+        return 1  # la mise à jour du hub échoue côté moteur
 
+    monkeypatch.setattr(actions, "action_update_hub_via_engine", fake_engine)
     monkeypatch.setattr(actions.hub_state, "get_active_apps",
                         lambda: [mock.Mock(name="a"), mock.Mock(name="b")])
     monkeypatch.setattr(actions.hub_state, "APP_NAMES",
                         ["a", "b"], raising=False)
     monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
     monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
-    monkeypatch.setattr(actions, "_update_target", fake_update_target)
+
+    def spy_pool(con, names, *, dry_run):
+        executed.extend(names)
+        return 0
+    monkeypatch.setattr(actions, "_update_targets_pool", spy_pool)
 
     rc = actions.action_update(console=Console(), targets=["*"])
-    assert rc >= 1
-    assert executed == ["hub"], "les apps ne doivent pas être mises à jour"
+    assert rc == 1
+    assert executed == [], "les apps ne doivent pas être mises à jour"
 
 
 def test_update_mode_defaults_to_prod_without_explicit_flags(monkeypatch):

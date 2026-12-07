@@ -256,6 +256,22 @@ def test_parser_update_targets():
     assert p.parse_args(["update", "all"]).targets == ["all"]
 
 
+def test_parser_update_client_options():
+    """Tâche 15 : `--yes` (approbation non interactive), `--set-source` /
+    `--set-source-pat-stdin` / `--show-source` (source et PAT, spec §10)."""
+    p = build_parser()
+    a = p.parse_args(["update", "hub", "--yes"])
+    assert a.update_yes is True and a.targets == ["hub"]
+    b = p.parse_args(["update", "--set-source", "https://github.com/o/meta.git",
+                      "--set-source-pat-stdin"])
+    assert b.update_set_source == "https://github.com/o/meta.git"
+    assert b.update_set_source_pat_stdin is True and b.update_show_source is False
+    c = p.parse_args(["update", "--show-source"])
+    assert c.update_show_source is True and c.update_set_source is None
+    d = p.parse_args(["update", "hub"])
+    assert d.update_yes is False and d.update_set_source is None
+
+
 def test_parser_atelier():
     p = build_parser()
     args = p.parse_args(["atelier", "shop"])
@@ -362,6 +378,101 @@ def test_dispatch_update_propage_le_nombre_echecs(monkeypatch):
         rc = m.main(["update", "app-exemple"])
     assert rc == 2
     fn.assert_called_once()
+
+
+# ── Tâche 15 : `update hub` devient client du moteur ─────────────────────────
+
+
+def test_cli_update_hub_dispatches_to_engine(monkeypatch):
+    """`hubctl update hub` passe par `action_update_hub_via_engine` (une
+    seule soumission) et ne touche PLUS à l'ancien chemin in-process."""
+    from hubctl_cli import actions
+
+    seen: dict = {}
+
+    def fake_engine(console, *, dry_run=False, yes=False, **kwargs):
+        seen["yes"] = yes
+        return 0
+
+    monkeypatch.setattr(actions, "action_update_hub_via_engine", fake_engine)
+    monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
+    monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("le hub ne doit plus passer par _update_targets_pool")
+
+    monkeypatch.setattr(actions, "_update_targets_pool", forbidden)
+    assert m.main(["update", "hub"]) == 0
+    assert seen == {"yes": False}
+
+
+def test_cli_update_hub_propage_yes(monkeypatch):
+    from hubctl_cli import actions
+
+    seen: dict = {}
+
+    def fake_engine(console, *, dry_run=False, yes=False, **kwargs):
+        seen["yes"] = yes
+        return 0
+
+    monkeypatch.setattr(actions, "action_update_hub_via_engine", fake_engine)
+    monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
+    monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
+    assert m.main(["update", "hub", "--yes"]) == 0
+    assert seen == {"yes": True}
+
+
+def test_cli_update_app_keeps_legacy_path(monkeypatch):
+    """Une app (slug) garde le chemin existant — le moteur n'est JAMAIS
+    appelé pour une app en livraison 1 (les apps suivent en livraison 2)."""
+    from types import SimpleNamespace
+
+    from hubctl_cli import actions
+
+    monkeypatch.setattr(actions.hub_state, "get_active_apps",
+                        lambda: [SimpleNamespace(name="app-exemple")])
+    monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
+    monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("le moteur ne doit pas être appelé pour une app")
+
+    monkeypatch.setattr(actions, "action_update_hub_via_engine", forbidden)
+    pool = mock.Mock(return_value=0)
+    monkeypatch.setattr(actions, "_update_targets_pool", pool)
+    assert m.main(["update", "app-exemple"]) == 0
+    pool.assert_called_once()
+    assert pool.call_args.args[1] == ["app-exemple"]
+
+
+def test_cli_update_show_source_dispatches(monkeypatch):
+    from hubctl_cli import actions
+
+    spy = mock.Mock(return_value=0)
+    monkeypatch.setattr(actions, "action_update_source", spy)
+    assert m.main(["update", "--show-source"]) == 0
+    spy.assert_called_once_with(console=mock.ANY, url=None,
+                                pat_stdin=False, show=True)
+
+
+def test_cli_update_set_source_dispatches(monkeypatch):
+    from hubctl_cli import actions
+
+    spy = mock.Mock(return_value=0)
+    monkeypatch.setattr(actions, "action_update_source", spy)
+    url = "https://github.com/org/meta.git"
+    assert m.main(["update", "--set-source", url, "--set-source-pat-stdin"]) == 0
+    spy.assert_called_once_with(console=mock.ANY, url=url,
+                                pat_stdin=True, show=False)
+
+
+def test_cli_update_source_flags_refuse_targets(monkeypatch):
+    from hubctl_cli import actions
+
+    spy = mock.Mock(return_value=0)
+    monkeypatch.setattr(actions, "action_update_source", spy)
+    assert m.main(["update", "hub", "--show-source"]) == 2
+    spy.assert_not_called()
 
 
 def test_dispatch_atelier_calls_action_atelier(monkeypatch):

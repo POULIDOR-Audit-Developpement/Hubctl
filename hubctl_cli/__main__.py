@@ -74,6 +74,24 @@ def build_parser() -> argparse.ArgumentParser:
                                metavar="CHEMIN",
                                help="Avec --serve : fichier du token d'auth X-Atelier-Token "
                                     "(défaut : ~/.config/hubctl/atelier_token)")
+    # Tâche 15 : `update hub` devient client du moteur ; la source des
+    # mises à jour se configure sur l'hôte en attendant le réglage côté
+    # Hub (livraison 4). Le PAT ne va JAMAIS dans argv ni dans un journal.
+    update_parser.add_argument("--yes", dest="update_yes", action="store_true", default=False,
+                               help="Approuver le plan sans confirmation interactive "
+                                    "(requis hors terminal interactif)")
+    update_parser.add_argument("--set-source", dest="update_set_source", default=None, metavar="URL",
+                               help="Sans cible : enregistrer la source des mises à jour "
+                                    "(update_source.json sous ~/.config/hubctl) — "
+                                    "défaut : origin du méta vivant, en HTTPS")
+    update_parser.add_argument("--set-source-pat-stdin", dest="update_set_source_pat_stdin",
+                               action="store_true", default=False,
+                               help="Avec --set-source : lire le PAT sur stdin "
+                                    "(update_source.pat, mode 0600 — jamais en argv ni en journal)")
+    update_parser.add_argument("--show-source", dest="update_show_source", action="store_true",
+                               default=False,
+                               help="Sans cible : afficher la source configurée "
+                                    "(la valeur du PAT n'est jamais affichée)")
 
     # engine — point d'entrée INTERNE du moteur de jobs (tâche 12) : le
     # démon lance chaque job dans un sous-processus neuf `hubctl engine
@@ -569,13 +587,24 @@ def _run(args) -> int:
                 return 1
         # Plan unification updates (revue I4) : mode explicite uniquement,
         # jamais l'auto-détection atelier pour une mise à jour.
+        if (args.update_set_source or args.update_show_source
+                or args.update_set_source_pat_stdin):
+            # Tâche 15, spec §10 : la source se configure sur l'hôte — sans
+            # cible (la mise à jour, elle, passe par le moteur).
+            if args.targets:
+                print("❌ --set-source/--show-source ne prennent pas de cible.")
+                return 2
+            return actions.action_update_source(
+                console=console, url=args.update_set_source,
+                pat_stdin=args.update_set_source_pat_stdin,
+                show=args.update_show_source)
         hub_state.set_mode(_update_mode(args))
         try:
             if not args.targets:
                 _print_update_usage(console)
                 return 1
             return action_update(console=console, targets=args.targets,
-                                 dry_run=global_dry_run)
+                                 dry_run=global_dry_run, yes=args.update_yes)
         except Exception as e:
             print(f"❌ update a echoue : {e}")
             return 1

@@ -445,16 +445,24 @@ def test_action_update_compte_les_echecs(monkeypatch):
 
 
 def test_action_update_joker_passe_par_le_mem_chemin(monkeypatch):
-    """`update *` conserve le comportement « tout » de l'ancien update."""
+    """`update *` : le hub passe par le moteur (tâche 15), les apps gardent
+    le chemin existant — un seul appel moteur, jamais l'ancien flux hub."""
     seen = []
     monkeypatch.setattr(actions.hub_state, "get_active_apps", lambda: _apps("app-exemple"))
     monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
     monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
-    monkeypatch.setattr(actions, "_update_target",
-                        lambda con, name, *, dry_run: seen.append(name) or True)
+    engine_calls: list[dict] = []
+
+    def fake_engine(console, *, dry_run=False, yes=False, **kw):
+        engine_calls.append({"dry_run": dry_run, "yes": yes})
+        return 0
+    monkeypatch.setattr(actions, "action_update_hub_via_engine", fake_engine)
+    monkeypatch.setattr(actions, "_update_targets_pool",
+                        lambda con, names, *, dry_run: seen.extend(names) or 0)
     rc = actions.action_update(console=mock.MagicMock(), targets=["*"])
     assert rc == 0
-    assert seen == ["hub", "app-exemple"]
+    assert engine_calls == [{"dry_run": False, "yes": False}]
+    assert seen == ["app-exemple"], "le hub ne passe plus par le pool d'apps"
 
 
 def test_action_update_all_menu_delegue(monkeypatch):
