@@ -48,6 +48,11 @@ HOST_STEP_REMEDY = engine_host.HOST_STEP_REMEDY  # unique consigne (spec §9)
 # Veille entre deux sondes du suivi d'événements — seulement quand un
 # sondage n'a rien rapporté de nouveau (le journal avance → pas de veille).
 _POLL_INTERVAL = 1.0
+# Délai pendant lequel une coupure du démon est tolérée EN COURS DE SUIVI avant
+# de déclarer la perte : le passage de témoin (job qui change le code du moteur)
+# redémarre le démon en ~5 s (systemd RestartSec) ; 30 s couvre aussi une
+# machine lente. Une coupure plus longue reste une perte (code 4).
+_LOST_GRACE = 30.0
 
 _CONFIRM_WORDS = frozenset({"", "o", "oui", "y", "yes"})
 
@@ -313,11 +318,28 @@ def action_update_hub_via_engine(console, *, dry_run: bool = False,
     seen_seq = 0
     last_state: str | None = None
     approved = False
+    lost_since: float | None = None
     try:
         while True:
-            current = client.get_job(job_id)
+            try:
+                current = client.get_job(job_id)
+                events = client.events(job_id, after=seen_seq)
+                lost_since = None
+            except EngineUnreachable:
+                # Passage de témoin : un job qui change le code du moteur
+                # arrête son démon père une fois le verdict écrit ; systemd le
+                # relance en ~5 s. Une coupure courte n'est pas une perte.
+                now = time.monotonic()
+                if lost_since is None:
+                    lost_since = now
+                    con.print("  · démon injoignable (rechargement du moteur en"
+                              f" cours ?) — nouvelles tentatives pendant "
+                              f"{int(_LOST_GRACE)} s")
+                elif now - lost_since >= _LOST_GRACE:
+                    raise
+                time.sleep(_POLL_INTERVAL)
+                continue
             state = str(current.get("state") or "")
-            events = client.events(job_id, after=seen_seq)
             for event in events:
                 seen_seq = max(seen_seq, int(event.get("seq") or 0))
                 if event.get("type") == "state_changed":

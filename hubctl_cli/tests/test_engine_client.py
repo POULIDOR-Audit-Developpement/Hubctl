@@ -383,3 +383,49 @@ def test_update_source_show_never_prints_the_pat(tmp_path, monkeypatch):
     assert client.action_update_source(out, show=True) == 0
     assert "github.com/org/meta.git" in out.text
     assert "ghp_secret_value" not in out.text
+
+
+# ── Passage de témoin : le démon meurt 5 s juste après un job réussi ─────────
+# Constat recette VM 07/12 (scénario F) : une mise à jour qui change le code
+# du moteur se termine par le job qui arrête son démon père (systemd le
+# relance en ~5 s sur le code neuf) ; le client voyait « démon perdu » et
+# rendait 4 pour une mise à jour RÉUSSIE. Le suivi tolère donc une coupure
+# courte du démon avant de déclarer la perte.
+
+
+class _FlakyClient(_FakeClient):
+    """``get_job`` lève EngineUnreachable pendant ``outages`` appels
+    consécutifs à partir du ``at``-ième (coupure du démon en plein suivi)."""
+
+    def __init__(self, *, at, outages, **kw):
+        super().__init__(**kw)
+        self.calls = 0
+        self.at = at
+        self.outages = outages
+
+    def get_job(self, job_id):
+        self.calls += 1
+        if self.at <= self.calls < self.at + self.outages:
+            raise client.EngineUnreachable("démon injoignable (Connection refused)")
+        return super().get_job(job_id)
+
+
+def test_follow_survives_a_short_daemon_outage(monkeypatch):
+    monkeypatch.setattr(client, "_POLL_INTERVAL", 0)
+    fake = _FlakyClient(at=3, outages=4, states=["awaiting_approval", "running",
+                                                 "succeeded"])
+    out = _console()
+    rc = client.action_update_hub_via_engine(out, client=fake, yes=True)
+    assert rc == 0
+    assert "démon perdu" not in out.text
+    assert "rechargement" in out.text and "verdict : succeeded" in out.text
+
+
+def test_follow_gives_up_after_the_grace_period(monkeypatch):
+    monkeypatch.setattr(client, "_POLL_INTERVAL", 0)
+    monkeypatch.setattr(client, "_LOST_GRACE", 0.0)
+    fake = _FlakyClient(at=2, outages=10_000,
+                        states=["awaiting_approval", "running", "succeeded"])
+    out = _console()
+    rc = client.action_update_hub_via_engine(out, client=fake, yes=True)
+    assert rc == 4 and "démon perdu" in out.text
