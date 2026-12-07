@@ -499,6 +499,33 @@ def test_approve_values_written_0600(tmp_path):
         assert os.stat(job_path).st_mode & 0o777 == 0o600
 
 
+def test_create_job_refused_while_repair_cycle_running(tmp_path):
+    """Revue I5 : ``create_job`` (donc aussi POST /update/run via
+    ``legacy_run``) refuse (409) quand un cycle de réparation ``running``
+    FRAIS est sur le disque (one-shot 04:30 du timer) — même lecture disque
+    que ``start_repair`` — jamais de fetch/checkout concurrents avec le
+    moteur. Un ``running`` STALE (garde d'obsolescence) ne bloque pas."""
+    root = tmp_path / "journal"      # journal_root ; racine d'état = tmp_path
+    rdir = tmp_path / "repair"
+    rdir.mkdir(parents=True)
+    repair_engine._write_state(rdir / "state.json", {
+        "cycle_state": "running",
+        "started_at": datetime.now().astimezone().isoformat(timespec="seconds")})
+    code, payload = update_serve.create_job(root, kind="hub", subject="hub")
+    assert code == 409
+    assert payload["detail"] == "cycle de réparation en cours"
+    assert not root.exists() or not list(root.iterdir())  # aucun job créé
+    # cycle STALE : plus un cycle vivant → la création repasse
+    stale = (datetime.now().astimezone()
+             - timedelta(seconds=repair_engine._CYCLE_STALE_AFTER + 600))
+    repair_engine._write_state(rdir / "state.json", {
+        "cycle_state": "running",
+        "started_at": stale.isoformat(timespec="seconds")})
+    code, payload = update_serve.create_job(root, kind="hub", subject="hub")
+    assert code == 202
+    assert payload["job"]["state"] == "queued"
+
+
 def test_read_job_state_idle_when_missing(tmp_path):
     """Fichier absent OU JSON corrompu → {"state": "idle"}, jamais
     d'exception (lecture legacy de ``update_state.json`` — consommée par

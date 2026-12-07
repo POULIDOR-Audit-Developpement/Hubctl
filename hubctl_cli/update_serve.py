@@ -589,6 +589,12 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
       "non géré par cette livraison"})`` (lot 1 = mise à jour du Hub) ;
     - un exécutant vivant → ``(409, {"detail": "un job est déjà en
       cours", "job": <vue>})`` — file série globale ;
+    - un cycle de réparation ``running`` FRAIS sur le disque (one-shot
+      04:30 du timer) → ``(409, {"detail": "cycle de réparation en
+      cours", "repair": <état>})`` (revue I5) : même lecture disque que
+      ``start_repair`` (``read_repair_state`` et sa garde
+      d'obsolescence) — jamais de fetch/checkout concurrents avec le
+      moteur ; la racine d'état est le parent du ``journal_root`` ;
     - sinon, toute demande d'attente dépassée du même sujet (``queued``,
       ``awaiting_approval``, ``blocked_host_step``, ``interrupted``) est
       ``cancelled`` et son espace de travail supprimé ;
@@ -604,6 +610,10 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
     if busy is not None:
         return (409, {"detail": "un job est déjà en cours",
                       "job": job_view(busy, journal_root=root)})
+    repair_state = _repair_engine().read_repair_state(root.parent)
+    if repair_state.get("cycle_state") == "running":
+        return (409, {"detail": "cycle de réparation en cours",
+                      "repair": repair_state})
     work_root = root.parent / "work"
     for stale in engine_journal.list_jobs(root, limit=200):
         if (str(stale.get("subject") or "") == subject
