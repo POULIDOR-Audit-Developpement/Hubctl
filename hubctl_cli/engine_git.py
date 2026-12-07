@@ -150,7 +150,12 @@ def fetch_ref(run, live_repo: Path, url: str, ref: str, *, pat: str | None,
     (le journal de ``run`` recopie la ligne de commande), jamais dans la
     config écrite du clone.
     """
-    cmd = ["git", "fetch", "--no-tags", "--prune", url,
+    # --recurse-submodules=no : le fetch du méta (ou d'un composant) ne dépend
+    # JAMAIS des origins des sous-modules — git enchaînerait sinon un fetch
+    # récursif « on-demand » vers l'origin propre de chacun (constat recette VM
+    # 07/12 : origin morte → fetch du méta en échec). Le moteur récupère chaque
+    # sous-module lui-même, via son URL effective et le PAT (spec §10).
+    cmd = ["git", "fetch", "--no-tags", "--prune", "--recurse-submodules=no", url,
            f"+refs/heads/{ref}:refs/remotes/engine/{ref}"]
     result = run(cmd, cwd=live_repo, log_path=log_path,
                  env=_git_env(auth_env(pat)), timeout=timeout)

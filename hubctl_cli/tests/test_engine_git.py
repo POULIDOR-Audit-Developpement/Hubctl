@@ -300,3 +300,21 @@ def test_git_out_with_real_runner_captures_stdout(tmp_path):
     out = git.git_out(proc.run, "rev-parse", "HEAD", cwd=repo,
                       log_path=tmp_path / "l.log")
     assert out == sha
+
+
+# ── Le fetch du méta ne dépend jamais des origins des sous-modules ───────────
+# Constat recette VM 07/12 : `git fetch` du méta enchaîne un fetch récursif
+# « on-demand » des sous-modules vers leur origin propre ; une origin morte
+# (bundle de labo, dépôt sans droit) fait échouer le fetch du méta lui-même,
+# alors que le moteur récupère chaque sous-module via son URL effective et le
+# PAT (spec §10). Le moteur désactive donc cette récursion.
+def test_fetch_ref_never_recurses_into_submodules(tmp_path):
+    remote, live = _bare_with_commit(tmp_path)
+    calls = []
+    def spy(cmd, **kw):
+        calls.append(list(cmd)); return real_run(cmd, **kw)
+    git.fetch_ref(spy, live, str(remote), "main", pat=None,
+                  log_path=tmp_path / "l.log", timeout=60)
+    fetches = [c for c in calls if c[:2] == ["git", "fetch"]]
+    assert fetches, "un git fetch est attendu"
+    assert all("--recurse-submodules=no" in c for c in fetches), fetches
