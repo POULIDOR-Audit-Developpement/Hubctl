@@ -563,3 +563,119 @@ def test_successful_rollback_purges_its_restore_point(tmp_path):
     assert [c for c, _ in runner.calls if c[:2] == ["docker", "rmi"]] == [
         ["docker", "rmi", "hub_base-hub-api:rollback-3.100.0"],
         ["docker", "rmi", "hub_base-hub-frontend:rollback-3.100.0"]]
+
+
+# ── Tâche 11 : étapes hôte bloquantes et décisions de reprise ────────────────
+
+
+def _blocked_by_host_step(tmp_path):
+    """(fixture, job-id) d'un job arrêté en blocked_host_step avant toute
+    mutation (une unité systemd a changé dans la cible)."""
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner()
+    step = [{"id": "unit:hubctl-update.service", "detail": "gabarit modifié"}]
+    tx = _tx(fx, runner, host_check=lambda *a, **k: step)
+    txmod.execute(tx)
+    assert tx.job["state"] == "blocked_host_step"
+    return fx, tx.job["id"]
+
+
+def test_host_step_blocks_before_any_mutation(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner()
+    step = [{"id": "unit:hubctl-update.service", "detail": "gabarit modifié"}]
+    tx = _tx(fx, runner, host_check=lambda *a, **k: step)
+    txmod.execute(tx)
+    assert tx.job["state"] == "blocked_host_step"
+    assert tx.job["plan"]["host_steps"] == step
+    assert not [c for c, _ in runner.calls if c[0] == "docker" and c[1] in ("tag", "exec", "compose")]
+
+
+def test_blocked_host_step_carries_the_single_remedy(tmp_path):
+    fx, job_id = _blocked_by_host_step(tmp_path)
+    job = jrn.read_job(fx.journal_root, job_id)
+    # une seule consigne, dans le plan et dans le verdict
+    assert job["plan"]["remedy"] == "sudo ./install.sh"
+    assert job["verdict"]["remedy"] == "sudo ./install.sh"
+
+
+def test_recheck_resumes_without_rebuilding(tmp_path):
+    fx, job_id = _blocked_by_host_step(tmp_path)          # job laissé en blocked_host_step
+    jrn.set_state(fx.journal_root, job_id, "blocked_host_step",
+                  request={**jrn.read_job(fx.journal_root, job_id)["request"], "recheck": True})
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner, host_check=lambda *a, **k: [], job_id=job_id)
+    txmod.execute(tx)
+    assert tx.job["state"] == "awaiting_approval"          # ni approuvé ni en auto-approbation
+    assert not [c for c, _ in runner.calls if "build" in c]
+
+
+def test_recheck_still_blocked_keeps_the_updated_list(tmp_path):
+    fx, job_id = _blocked_by_host_step(tmp_path)
+    jrn.set_state(fx.journal_root, job_id, "blocked_host_step",
+                  request={**jrn.read_job(fx.journal_root, job_id)["request"], "recheck": True})
+    other = [{"id": "compose:docker-compose", "detail": "compose trop ancien"}]
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner, host_check=lambda *a, **k: other, job_id=job_id)
+    txmod.execute(tx)
+    assert tx.job["state"] == "blocked_host_step"
+    assert tx.job["plan"]["host_steps"] == other           # liste à jour
+
+
+def test_recovery_after_switch_started_rolls_back(tmp_path):
+    job = {"state": "running", "switch_started": True}
+    events = [{"type": "switch_started"}, {"type": "step_started"}]
+    assert txmod.decide_recovery(job, events) == "rollback"
+
+
+def test_recovery_before_switch_marks_interrupted(tmp_path):
+    assert txmod.decide_recovery({"state": "preparing", "switch_started": False}, []) == "interrupted"
+
+
+def test_decide_recovery_ignores_non_active_states(tmp_path):
+    assert txmod.decide_recovery({"state": "succeeded"}, []) is None
+    assert txmod.decide_recovery({"state": "failed"}, []) is None
+    assert txmod.decide_recovery({"state": "rolled_back"}, []) is None
+    assert txmod.decide_recovery({"state": "awaiting_approval"}, []) is None
+    assert txmod.decide_recovery({"state": "blocked_host_step"}, []) is None
+    assert txmod.decide_recovery({"state": "rolling_back"}, []) == "rollback"
+
+
+def test_resume_reruns_prepare_after_interruption(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner)
+    txmod.prepare(tx)                                     # premier plan
+    old_sha = tx.job["plan"]["target_sha"]
+    job_id = tx.job["id"]
+    # coupure avant la bascule → interrupted ; la cible bouge ; reprise demandée
+    jrn.set_state(fx.journal_root, job_id, "interrupted",
+                  request={"resume": True})
+    new_sha = helpers.publish_release(fx, "3.102.0")
+    tx.job.clear()
+    tx.job.update(jrn.read_job(fx.journal_root, job_id))
+    assert txmod.execute(tx) == 1
+    assert tx.job["state"] == "awaiting_approval"          # nouveau plan, nouvelle approbation
+    assert tx.job["plan"]["target_sha"] == new_sha != old_sha
+    assert tx.job["plan"]["to_version"] == "3.102.0"
+
+
+def test_rolling_back_job_resumes_its_rollback(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    job_id = tx.job["id"]
+    txmod.approve(tx, {})
+    txmod.create_restore_point(tx)
+    # coupure pendant le retour arrière : la cause est mémorisée au verdict
+    jrn.set_state(fx.journal_root, job_id, "rolling_back",
+                  verdict={"reason": "post_switch", "detail": "coupure pendant la bascule",
+                           "from_version": "3.100.0", "to_version": "3.101.0",
+                           "remedy": None})
+    tx.job.clear()
+    tx.job.update(jrn.read_job(fx.journal_root, job_id))
+    tx.probe = _healthy("3.100.0")                         # l'ancienne version revient saine
+    assert txmod.execute(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    assert "coupure pendant la bascule" in tx.job["verdict"]["detail"]

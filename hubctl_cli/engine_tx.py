@@ -332,6 +332,12 @@ def _finish_already_up_to_date(tx: HubTx, source_url: str, target_sha: str,
     return plan
 
 
+def _host_step_text(steps: list[dict]) -> str:
+    """Le libellé du verdict d'un arrêt pour étapes hôte (spéc §9)."""
+    return "étapes hôte requises : " + "; ".join(
+        str(step.get("detail") or step.get("id") or "?") for step in steps)
+
+
 # ── La préparation ───────────────────────────────────────────────────────────
 
 
@@ -414,13 +420,9 @@ def prepare(tx: HubTx) -> dict | None:
             _write_plan(tx, plan)
             _save(tx, "blocked_host_step", plan=plan,
                   versions={"from": from_version, "to": to_version},
-                  verdict=_verdict(
-                      "host_steps",
-                      "étapes hôte requises : "
-                      + "; ".join(str(step.get("detail") or step.get("id") or "?")
-                                  for step in found_steps),
-                      from_version=from_version, to_version=to_version,
-                      remedy=engine_host.HOST_STEP_REMEDY))
+                  verdict=_verdict("host_steps", _host_step_text(found_steps),
+                                   from_version=from_version, to_version=to_version,
+                                   remedy=engine_host.HOST_STEP_REMEDY))
             return plan
 
         _save(tx, "preparing", step="build")
@@ -1005,8 +1007,8 @@ def _run_approved(tx: HubTx) -> int:
 
 def execute(tx: HubTx) -> int:
     """Pilote le job selon son état, en boucle jusqu'à un état qui ne se
-    poursuit pas seul. Retourne 0 si ``succeeded``, 1 sinon (3 si
-    ``rolled_back``, à partir de la tâche 10)."""
+    poursuit pas seul. Retourne 0 si ``succeeded``, 3 si ``rolled_back``,
+    1 sinon."""
     while True:
         state = str(tx.job.get("state") or "")
         if state == "queued":
@@ -1014,6 +1016,59 @@ def execute(tx: HubTx) -> int:
             continue
         if state == "awaiting_approval":
             return _run_approved(tx)
+        if state == "blocked_host_step":
+            request = dict(tx.job.get("request") or {})
+            if not request.get("recheck"):
+                return 1               # attend le « recontrôler » de l'admin
+            plan = dict(tx.job.get("plan") or {})
+            found = list(tx.host_check(tx.run, tx.parc_root,
+                                       log_path=tx.log("host_steps"),
+                                       timeout=tx.budgets.host_check))
+            plan["host_steps"] = found
+            if found:
+                # toujours bloqué, avec la liste à jour
+                plan["remedy"] = engine_host.HOST_STEP_REMEDY
+                tx.job["plan"] = plan
+                _write_plan(tx, plan)
+                _save(tx, "blocked_host_step", plan=plan,
+                      verdict=_verdict("host_steps", _host_step_text(found),
+                                       from_version=plan.get("from_version"),
+                                       to_version=plan.get("to_version"),
+                                       remedy=engine_host.HOST_STEP_REMEDY))
+                return 1
+            # détection vide : la transaction reprend, l'espace de travail et
+            # le plan restent valables — aucun rebuild (spéc §9)
+            tx.job["plan"] = plan
+            _write_plan(tx, plan)
+            _save(tx, "awaiting_approval", plan=plan)
+            continue
+        if state == "interrupted":
+            request = dict(tx.job.get("request") or {})
+            if not request.get("resume"):
+                return 1               # attend la reprise d'un clic
+            prepare(tx)                # cible éventuellement changée : nouveau plan
+            continue
+        if state == "rolling_back":
+            cause = str((tx.job.get("verdict") or {}).get("detail")
+                        or tx.job.get("error") or "reprise du retour arrière")
+            rollback(tx, cause=cause)
+            return 3 if str(tx.job.get("state")) == "rolled_back" else 1
         if state == "succeeded":
             return 0
         return 1
+
+
+def decide_recovery(job: dict, events: list[dict]) -> str | None:
+    """Décision de reprise pour un job d'un état actif dont l'exécutant
+    n'est plus vivant (spéc §8) : bascule attestée dans le journal (événement
+    ``switch_started``) ou état ``rolling_back`` → ``rollback`` (le composant
+    est dans un état inconnu — jamais à moitié basculé) ; sinon
+    ``interrupted``, artefacts conservés, reprise d'un clic. Hors état actif
+    → ``None``."""
+    state = str(job.get("state") or "")
+    if state not in engine_journal.ACTIVE_STATES:
+        return None
+    if state == "rolling_back" or any(event.get("type") == "switch_started"
+                                      for event in events):
+        return "rollback"
+    return "interrupted"
