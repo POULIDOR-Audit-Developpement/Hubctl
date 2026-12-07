@@ -175,7 +175,7 @@ def target_version(run, repo: Path, sha: str, *, log_path: Path) -> str | None:
     s'affiche comme version, jamais comme un tag décoratif) ; ``None`` si
     le fichier est absent ou illisible à ce SHA."""
     result = run(["git", "show", f"{sha}:VERSION"],
-                 cwd=repo, log_path=log_path, env=_git_env())
+                 cwd=repo, log_path=log_path, env=_git_env(), capture=True)
     if result.returncode != 0:
         return None
     return result.stdout.strip()
@@ -197,7 +197,7 @@ def gitmodules_at(run, live_repo: Path, sha: str,
     ``{nom: {"path": …, "url": …}}`` ; ``{}`` sans fichier (les URLs des
     sous-modules viennent de la source configurée, spéc §10)."""
     result = run(["git", "show", f"{sha}:.gitmodules"],
-                 cwd=live_repo, log_path=log_path, env=_git_env())
+                 cwd=live_repo, log_path=log_path, env=_git_env(), capture=True)
     if result.returncode != 0:
         return {}
     parser = configparser.ConfigParser()
@@ -237,7 +237,7 @@ def effective_submodule_url(run, live_repo: Path, name: str,
     ``submodule.<nom>.url`` du clone si elle existe, sinon l'URL du
     ``.gitmodules`` de la source — normalisée en HTTPS."""
     result = run(["git", "config", "--get", f"submodule.{name}.url"],
-                 cwd=live_repo, log_path=log_path, env=_git_env())
+                 cwd=live_repo, log_path=log_path, env=_git_env(), capture=True)
     if result.returncode == 0 and result.stdout.strip():
         return normalize_git_url(result.stdout.strip())
     return normalize_git_url(gitmodules_url)
@@ -301,7 +301,7 @@ def current_branch(run, repo: Path, *, log_path: Path) -> str | None:
     """Branche courante du dépôt ; ``None`` si HEAD détaché (état normal
     d'un déploiement, règle du 26/11) ou lecture impossible."""
     result = run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                 cwd=repo, log_path=log_path, env=_git_env())
+                 cwd=repo, log_path=log_path, env=_git_env(), capture=True)
     if result.returncode != 0:
         return None
     branch = result.stdout.strip()
