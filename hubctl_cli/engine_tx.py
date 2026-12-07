@@ -254,6 +254,17 @@ def _resolve_submodules(tx: HubTx, target_sha: str, pat: str | None,
                           f"le méta cible ne fige pas le sous-module {path}",
                           remedy="vérifier la branche suivie du méta")
         if not engine_git.has_commit(tx.run, live, link_sha, log_path=fetch_log):
+            # Gitlink hors de la branche suivie (commit d'une pull request,
+            # d'une branche secondaire) : le demander à la source par son SHA
+            # explicite AVANT de refuser (livraison 2, tâche 1). Un échec ici
+            # ne change rien : le refus expliqué suit, inchangé.
+            try:
+                engine_git.fetch_commit(tx.run, live, url, link_sha, pat=pat,
+                                        log_path=fetch_log,
+                                        timeout=tx.budgets.fetch)
+            except engine_git.SourceError:
+                pass
+        if not engine_git.has_commit(tx.run, live, link_sha, log_path=fetch_log):
             raise TxError(
                 "source",
                 f"le commit figé du sous-module {path} ({link_sha[:7]}) est "

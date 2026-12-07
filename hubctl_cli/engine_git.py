@@ -167,6 +167,49 @@ def fetch_ref(run, live_repo: Path, url: str, ref: str, *, pat: str | None,
                    cwd=live_repo, log_path=log_path)
 
 
+def fetch_commit(run, live_repo: Path, url: str, sha: str, *, pat: str | None,
+                 log_path: Path, timeout: float) -> str:
+    """Fetch d'un commit par son SHA explicite — un gitlink « hors branche
+    suivie » (commit d'une pull request, d'une branche secondaire) que
+    ``fetch_ref`` n'a pas apporté (livraison 2, tâche 1). Même URL, même PAT
+    que ``fetch_ref`` ; aucune refspec : le commit arrive dans le dépôt
+    vivant comme cache du job SANS qu'aucune ref ne bouge. Retourne le SHA,
+    lève ``SourceError`` si la commande échoue.
+
+    ``--recurse-submodules=no`` pour la même raison que ``fetch_ref`` : le
+    commit apporté peut figer un gitlink inconnu du sous-module vivant, et
+    git enchaînerait un fetch « on-demand » vers l'origin propre de celui-ci.
+    """
+    cmd = ["git", "fetch", "--no-tags", "--recurse-submodules=no", url, sha]
+    result = run(cmd, cwd=live_repo, log_path=log_path,
+                 env=_git_env(auth_env(pat)), timeout=timeout)
+    if result.returncode != 0:
+        raise SourceError(
+            f"fetch du commit {sha[:7]} depuis la source a échoué "
+            f"(code {result.returncode})")
+    return sha
+
+
+def clone_repo(run, url: str, dest: Path, *, pat: str | None,
+               branch: str = "main", log_path: Path, timeout: float) -> str:
+    """Clone de la branche suivie dans un dossier NEUF (installation d'une
+    app, livraison 2) par URL explicite ; retourne le SHA de HEAD.
+    ``SourceError`` si ``dest`` existe déjà — même vide : git l'accepterait,
+    le moteur ne lance alors RIEN — ou si le clone échoue. L'``origin`` du
+    clone est l'URL normale (HTTPS), jamais le PAT."""
+    dest = Path(dest)
+    if dest.exists() or dest.is_symlink():
+        raise SourceError(f"le dossier de destination existe déjà : {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["git", "clone", "--branch", branch, url, str(dest)]
+    result = run(cmd, log_path=log_path, env=_git_env(auth_env(pat)),
+                 timeout=timeout)
+    if result.returncode != 0:
+        raise SourceError(
+            f"clone de {url} a échoué (code {result.returncode})")
+    return git_out(run, "rev-parse", "HEAD", cwd=dest, log_path=log_path)
+
+
 def has_commit(run, repo: Path, sha: str, *, log_path: Path) -> bool:
     """Vrai si le SHA désigne bien un commit connu du dépôt (gitlink
     résolvable dans l'historique fetché)."""
@@ -184,6 +227,25 @@ def target_version(run, repo: Path, sha: str, *, log_path: Path) -> str | None:
     if result.returncode != 0:
         return None
     return result.stdout.strip()
+
+
+def socle_commit_for_version(run, socle_repo: Path, version: str, *,
+                             log_path: Path, max_walk: int = 600) -> str | None:
+    """Commit du socle dont le fichier ``VERSION`` vaut exactement ``version``
+    (comparaison exacte après strip — jamais un préfixe) : l'historique de
+    ``main`` est parcouru du plus récent au plus ancien, au plus
+    ``max_walk`` commits ; ``None`` si la version n'est pas dans la fenêtre
+    (pin introuvable). Le work space d'une app se checkout ainsi à la
+    version de son pin ``APP_SOCLE_VERSION`` (livraison 2)."""
+    wanted = version.strip()
+    if not wanted:
+        return None
+    listing = git_out(run, "rev-list", "--max-count", str(max_walk), "main",
+                      cwd=socle_repo, log_path=log_path)
+    for sha in listing.split():
+        if target_version(run, socle_repo, sha, log_path=log_path) == wanted:
+            return sha
+    return None
 
 
 def _submodule_name(section: str) -> str | None:

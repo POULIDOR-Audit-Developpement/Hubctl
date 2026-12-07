@@ -328,6 +328,50 @@ def test_prepare_never_passes_pat_in_argv(tmp_path):
     assert any(e.get("GIT_CONFIG_KEY_0") == "http.extraheader" for e in fetch_envs)
 
 
+# ── Gitlink hors de la branche suivie : fetch du SHA explicite avant de refuser ──
+
+
+def test_prepare_fetches_gitlink_sha_not_on_branch(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    # release HUB_base publiée hors de TOUTE branche de la source : le commit
+    # d'une pull request (ref `refs/pull/<n>/head`). Une simple branche
+    # secondaire ne conviendrait pas : le `git fetch origin` des pré-checks
+    # la ramènerait déjà dans le parc vivant (refspec `refs/heads/*`).
+    hub_src = helpers._scratch(fx, "hub_base")
+    _git_out("checkout", "-b", "release/candidate", cwd=hub_src)
+    for version in ("3.101.0-rc.1", "3.101.0-rc.2"):
+        (hub_src / "VERSION").write_text(f"{version}\n")
+        _git_out("add", "-A", cwd=hub_src)
+        _git_out("commit", "-m", f"release HUB_base {version}", cwd=hub_src)
+    stray = _git_out("rev-parse", "HEAD~1", cwd=hub_src)      # même pas une pointe de ref
+    _git_out("push", "origin", "release/candidate:refs/pull/7/head", cwd=hub_src)
+    # le dépôt nu local ne sert un SHA hors pointes de refs que sur autorisation
+    # (les forges l'ont activée : uploadpack.allowAnySHA1InWant)
+    _git_out("config", "uploadpack.allowAnySHA1InWant", "true", cwd=fx.remote_hub_base)
+    # le méta fige ce gitlink et publie sur main ; le parc vivant reste en arrière
+    meta_src = helpers._scratch(fx, "meta")
+    # le commit n'est atteignable que par ce ref (jamais une branche) : le
+    # refspec par défaut d'un clone ne le ramène pas, il faut le demander
+    _git_out("fetch", "origin", "refs/pull/7/head", cwd=meta_src / "HUB_base")
+    _git_out("checkout", "--detach", stray, cwd=meta_src / "HUB_base")
+    (meta_src / "VERSION").write_text("3.101.0-rc.1\n")
+    _git_out("add", "-A", cwd=meta_src)
+    _git_out("commit", "-m", "release 3.101.0-rc.1", cwd=meta_src)
+    _git_out("push", "origin", "main", cwd=meta_src)
+    unknown = subprocess.run(["git", "cat-file", "-e", stray], cwd=fx.hub_dir,
+                             capture_output=True)
+    assert unknown.returncode != 0                 # précondition : absent du vivant
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner)
+    plan = txmod.prepare(tx)
+    assert plan is not None, tx.job.get("verdict")
+    assert tx.job["state"] == "awaiting_approval"
+    assert plan["to_version"] == "3.101.0-rc.1"
+    # le commit a été demandé à la source par son SHA explicite, puis figé
+    assert [c for c, _ in runner.calls if c[:2] == ["git", "fetch"] and c[-1] == stray]
+    assert (tx.work_dir / "HUB_base" / "VERSION").read_text().strip() == "3.101.0-rc.1"
+
+
 # ── Tâche 9 : approbation, point de restauration, bascule, santé, succès ─────
 
 
