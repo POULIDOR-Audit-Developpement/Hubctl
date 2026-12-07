@@ -1,116 +1,76 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-"""Tests Task 4 (plan unification updates) : mode dev sur update + ordre all.
+"""Tests Task 4 (plan unification updates) : ordre all et mode explicite.
 
-- Le mode courant (hub_state._mode : dev/prod) choisit la cible make
-  (up-dev vs up-prod/up) pour les apps — et le rollback.
 - `update all` : le Hub est bloquant — s'il échoue (moteur, livraison 1),
-  les apps ne sont jamais touchées (elles dépendent du Hub pour le M2M).
+  les apps ne sont jamais soumises (elles dépendent du Hub pour le M2M).
+- La mise à jour passe entièrement par le moteur depuis la livraison 2 :
+  plus aucun chemin in-process, ni pour le Hub ni pour les apps.
 """
-from pathlib import Path
-from unittest import mock
-
 import pytest
 from rich.console import Console
 
 from hubctl_cli import actions
-from hubctl_cli.park_checks import Finding
 
 HUB_SHA = "b" * 40
 
 
-def test_update_app_uses_up_dev_in_dev_mode(monkeypatch, tmp_path):
-    app_dir = tmp_path / "app-exemple"
-    app_dir.mkdir()
-    (app_dir / "docker-compose.yml").write_text("services: {}\n")
-    calls: list[list[str]] = []
+@pytest.fixture(autouse=True)
+def _no_real_engine(monkeypatch):
+    """Aucun test de ce fichier ne parle à un démon réel, à Docker ni au parc
+    vivant : la découverte du démon et l'exécuteur du moteur lèvent (le parc
+    de développement peut avoir un démon vivant — jamais touché)."""
+    from hubctl_cli import engine_client, engine_proc
 
-    def fake_run_shell(cmd, **kwargs):
-        calls.append(list(cmd))
-        return 0
+    def fail(*_a, **_k):
+        raise AssertionError("rien de réel dans les tests — substituez un espion")
 
-    monkeypatch.setattr(actions.hub_state, "active_apps_dir", lambda: tmp_path)
-    from hubctl_cli.park_checks import Finding
-    monkeypatch.setattr(actions.park_checks, "check_app_repo",
-                        lambda p: Finding(check="app.app-exemple", ok=True, detail="ok"))
-    monkeypatch.setattr(actions.hub_state, "_mode", "dev")
-    monkeypatch.setattr(actions, "_git_up_to_date", lambda *a, **k: False)
-    monkeypatch.setattr(actions, "_git_previous_commit", lambda *a, **k: "abc")
-    monkeypatch.setattr(actions, "_health_check", lambda *a, **k: True)
-    monkeypatch.setattr(actions, "_ensure_branch_attached",
-                        lambda *a, **k: "main")
-    monkeypatch.setattr(actions.utils, "run_shell", fake_run_shell)
-
-    assert actions._update_target(None, "app-exemple", dry_run=False) is True
-    assert ["make", "-C", str(app_dir), "up-dev"] in calls
-    assert not any(cmd[-1] == "up" and cmd[0] == "make" for cmd in calls)
+    monkeypatch.setattr(engine_client, "connect", fail)
+    monkeypatch.setattr(engine_proc, "run", fail)
+    monkeypatch.setattr(engine_proc, "probe_json", fail)
 
 
-def test_update_app_uses_up_in_prod_mode(monkeypatch, tmp_path):
-    app_dir = tmp_path / "app-exemple"
-    app_dir.mkdir()
-    (app_dir / "docker-compose.yml").write_text("services: {}\n")
-    calls: list[list[str]] = []
+def test_no_real_engine_guard_is_active(monkeypatch, tmp_path):
+    """La garde autouse de ce fichier est en place : sans substitution, un
+    appel réel à la découverte du démon ou à l'exécuteur du moteur lève —
+    jamais le démon vivant du parc de développement (jeton lisible sur
+    disque), jamais Docker.
 
-    def fake_run_shell(cmd, **kwargs):
-        calls.append(list(cmd))
-        return 0
+    Le test reste inoffensif si la garde manquait : la découverte s'arrête
+    avant toute sonde (``resolve_base_url`` ne renvoie aucun candidat) et la
+    commande est ``true``."""
+    from hubctl_cli import engine_client, engine_proc
 
-    monkeypatch.setattr(actions.hub_state, "active_apps_dir", lambda: tmp_path)
-    from hubctl_cli.park_checks import Finding
-    monkeypatch.setattr(actions.park_checks, "check_app_repo",
-                        lambda p: Finding(check="app.app-exemple", ok=True, detail="ok"))
-    monkeypatch.setattr(actions.hub_state, "_mode", "prod")
-    monkeypatch.setattr(actions, "_git_up_to_date", lambda *a, **k: False)
-    monkeypatch.setattr(actions, "_git_previous_commit", lambda *a, **k: "abc")
-    monkeypatch.setattr(actions, "_health_check", lambda *a, **k: True)
-    monkeypatch.setattr(actions, "_ensure_branch_attached",
-                        lambda *a, **k: "main")
-    monkeypatch.setattr(actions.utils, "run_shell", fake_run_shell)
-
-    assert actions._update_target(None, "app-exemple", dry_run=False) is True
-    assert ["make", "-C", str(app_dir), "up"] in calls
-
-
-def test_rollback_reup_uses_dev_mode(monkeypatch):
-    """Le rollback re-up avec la cible du mode courant (cohérence dev)."""
-    calls: list[list[str]] = []
-
-    def fake_run_shell(cmd, **kwargs):
-        calls.append(list(cmd))
-        return 0
-
-    monkeypatch.setattr(actions.utils, "run_shell", fake_run_shell)
-    monkeypatch.setattr(actions.hub_state, "_mode", "dev")
-    actions._rollback("hub", Path("/hb"), "b" * 40, None, Console())
-    assert ["make", "-C", "/hb", "up-dev"] in calls
+    monkeypatch.setattr(engine_client, "resolve_base_url", lambda **_kw: None)
+    with pytest.raises(AssertionError, match="rien de réel"):
+        engine_client.connect()
+    with pytest.raises(AssertionError, match="rien de réel"):
+        engine_proc.run(["true"], log_path=tmp_path / "run.log")
 
 
 def test_update_all_hub_failure_blocks_apps(monkeypatch):
     """`update all` : hub en échec (moteur, tâche 15) → les apps ne sont
-    jamais touchées (elles dépendent du Hub pour le M2M)."""
-    executed: list[str] = []
+    jamais soumises au moteur (elles dépendent du Hub pour le M2M)."""
+    submitted: list[str] = []
 
     def fake_engine(console, *, dry_run=False, yes=False, **kw):
         return 1  # la mise à jour du hub échoue côté moteur
 
     monkeypatch.setattr(actions, "action_update_hub_via_engine", fake_engine)
-    monkeypatch.setattr(actions.hub_state, "get_active_apps",
-                        lambda: [mock.Mock(name="a"), mock.Mock(name="b")])
-    monkeypatch.setattr(actions.hub_state, "APP_NAMES",
-                        ["a", "b"], raising=False)
+    # les apps gérées du scan d'adoption (le joker « * » / « all »)
+    monkeypatch.setattr(actions, "managed_app_slugs", lambda: ["a", "b"])
     monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
     monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
 
-    def spy_pool(con, names, *, dry_run):
-        executed.extend(names)
+    def spy_app(con, slug, **kw):
+        submitted.append(slug)
         return 0
-    monkeypatch.setattr(actions, "_update_targets_pool", spy_pool)
+    monkeypatch.setattr(actions, "action_update_app_via_engine", spy_app)
 
     rc = actions.action_update(console=Console(), targets=["*"])
     assert rc == 1
-    assert executed == [], "les apps ne doivent pas être mises à jour"
+    assert submitted == [], "les apps ne doivent pas être mises à jour"
 
 
 def test_update_mode_defaults_to_prod_without_explicit_flags(monkeypatch):

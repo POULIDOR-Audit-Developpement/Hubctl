@@ -26,11 +26,14 @@ from hubctl_cli import hub_state, utils, env_manager, socle
 from hubctl_cli import dependencies, ws_groups
 from hubctl_cli import repair_engine
 from hubctl_cli import app_secrets
+from hubctl_cli import engine_identity as ident
+from hubctl_cli import engine_proc
 from hubctl_cli.docker_pools import docker0_gateway, network_prune
 from hubctl_cli import park_checks
 from hubctl_cli.engine_client import (
     action_update_hub_via_engine,
     action_update_source,
+    submit_and_follow,
 )
 
 import string as _string_module
@@ -2803,69 +2806,6 @@ def _git_head_sha(path: Path) -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def _rollback(target: str, target_path: Path, prev_commit: str | None,
-              snapshot: Path | None, console=None,
-              db_container: str | None = None, db_name: str | None = None,
-              dry_run: bool = False,
-              meta_root: Path | None = None,
-              prev_meta_sha: str | None = None,
-              meta_clean: bool = True) -> None:
-    """Rollback: revert git, restore DB snapshot, re-up.
-
-    ``meta_root``/``prev_meta_sha`` (plan unification updates) : restaure
-    d'abord le pointeur du méta-repo, AVANT le reset du sous-module —
-    sinon le submodule réaligné sur l'ancien SHA réapparaîtrait comme
-    « modifié » au prochain pull méta.
-    """
-    con = console or _console
-    con.print(f"[bold red]↩ Rollback de « {target} »[/bold red]")
-
-    if meta_root and prev_meta_sha and meta_clean:
-        # C1 (revue) : le reset --hard du méta ne tourne QUE si le méta était
-        # propre avant l'update — sinon il détruirait les modifications non
-        # commitées que les pré-checks ont expressément tolérées.
-        con.print(f"  méta reset → {prev_meta_sha[:8]} (pointeur submodule)")
-        utils.run_shell(
-            ["git", "-C", str(meta_root), "reset", "--hard", prev_meta_sha],
-            dry_run=dry_run, console=con, timeout=15,
-        )
-
-    if prev_commit:
-        con.print(f"  git reset → {prev_commit[:8]}")
-        utils.run_shell(
-            ["git", "-C", str(target_path), "reset", "--hard", prev_commit],
-            dry_run=dry_run, console=con, timeout=15,
-        )
-
-    if snapshot and snapshot.exists():
-        con.print(f"  restauration DB → {snapshot.name}")
-        container = db_container or "hub-db"
-        database = db_name or "hub_auth"
-        if dry_run:
-            con.print(f"[dim]$ docker exec -i {container} psql -U hubadmin {database} < {snapshot.name} (dry-run)[/dim]")
-        else:
-            subprocess.run(
-                ["docker", "exec", "-i", container, "psql", "-U", "hubadmin", database],
-                input=snapshot.read_bytes(), capture_output=True, timeout=30,
-            )
-
-    if target == "hub":
-        utils.run_shell(["make", "-C", str(target_path), "build"],
-                        dry_run=dry_run, console=con, timeout=600)
-        rc = utils.run_shell(["make", "-C", str(target_path), _up_target_for(target)],
-                             dry_run=dry_run, console=con, timeout=60)
-    else:
-        utils.run_shell(["make", "-C", str(target_path), "build"],
-                        dry_run=dry_run, console=con, timeout=600)
-        rc = utils.run_shell(["make", "-C", str(target_path), _up_target_for(target)],
-                             dry_run=dry_run, console=con, timeout=60)
-
-    if rc != 0:
-        con.print("[red]✗ Rollback incomplet — prod peut être DOWN. Intervention manuelle requise.[/red]")
-    else:
-        con.print("[green]✓ Rollback terminé[/green]")
-
-
 def cleanup_orphan_tests(console=None) -> None:
     """Remove leftover -test docker-compose projects owned by hubctl.
 
@@ -2922,26 +2862,6 @@ def _hub_running() -> bool:
     if not services:
         return False
     return all(s.state == "running" for s in services)
-
-
-def _git_up_to_date(target_path, con) -> bool:
-    """Vérifie si le dépôt git est déjà à jour avec le remote (fetch silencieux)."""
-    try:
-        subprocess.run(
-            ["git", "-C", str(target_path), "fetch", "--quiet"],
-            capture_output=True, timeout=30,
-        )
-        head = subprocess.run(
-            ["git", "-C", str(target_path), "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout.strip()
-        upstream = subprocess.run(
-            ["git", "-C", str(target_path), "rev-parse", "@{u}"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout.strip()
-        return head == upstream
-    except Exception:
-        return False  # en cas d'erreur, on considère qu'il faut mettre à jour (safe)
 
 
 def _start_hub(console, *, dry_run: bool) -> bool:
@@ -3219,60 +3139,6 @@ def action_stop_all(console=None, *, target: str = "all", dry_run: bool = False)
         con.print("[dim]✓ réseaux Docker orphelins purgés[/dim]")
 
 
-def _ensure_branch_attached(path: Path, console=None, *, dry_run: bool = False) -> str | None:
-    """Rattache un checkout détaché à « main » avant le pull. Retourne la branche.
-
-    Un déploiement posé par copie/export (pas par clone) laisse HEAD détaché :
-    `git pull` y échoue avec « You are not currently on a branch » et tout le
-    cycle d'update part en rollback. On rattache alors main au commit déployé
-    (l'état déployé fait foi — `checkout -B`), et on restaure l'upstream absent
-    (repo jamais cloné) pour que le pull sache quoi tirer.
-
-    Retourne le nom de la branche courante/rattachée, None si pas un repo git
-    ou si le rattachement a échoué.
-    """
-    con = console or _console
-    try:
-        current = subprocess.run(
-            ["git", "-C", str(path), "branch", "--show-current"],
-            capture_output=True, text=True, timeout=10,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return None
-    if current.returncode != 0:
-        return None  # pas un dépôt git
-    if current.stdout.strip():
-        return current.stdout.strip()  # déjà rattaché, rien à faire
-
-    con.print("[yellow]↩ HEAD détaché → rattachement à « main »[/yellow]")
-    if utils.run_shell(["git", "-C", str(path), "checkout", "-B", "main"],
-                       dry_run=dry_run, console=con) != 0:
-        return None
-
-    # Upstream manquant (repo jamais cloné) → le pull ne saurait pas quoi tirer
-    try:
-        upstream = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--abbrev-ref",
-             "--symbolic-full-name", "main@{u}"],
-            capture_output=True, text=True, timeout=10,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return "main"
-    if upstream.returncode == 0 and upstream.stdout.strip():
-        return "main"
-    remotes = subprocess.run(
-        ["git", "-C", str(path), "remote"],
-        capture_output=True, text=True, timeout=10,
-    ).stdout.split()
-    if remotes:
-        remote = "origin" if "origin" in remotes else remotes[0]
-        utils.run_shell(
-            ["git", "-C", str(path), "branch", "--set-upstream-to",
-             f"{remote}/main", "main"],
-            dry_run=dry_run, console=con)
-    return "main"
-
-
 def ensure_hub_env(console=None, *, dry_run: bool = False) -> None:
     """Garantit APPS_HOST_PATH dans le .env du Hub (auto-réparation, zéro action).
 
@@ -3297,190 +3163,348 @@ def ensure_hub_env(console=None, *, dry_run: bool = False) -> None:
     con.print(f"[green]✓ APPS_HOST_PATH ajouté au .env du Hub : {apps_path}[/green]")
 
 
-def _up_target_for(target: str) -> str:
-    """Cible make « up » selon la cible et le mode courant (plan Task 4).
+# ── Mise à jour d'une app par le moteur (tâche 12, livraison 2) ─────────────
 
-    Mode dev → ``up-dev`` ; sinon ``up-prod`` pour le Hub, ``up`` pour les apps.
+
+def _section(plan: dict, key: str) -> dict:
+    """Section dict d'un plan, ``{}`` si absente ou d'un autre type."""
+    value = plan.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _items(plan: dict, key: str) -> list:
+    """Section liste d'un plan, ``[]`` si absente ou d'un autre type."""
+    value = plan.get(key)
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _text_of(item: object, *keys: str) -> str:
+    """Un élément du plan en texte : une chaîne telle quelle, un dict par la
+    première de ses ``keys`` non vide, sinon sa forme littérale."""
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        for key in keys:
+            if item.get(key):
+                return str(item[key])
+    return str(item)
+
+
+def render_app_plan(plan: dict) -> str:
+    """Le plan d'une mise à jour d'app tel que l'admin le juge — formateur
+    pur (le texte, une ligne par élément), donné à
+    :func:`engine_client.submit_and_follow` comme ``render_plan``.
+
+    Versions de → à ; identité résolue par la CLI à la soumission
+    (``plan["identity"]`` : dossier réel — signalé quand il diffère du
+    slug —, projet compose, source) ; socle (``plan["socle"]`` : pin, résolu
+    ou non) ; fusion du ``.env`` (``plan["env"]`` : clés ajoutées, retirées,
+    obligatoires manquantes) ; étapes hôte ; et les avertissements que le
+    moteur place dans ``plan["warnings"]``, affichés tels quels sous
+    « Avertissements » — la CLI ne fait que les afficher. Toute section
+    absente du plan est omise : un plan réduit ne lève jamais.
     """
-    if hub_state.get_mode() == "dev":
-        return "up-dev"
-    return "up-prod" if target == "hub" else "up"
+    lines = [f"plan : {plan.get('subject') or '?'} — "
+             f"{plan.get('from_version') or '?'} → "
+             f"{plan.get('to_version') or '?'}"]
+    identity = _section(plan, "identity")
+    if identity:
+        folder = str(identity.get("folder") or "")
+        if folder:
+            slug = str(identity.get("app_slug") or plan.get("subject") or "")
+            divergent = (f" — le dossier diffère du slug « {slug} »"
+                         if slug and folder != slug else "")
+            lines.append(f"  dossier : APPS/{folder}{divergent}")
+        if identity.get("compose_project"):
+            lines.append(f"  projet compose : {identity['compose_project']}")
+        if "remote_url" in identity:
+            source = identity.get("remote_url")
+            lines.append(f"  source : {source}" if source
+                         else "  source : aucune (dépôt sans remote)")
+    socle = _section(plan, "socle")
+    if socle:
+        pin = str(socle.get("pin") or "?")
+        resolved = socle.get("resolved")
+        lines.append(f"  socle : pin {pin}, "
+                     + (f"résolu : {resolved}" if resolved else "non résolu"))
+    env = _section(plan, "env")
+    lines += [f"  .env ajouté : {key}" for key in env.get("added") or []]
+    lines += [f"  .env retiré : {key}" for key in env.get("removed") or []]
+    lines += [f"  .env obligatoire manquant : {key}"
+              for key in env.get("missing_required") or []]
+    lines += [f"  étape hôte : {_text_of(step, 'id')} — {_text_of(step, 'detail')}"
+              for step in _items(plan, "host_steps")]
+    warnings = _items(plan, "warnings")
+    if warnings:
+        lines.append("Avertissements :")
+        lines += [f"  · {_text_of(item, 'detail', 'message')}"
+                  for item in warnings]
+    return "\n".join(lines)
 
 
-def _update_target(console, target: str, *, dry_run: bool) -> bool:
-    """Stop → git pull → build → up → health pour une app. Retourne True si succès.
+def resolve_app_update_identity(slug: str) -> ident.AppIdentity:
+    """Identité de l'app ``slug`` de CE parc, résolue par la CLI en lecture
+    seule (décision du 07/12 : l'appelant résout, le moteur valide) — vrai
+    dossier sous ``APPS/``, vrai projet compose, source en HTTPS ; lève
+    :class:`ident.IdentityError` (``detail`` lisible, ``remedy``).
 
-    Tâche 16 : plus aucune branche « hub » ici — le Hub est mis à jour PAR
-    le moteur (`action_update_hub_via_engine`, livraison 1) ; le garde
-    ValueError de `_update_targets_pool` interdit de passer « hub » ici.
+    Aucune écriture, aucun journal : ``log_path`` n'est pas donné."""
+    return ident.resolve_app_identity(engine_proc.run, hub_state.PARC_ROOT, slug)
+
+
+def app_update_request(identity: ident.AppIdentity) -> dict:
+    """La demande du job ``app`` de mise à jour : ``mode=update`` et
+    l'identité résolue — les clés partent au premier niveau du corps de
+    POST /jobs, comme la route les lit."""
+    return {"mode": "update", "identity": ident.identity_request(identity)}
+
+
+WORKSHOP_REMEDY = ("fermez l'atelier avant de mettre à jour (hubctl atelier "
+                   "--close-all, ou hubctl atelier <slug> --prod pour le "
+                   "déployer en prod et le supprimer), puis relancez.")
+
+
+def _show_identity_error(con, error: ident.IdentityError, slug: str) -> None:
+    """Identité non résoluble : le détail lisible et le remède — aucun slug
+    ni dossier n'est jamais deviné (spec §16)."""
+    con.print(f"[red]✗ app « {escape(slug)} » non identifiée : "
+              f"{escape(error.detail or error.reason)}[/red]")
+    if error.remedy:
+        con.print(f"    [yellow]remède : {escape(error.remedy)}[/yellow]")
+
+
+def action_update_app_via_engine(console, slug: str, *, dry_run: bool = False,
+                                 yes: bool = False, client=None,
+                                 isatty=None) -> int:
+    """``hubctl update app <slug>`` — mise à jour d'une app PAR le moteur
+    (tâche 12, livraison 2 ; plus aucun chemin in-process).
+
+    Résout l'identité de l'app (lecture seule) : une
+    :class:`ident.IdentityError` devient un message avec son remède, retour
+    1, RIEN de soumis. Un atelier actif (marqueur ``.workshop.env`` dans le
+    dossier réel) est refusé AVANT soumission, retour 1, avec son remède.
+    Sinon ``submit_and_follow(kind="app", subject=slug, request={"mode":
+    "update", "identity": …})`` : plan d'app, confirmation ``[O/n]``,
+    suivi du journal, codes 0/1/2/3/4 (voir :func:`submit_and_follow`).
     """
     con = console or _console
-    target_path = hub_state.active_apps_dir() / target
-    compose_file = target_path / "docker-compose.yml"
-    if not compose_file.exists():
-        con.print(f"[red]✗ docker-compose.yml introuvable dans {target_path}[/red]")
-        return False
-
-    # I3 (revue) : pré-check app AVANT tout stop/pull — une app sale ou
-    # divergente échoue proprement avec son remède (jamais de rollback
-    # destructeur sur des modifications locales).
-    app_check = park_checks.check_app_repo(target_path)
-    if not app_check.ok:
-        con.print(f"[red]✗ {app_check.check} — {app_check.detail}[/red]")
-        if app_check.remedy:
-            con.print(f"    [yellow]remède : {app_check.remedy}[/yellow]")
-        return False
-
-    # Idempotence : si git est déjà à jour, on saute tout le cycle.
-    if _git_up_to_date(target_path, con):
-        con.print(f"[dim]✓ {target} déjà à jour[/dim]")
-        return True
-
-    prev_commit = _git_previous_commit(target_path, con)
-
-    con.print(f"[bold]→ Arrêt de « {target} »…[/bold]")
-    utils.run_shell(["make", "-C", str(target_path), "down"], dry_run=dry_run, console=con)
-
-    _ensure_branch_attached(target_path, con, dry_run=dry_run)
-
-    con.print(f"[bold]→ git pull « {target} »…[/bold]")
-    rc = utils.run_shell(["git", "-C", str(target_path), "pull", "--recurse-submodules"],
-                         dry_run=dry_run, console=con)
-    if rc != 0:
-        rc = utils.run_shell(["git", "-C", str(target_path), "pull"],
-                             dry_run=dry_run, console=con)
-    if rc != 0:
-        con.print(f"[red]✗ git pull échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, None, con)
-        return False
-
-    con.print(f"[bold]→ Build « {target} »…[/bold]")
-    rc = utils.run_shell(["make", "-C", str(target_path), "build"],
-                         dry_run=dry_run, console=con, timeout=600)
-    if rc != 0:
-        con.print(f"[red]✗ Build échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, None, con)
-        return False
-
-    up_target = _up_target_for(target)
-    con.print(f"[bold]→ Démarrage « {target} »…[/bold]")
-    rc = utils.run_shell(["make", "-C", str(target_path), up_target],
-                         dry_run=dry_run, console=con, timeout=60)
-    if rc != 0:
-        con.print(f"[red]✗ Démarrage échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, None, con)
-        return False
-
-    if not _health_check(target, con, timeout=60):
-        con.print(f"[red]✗ Health échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, None, con)
-        return False
-    return True
+    try:
+        identity = resolve_app_update_identity(slug)
+    except ident.IdentityError as error:
+        _show_identity_error(con, error, slug)
+        return 1
+    if (identity.path / ident.WORKSHOP_MARKER).exists():
+        con.print(f"[red]✗ « {escape(slug)} » a un atelier actif "
+                  f"({ident.WORKSHOP_MARKER} dans APPS/{escape(identity.folder)}) "
+                  "— la mise à jour est refusée avant toute soumission.[/red]")
+        con.print(f"    [yellow]remède : {WORKSHOP_REMEDY}[/yellow]")
+        return 1
+    return submit_and_follow(
+        con, client, kind="app", subject=slug,
+        request=app_update_request(identity), dry_run=dry_run, yes=yes,
+        isatty=isatty, render_plan=render_app_plan)
 
 
-def _resolve_update_targets(targets: list[str]) -> tuple[list[str], bool]:
-    """Normalise et valide les cibles de ``hubctl update``.
+# ── apps-scan : rapport d'adoption du parc (spec §16) ────────────────────────
 
-    Retourne (cibles résolues, tout_demandé). Le joker « * » (ou l'alias
-    « all ») sélectionne le Hub + toutes les apps actives. Lève ValueError
-    si une cible n'est ni « hub », ni une app active, ni le joker.
+# Libellé lisible de chaque raison pour laquelle le moteur ne peut pas gérer
+# un dossier d'``APPS/`` (``AppScanEntry.reason`` : constantes de
+# engine_identity, ou la raison d'une de ses IdentityError).
+_SCAN_REASONS = {
+    ident.REASON_NON_APP: "ni docker-compose.yml ni Makefile : pas une app",
+    ident.REASON_NO_GIT: "pas de dépôt git (.git absent)",
+    ident.REASON_NO_VERSION: "pas de fichier VERSION",
+    ident.REASON_NO_MAKEFILE: "pas de Makefile",
+    ident.REASON_NO_APP_SLUG: "APP_SLUG absent du .env",
+    ident.REASON_DUPLICATE_SLUG: "APP_SLUG déclaré par plusieurs dossiers",
+    "invalid_slug": "APP_SLUG n'est pas un simple nom de dossier",
+}
+
+
+def _scan_reason(reason: str | None) -> str:
+    """Raison d'un dossier non géré, lisible — le code du scan suit."""
+    label = _SCAN_REASONS.get(reason or "", "raison inconnue")
+    return f"{label} ({reason or '?'})"
+
+
+def _n(count: int, singular: str, plural: str) -> str:
+    """``3 dossiers``, ``1 gérée``, ``2 gérées`` — compteur accordé."""
+    return f"{count} {singular if count <= 1 else plural}"
+
+
+def scan_park_apps() -> list[ident.AppScanEntry]:
+    """Classement des dossiers de ``APPS/`` de CE parc (scan d'adoption) —
+    en lecture seule, sans journal : les apps gérées avec leur identité
+    résolue, les autres avec la raison de les reprendre à la main."""
+    return ident.scan_apps(engine_proc.run, hub_state.PARC_ROOT)
+
+
+def action_apps_scan(console=None) -> int:
+    """``hubctl update apps-scan`` — rapport d'adoption du parc, en lecture
+    seule (spec §16) : un dossier d'``APPS/`` par ligne — ``dossier | slug |
+    projet compose | remote | atelier | arbre | état`` —, des compteurs, puis
+    les apps « à reprendre à la main » avec leur raison.
+
+    Retour toujours 0 : c'est un rapport — une app non gérée n'est pas une
+    erreur de la commande, elle demande une correction manuelle.
     """
-    apps = [a.name for a in hub_state.get_active_apps()]
-    if any(t in ("*", "all") for t in targets):
-        return ["hub"] + apps, True
-    unknown = [t for t in targets if t != "hub" and t not in apps]
-    if unknown:
-        valid = ", ".join(["hub"] + apps) if apps else "hub (aucune app active)"
-        raise ValueError(
-            f"cible inconnue : {', '.join(unknown)} — cibles valides : {valid}. "
-            "Astuce : « hubctl update \"*\" » met à jour le Hub et toutes les apps "
-            "(guillemets obligatoires, sinon le shell développe le glob).")
-    deduped: list[str] = []
-    for t in targets:
-        if t not in deduped:
-            deduped.append(t)
-    return deduped, False
+    con = console or _console
+    entries = scan_park_apps()
+    table = Table(title="Adoption du parc — APPS/")
+    table.add_column("dossier", style="bold")
+    table.add_column("slug")
+    table.add_column("projet compose")
+    # la source se replie, elle n'est jamais tronquée : c'est elle que
+    # l'admin compare au dépôt attendu
+    table.add_column("remote", overflow="fold")
+    table.add_column("atelier")
+    table.add_column("arbre")
+    table.add_column("état")
+    manual: list[str] = []
+    workshops = dirty = 0
+    for entry in entries:
+        identity = entry.identity
+        workshops += int(entry.workshop)
+        dirty += int(bool(entry.dirty_tracked))
+        if entry.managed:
+            tree = "modifié" if entry.dirty_tracked else "propre"
+            state = "gérée"
+        else:
+            tree = "—"           # le statut git n'est lu que pour une gérée
+            state = "à reprendre à la main"
+            manual.append(f"{entry.folder} — {_scan_reason(entry.reason)}")
+        table.add_row(
+            escape(entry.folder),
+            escape(entry.slug or "—"),
+            escape(identity.compose_project) if identity else "—",
+            escape(identity.remote_url or "aucun") if identity else "—",
+            "oui" if entry.workshop else "non",
+            tree,
+            state,
+        )
+    if entries:
+        con.print(table)
+    else:
+        con.print("[yellow]Aucun dossier dans APPS/ — parc sans app "
+                  "(clone neuf) ou racine du parc sans apps.[/yellow]")
+    managed = sum(1 for entry in entries if entry.managed)
+    con.print(f"{_n(len(entries), 'dossier', 'dossiers')} : "
+              f"{_n(managed, 'gérée', 'gérées')}, "
+              f"{len(manual)} à reprendre à la main, "
+              f"{workshops} en atelier, "
+              f"{dirty} à l'arbre modifié.")
+    if manual:
+        con.print("[bold]Apps à reprendre à la main (le moteur ne les met "
+                  "pas à jour) :[/bold]")
+        for line in manual:
+            con.print(f"  · {escape(line)}")
+    con.print("[dim]hubctl update app <slug> met à jour une app gérée ; "
+              "les autres demandent une correction manuelle avant.[/dim]")
+    return 0
 
 
-def _update_targets_pool(con, targets: list[str], *, dry_run: bool) -> int:
-    """Met à jour les cibles APPS (stop → pull → build → up → health).
+def managed_app_slugs() -> list[str]:
+    """Slugs des apps GÉRÉES du parc, dans l'ordre du scan d'adoption — les
+    cibles du joker ``*``/``all`` (lecture seule, aucun journal)."""
+    return [entry.identity.slug for entry in scan_park_apps()
+            if entry.managed and entry.identity is not None]
 
-    Tâche 16 : plus aucune branche « hub » — recevoir « hub » ici est un
-    bug d'appelant (ValueError) : le Hub passe par le moteur
-    (`action_update_hub_via_engine`, livraison 1) et reste bloquant pour
-    les apps côté `action_update`. Les apps sont mises à jour en parallèle ;
-    leurs échecs sont comptés dans le retour.
-    """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    targets = list(targets)
-    if "hub" in targets:
-        raise ValueError(
-            "« hub » ne passe plus par _update_targets_pool : le Hub est mis "
-            "à jour par le moteur (action_update_hub_via_engine)")
-
-    tasks: dict = {}
-    with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
-        for name in targets:
-            con.print(f"[bold]→ Mise à jour de « {name} »…[/bold]")
-            tasks[pool.submit(_update_target, con, name, dry_run=dry_run)] = name
-
-        ok, fail = 0, 0
-        for future in as_completed(tasks):
-            name = tasks[future]
-            try:
-                if future.result():
-                    con.print(f"[green]✓ {name} à jour[/green]")
-                    ok += 1
-                else:
-                    con.print(f"[red]✗ {name} échec[/red]")
-                    fail += 1
-            except Exception as e:
-                con.print(f"[red]✗ {name} erreur : {e}[/red]")
-                fail += 1
-        con.print(f"[bold]{ok} succès, {fail} échec(s)[/bold]")
-        return fail
+def _update_app_slugs(targets: list[str]) -> tuple[bool, list[str]]:
+    """``(joker demandé, slugs des apps à mettre à jour)`` : les cibles nommées
+    (hors ``hub`` et du joker) dédupliquées, l'ordre conservé, puis — joker
+    demandé — les slugs gérés du scan qui ne s'y trouvent pas encore."""
+    explicit: list[str] = []
+    for target in targets:
+        if target not in ("hub", "*", "all") and target not in explicit:
+            explicit.append(target)
+    wildcard = any(target in ("*", "all") for target in targets)
+    if wildcard:
+        explicit += [slug for slug in managed_app_slugs() if slug not in explicit]
+    return wildcard, explicit
 
 
 def action_update(console=None, targets: list[str] | None = None, *,
                   dry_run: bool = False, yes: bool = False) -> int:
     """Mise à jour ciblée : hub, une ou plusieurs apps (slug), ou tout (« * »/« all »).
 
-    Sans cible, lève ValueError (le CLI affiche l'usage sans rien exécuter).
-    Le Hub passe par le moteur de jobs (`action_update_hub_via_engine`,
-    tâche 15 — UNE seule soumission, jamais l'ancien chemin in-process) ;
-    les autres cibles gardent le chemin existant (livraison 2 pour les
-    apps). Le Hub est bloquant : en échec, les apps ne sont pas touchées
-    (elles dépendent du Hub pour le M2M). Retourne le nombre d'échecs ou le
-    code du moteur pour la cible hub (0/1/2/3/4).
+    Un seul chemin de code — le moteur de jobs : le Hub passe par
+    `action_update_hub_via_engine` (UNE seule soumission, en premier,
+    bloquant : en échec, les apps ne sont pas touchées — elles dépendent du
+    Hub pour le M2M) ; toute autre cible est un slug d'app, confié à
+    `action_update_app_via_engine` l'une après l'autre (le moteur est
+    sériel). « * »/« all » : le Hub puis les apps GÉRÉES du scan d'adoption
+    (livraison 2 : plus aucun chemin in-process, plus de pool parallèle).
+
+    Les cibles nommées sont toutes vérifiées AVANT toute soumission (lecture
+    seule) : une cible inconnue ne soumet rien, le Hub compris — message avec
+    son remède, retour 1. Sans cible, lève ValueError (le CLI affiche l'usage
+    sans rien exécuter : hub, app <slug>, apps-scan).
+
+    Retourne le code du moteur pour la cible hub (0/1/2/3/4) ; pour les
+    apps, le nombre d'échecs — ou tel quel un code 2 (confirmation
+    impossible) ou 4 (moteur injoignable), qui arrêtent la série : leur
+    cause ne s'améliore pas pour les apps suivantes.
     """
     con = console or _console
     if not targets:
         raise ValueError(
-            'aucune cible fournie — usage : hubctl update hub | <slug> | "*"')
-    resolved, all_requested = _resolve_update_targets(list(targets))
-    if all_requested and resolved == ["hub"]:
-        con.print("[dim]Aucune app active à mettre à jour.[/dim]")
+            'aucune cible fournie — usage : hubctl update hub | app <slug> | '
+            'apps-scan | "*" (ou all)')
+    wanted = [str(target) for target in targets]
+    wildcard, slugs = _update_app_slugs(wanted)
+    if wildcard and not slugs:
+        con.print("[dim]Aucune app gérée à mettre à jour.[/dim]")
+
+    # Les cibles nommées sont toutes vérifiées AVANT toute soumission (lecture
+    # seule) : une faute de frappe ne laisse ni le Hub avancé seul, ni le
+    # parc à moitié mis à jour.
+    unknown: list[tuple[str, ident.IdentityError]] = []
+    for target in dict.fromkeys(wanted):
+        if target in ("hub", "*", "all"):
+            continue
+        try:
+            resolve_app_update_identity(target)
+        except ident.IdentityError as error:
+            unknown.append((target, error))
+    if unknown:
+        for target, error in unknown:
+            _show_identity_error(con, error, target)
+        con.print("[red]✗ cible inconnue ou non identifiable : rien n'a été "
+                  "soumis.[/red]")
+        return 1
 
     if not disk_guard(con):
         return 1
 
     _ensure_jwt_keys(console, dry_run=dry_run)
 
-    if "hub" in resolved:
-        # Tâche 15 : le Hub est mis à jour PAR le moteur — la CLI soumet,
-        # affiche le plan, approuve sur confirmation et suit le journal.
+    if "hub" in wanted or wildcard:
+        # Le Hub est mis à jour PAR le moteur — la CLI soumet, affiche le
+        # plan, approuve sur confirmation et suit le journal. Le joker
+        # « * »/« all » le comprend toujours, en premier ; en échec, les
+        # apps ne sont pas touchées (elles dépendent du Hub).
         engine_rc = action_update_hub_via_engine(con, dry_run=dry_run, yes=yes)
-        resolved = [t for t in resolved if t != "hub"]
         if engine_rc != 0:
-            if resolved:
+            if slugs:
                 con.print("[red]✗ Hub en échec — apps non mises à jour "
                           "(elles dépendent du Hub).[/red]")
             return engine_rc
-        if not resolved:
+        if not slugs:
             return 0
 
-    return _update_targets_pool(con, resolved, dry_run=dry_run)
+    # Les apps passent par le moteur, l'une après l'autre (file série du
+    # moteur : jamais de pool parallèle).
+    failures = 0
+    for slug in slugs:
+        con.print(f"[bold]→ Mise à jour de « {escape(slug)} »…[/bold]")
+        rc = action_update_app_via_engine(con, slug, dry_run=dry_run, yes=yes)
+        if rc in (2, 4):
+            # confirmation impossible ou moteur injoignable : la cause ne
+            # s'améliore pas pour les apps suivantes — on s'arrête net.
+            return rc
+        failures += int(rc != 0)
+    return failures
 
 
 def action_update_all(console=None, *, dry_run: bool = False) -> None:
