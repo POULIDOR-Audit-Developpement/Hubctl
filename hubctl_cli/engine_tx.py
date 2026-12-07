@@ -647,8 +647,13 @@ def _build(tx: HubTx | AppTx, target_dir: Path, *,
 
 def _verify_images(tx: HubTx | AppTx, images_expected: list[str], *,
                    secrets: tuple[str, ...] = ()) -> None:
-    """Contrôle local des tags d'images attendus par le ``up -d`` vivant —
-    « la bascule ne build pas » est une garantie vérifiée (spéc §7)."""
+    """Contrôle local par ``docker image inspect`` des tags d'images attendus
+    par le ``up -d`` vivant — « la bascule ne build pas » est une garantie
+    vérifiée (spéc §7). Appelé trois fois : à la préparation, après le
+    build ; AVANT le point de restauration d'un job approuvé (la fenêtre
+    d'approbation dure jusqu'à 24 h : l'image a pu disparaître — l'échec y
+    est propre, rien de vivant n'a été modifié) ; dans la bascule, en
+    dernier recours (image disparue PENDANT le point de restauration)."""
     missing: list[str] = []
     for name in images_expected:
         result = tx.run(["docker", "image", "inspect", name],
@@ -1466,15 +1471,17 @@ def _advance_repo(tx: BaseTx, repo: Path, target_sha: str, *, branch: str | None
 
 
 def switch(tx: HubTx) -> None:
-    """Bascule courte (spéc §7-4) : revérification des images attendues et
-    contrôle d'ancestralité AVANT la borne (revue I2 : un échec propre —
-    image disparue, cible non atteignable en fast-forward depuis le méta
-    vivant — n'a encore RIEN modifié, jamais un retour arrière destructeur
-    pour rien), puis l'événement ``switch_started`` (borne de reprise),
-    ``.env`` final écrit tel quel dans le vivant (0600, jamais
-    ``sync-env``), méta vivant avancé au SHA figé (``merge --ff-only`` sur
-    une branche, ``checkout --detach`` sinon), sous-modules alignés puis
-    rattachés, ``up -d`` depuis des images déjà construites."""
+    """Bascule courte (spéc §7-4) : revérification des images attendues
+    (dernier recours : elles l'ont déjà été avant le point de restauration,
+    :func:`_run_approved`) et contrôle d'ancestralité AVANT la borne (revue
+    I2 : un échec propre — image disparue, cible non atteignable en
+    fast-forward depuis le méta vivant — n'a encore RIEN modifié, jamais un
+    retour arrière destructeur pour rien), puis l'événement
+    ``switch_started`` (borne de reprise), ``.env`` final écrit tel quel
+    dans le vivant (0600, jamais ``sync-env``), méta vivant avancé au SHA
+    figé (``merge --ff-only`` sur une branche, ``checkout --detach``
+    sinon), sous-modules alignés puis rattachés, ``up -d`` depuis des
+    images déjà construites."""
     plan = dict(tx.job.get("plan") or {})
     target_sha = plan.get("target_sha")
     log = tx.log("switch")
@@ -1830,20 +1837,26 @@ def _after_switch_failure(tx: HubTx, cause: str) -> int:
 
 
 def _run_approved(tx: HubTx) -> int:
-    """La suite d'un job approuvé : approbation des valeurs → point de
-    restauration → bascule → porte de santé → succès. Une ``TxError`` avant
-    la borne de bascule termine en ``failed`` (nettoyage complet) ; après,
-    en retour arrière (tâche 10). Filet (revue C) : toute exception
-    non-``TxError`` APRÈS la borne — le vivant est dans un état inconnu —
-    déclenche aussi le retour arrière, jamais un ``failed`` terminal ;
-    avant la borne, rien de vivant n'a été modifié : elle remonte (le
-    moteur la convertit en ``failed``)."""
+    """La suite d'un job approuvé : approbation des valeurs → re-vérification
+    des images attendues → point de restauration → bascule → porte de santé
+    → succès. Les images sont re-vérifiées AVANT le point de restauration :
+    la fenêtre d'approbation dure jusqu'à 24 h et un nettoyage d'images
+    suffit à faire disparaître la leur — l'échec est alors propre, la
+    première mutation (les tags docker du point de restauration) n'a pas eu
+    lieu. Une ``TxError`` avant la borne de bascule termine en ``failed``
+    (nettoyage complet) ; après, en retour arrière (tâche 10). Filet (revue
+    C) : toute exception non-``TxError`` APRÈS la borne — le vivant est dans
+    un état inconnu — déclenche aussi le retour arrière, jamais un
+    ``failed`` terminal ; avant la borne, rien de vivant n'a été modifié :
+    elle remonte (le moteur la convertit en ``failed``)."""
     request = dict(tx.job.get("request") or {})
     if not (request.get("approved") or request.get("auto_approve")):
         return 1                       # attend l'approbation : ne se poursuit pas seul
     plan = dict(tx.job.get("plan") or {})
     try:
         approve(tx, dict(request.get("values") or {}))
+        _verify_images(tx, plan.get("images_expected") or [],
+                       secrets=_pat_secrets(tx))
         create_restore_point(tx)
         switch(tx)
         health = check_health(tx, expected=str(plan.get("to_version") or ""))
@@ -2129,13 +2142,15 @@ def switch_app(tx: AppTx) -> None:
     vivante doit être ancêtre de la cible (``TxError("source")`` : le job
     finit ``failed``, rien de vivant modifié) —, puis la borne — état
     ``running``, étape ``switch``, événement ``switch_started`` —,
-    revérification des images que le ``up -d`` vivant attendra
-    (``TxError("image_missing")``, qui suit le chemin du retour arrière : la
-    bascule est annoncée), ``.env`` final écrit tel quel dans le vivant
-    (0600, jamais ``sync-env``), dépôt vivant avancé au SHA figé
-    (``merge --ff-only`` sur une branche, ``checkout --detach`` sinon — même
-    règle que le Hub), arrêt de TOUT le projet compose (postgres compris) puis
-    ``up -d`` depuis des images déjà construites — jamais ``make``."""
+    revérification des images que le ``up -d`` vivant attendra, en dernier
+    recours (une image disparue PENDANT le point de restauration a passé la
+    revérification d'avant ; ``TxError("image_missing")`` suit alors le
+    chemin du retour arrière : la bascule est annoncée), ``.env`` final
+    écrit tel quel dans le vivant (0600, jamais ``sync-env``), dépôt vivant
+    avancé au SHA figé (``merge --ff-only`` sur une branche,
+    ``checkout --detach`` sinon — même règle que le Hub), arrêt de TOUT le
+    projet compose (postgres compris) puis ``up -d`` depuis des images déjà
+    construites — jamais ``make``."""
     plan = dict(tx.job.get("plan") or {})
     target_sha = plan.get("target_sha")
     log = tx.log("switch")
@@ -2267,20 +2282,26 @@ def _after_switch_failure_app(tx: AppTx, cause: str) -> int:
 
 
 def _run_approved_app(tx: AppTx) -> int:
-    """La suite d'un job approuvé : approbation des valeurs → point de
-    restauration → bascule → porte de santé sur la version cible → succès.
-    Une ``TxError`` avant la borne de bascule termine en ``failed``
-    (nettoyage complet) ; après, en retour arrière (tâche 8). Filet (revue
-    C) : toute exception non-``TxError`` APRÈS la borne — l'app vivante est
-    dans un état inconnu — déclenche aussi le retour arrière, jamais un
-    ``failed`` terminal ; avant la borne, rien de vivant n'a été modifié :
-    elle remonte (le moteur la convertit en ``failed``)."""
+    """La suite d'un job approuvé : approbation des valeurs → re-vérification
+    des images attendues → point de restauration → bascule → porte de santé
+    sur la version cible → succès. Les images sont re-vérifiées AVANT le
+    point de restauration (fenêtre d'approbation de jusqu'à 24 h : un
+    nettoyage d'images suffit à faire disparaître la leur) — l'échec est
+    alors propre, la première mutation n'a pas eu lieu. Une ``TxError``
+    avant la borne de bascule termine en ``failed`` (nettoyage complet) ;
+    après, en retour arrière (tâche 8). Filet (revue C) : toute exception
+    non-``TxError`` APRÈS la borne — l'app vivante est dans un état
+    inconnu — déclenche aussi le retour arrière, jamais un ``failed``
+    terminal ; avant la borne, rien de vivant n'a été modifié : elle
+    remonte (le moteur la convertit en ``failed``)."""
     request = dict(tx.job.get("request") or {})
     if not (request.get("approved") or request.get("auto_approve")):
         return 1                       # attend l'approbation : ne se poursuit pas seul
     plan = dict(tx.job.get("plan") or {})
     try:
         approve_app(tx, dict(request.get("values") or {}))
+        _verify_images(tx, plan.get("build_images") or [],
+                       secrets=_pat_secrets(tx))
         create_restore_point_app(tx)
         switch_app(tx)
         health = check_health_app(tx, expected=plan.get("to_version"))

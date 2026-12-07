@@ -212,3 +212,79 @@ def test_hub_resume_after_target_change_keeps_auto_approve(tmp_path):
     _assert_single_reset(fx, job_id, previous=(old_sha, "3.101.0"),
                          target=(new_sha, "3.102.0"))
     assert (fx.hub_dir / "VERSION").read_text().strip() == "3.102.0"
+
+
+# ── Correctif 2 : les images sont re-vérifiées AVANT le point de restauration ──
+
+
+def _docker_with_image_gone(base, missing):
+    """Fabrique de ``CmdResult`` : celle de ``base`` (docker factice), mais
+    ``docker image inspect`` échoue pour l'image nommée par
+    ``missing["image"]`` (``None`` : aucune ne manque). Le test pose le nom
+    APRÈS la préparation — l'image disparaît du démon docker pendant la
+    fenêtre d'approbation, comme après un nettoyage d'images nocturne."""
+    def docker(cmd, kw):
+        if cmd[1:3] == ["image", "inspect"] and cmd[3] == missing["image"]:
+            return proc.CmdResult(returncode=1)
+        return base(cmd, kw)
+    return docker
+
+
+def _ok(cmd, kw):
+    return proc.CmdResult(returncode=0)
+
+
+def test_hub_missing_image_fails_clean_before_restore_point(tmp_path):
+    """Une image attendue par le ``up -d`` disparaît pendant la fenêtre
+    d'approbation (jusqu'à 24 h : un nettoyage d'images nocturne suffit).
+    Elle est re-vérifiée AVANT le point de restauration : ``failed`` raison
+    ``image_missing``, retour 1 — aucun ``tag``/``exec``/``stop``/``up``, pas
+    de ``restore/``, pas d'événement ``switch_started`` ; jamais un retour
+    arrière complet, base comprise, pour un parc intact."""
+    fx, runner, tx = hub_tests._ready_to_approve(tmp_path, version="3.101.0")
+    live_head = helpers.meta_head(fx)
+    gone = {"image": None}       # la préparation a vérifié toutes les images
+    runner.script["docker"] = _docker_with_image_gone(_ok, gone)
+    gone["image"] = "hub_base-hub-api:latest"    # disparaît pendant l'attente
+    assert txmod.execute(tx) == 1
+    assert tx.job["state"] == "failed"
+    assert tx.job["verdict"]["reason"] == "image_missing"
+    assert "hub_base-hub-api:latest" in tx.job["verdict"]["detail"]
+    assert tx.job["verdict"]["remedy"]
+    # rien de vivant n'a été modifié : ni tag, ni dump, ni arrêt, ni remontée
+    assert _live_mutations(runner) == []
+    assert not (tx.job_dir / "restore").exists()
+    assert _events(fx, tx.job["id"], "switch_started") == []
+    assert tx.job["switch_started"] is False            # le drapeau non plus
+    # échec avant la bascule : nettoyage complet, comme tout ``failed``
+    assert not tx.work_dir.exists()
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
+    assert helpers.meta_head(fx) == live_head
+
+
+def test_app_missing_image_fails_clean_before_restore_point(tmp_path):
+    """Même garde pour un job app — sur la SECONDE image attendue : chaque
+    image est contrôlée, pas seulement la première. Disparue pendant la
+    fenêtre d'approbation : ``failed`` raison ``image_missing``, retour 1,
+    aucune mutation docker, pas de ``restore/``, le vivant intact."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    gone = {"image": None}       # aucune image ne manque pendant la préparation
+    runner, tx = app_tests._app_ready_to_approve(
+        tmp_path, fx, docker=_docker_with_image_gone(app_tests._app_docker(), gone))
+    live_head = helpers.app_head(fx)
+    live_env = (fx.app_dir / ".env").read_bytes()
+    gone["image"] = "monapp-frontend:latest"   # disparaît pendant l'attente
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "failed"
+    assert tx.job["verdict"]["reason"] == "image_missing"
+    assert "monapp-frontend:latest" in tx.job["verdict"]["detail"]
+    assert _live_mutations(runner) == []
+    assert not (tx.job_dir / "restore").exists()
+    assert _events(fx, tx.job["id"], "switch_started") == []
+    assert tx.job["switch_started"] is False
+    assert not tx.work_dir.exists()
+    assert app_tests._no_worktree_left(tx, fx.app_dir, fx.socle_dir)
+    assert helpers.app_head(fx) == live_head
+    assert (fx.app_dir / ".env").read_bytes() == live_env
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"

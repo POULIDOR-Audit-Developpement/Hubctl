@@ -394,9 +394,13 @@ def test_full_success_path_command_order(tmp_path):
     assert txmod.execute(tx) == 0
     # Ruling (tâche 9) : la bascule RE-VÉRIFIE les images attendues avant de
     # toucher le vivant (spéc §7 : « la bascule ne build pas » est une
-    # garantie vérifiée) — d'où les deux marqueurs « image ».
+    # garantie vérifiée). Elles le sont d'abord AVANT le point de restauration
+    # (fenêtre d'approbation : l'une a pu disparaître — l'échec y est propre),
+    # puis une dernière fois dans la bascule (filet de dernier recours) —
+    # d'où quatre marqueurs « image ».
     assert [_mark(c) for c, _ in runner.calls if c[0] == "docker"] == [
-        "tag:hub-api", "tag:hub-frontend", "dump", "image", "image", "up"]
+        "image", "image", "tag:hub-api", "tag:hub-frontend", "dump",
+        "image", "image", "up"]
     assert tx.job["state"] == "succeeded" and tx.job["verdict"]["reason"] == "updated"
     assert (fx.hub_dir / "VERSION").read_text().strip() == "3.101.0"
     assert not tx.work_dir.exists()          # espace de travail purgé en fin de job
@@ -405,10 +409,18 @@ def test_full_success_path_command_order(tmp_path):
 def test_switch_marks_switch_started_before_first_mutation(tmp_path):
     fx, runner, tx = _ready_to_approve(tmp_path)
     seen = []
-    runner.before_call = lambda cmd, kw: seen.append(
-        jrn.read_job(fx.journal_root, tx.job["id"])["switch_started"]) if cmd[0] == "docker" else None
+    # Seules les commandes docker de MUTATION sont soumises au drapeau : les
+    # lectures (``docker image inspect``, re-vérification des images d'AVANT
+    # le point de restauration) ne touchent rien.
+    mutations = ("tag", "exec", "compose")
+
+    def note(cmd, kw):
+        if cmd[0] == "docker" and cmd[1] in mutations:
+            seen.append(jrn.read_job(fx.journal_root, tx.job["id"])["switch_started"])
+
+    runner.before_call = note
     txmod.execute(tx)
-    assert seen and all(seen)          # le drapeau est posé avant la première commande docker
+    assert seen and all(seen)          # le drapeau est posé avant la première commande docker de mutation
     # l'événement switch_started (borne de reprise, spéc §8) est au journal
     events = [e["type"] for e in jrn.read_events(fx.journal_root, tx.job["id"])]
     assert "switch_started" in events

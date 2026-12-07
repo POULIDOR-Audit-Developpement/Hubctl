@@ -2425,27 +2425,49 @@ def test_app_rolling_back_job_resumes_its_rollback(tmp_path):
     assert _no_worktree_left(tx, fx.app_dir, fx.socle_dir)
 
 
-def test_app_switch_image_missing_after_boundary_rolls_back(tmp_path):
+@pytest.mark.parametrize("vanished, code, state", [
+    ("avant", 1, "failed"), ("pendant", 3, "rolled_back")],
+    ids=["avant-le-point-de-restauration", "pendant-le-point-de-restauration"])
+def test_app_image_missing_fails_clean_or_rolls_back(tmp_path, vanished, code, state):
     """Règle 3 : une image attendue par le ``up -d`` a disparu depuis la
-    préparation — la bascule est annoncée : ``TxError("image_missing")`` suit
-    le chemin du retour arrière (retour 3), le vivant est revenu."""
+    préparation. Où elle manque décide de l'issue — les images sont
+    re-vérifiées AVANT le point de restauration, puis une dernière fois dans
+    ``switch_app`` (filet de dernier recours) :
+
+    - ``avant`` : disparue pendant la fenêtre d'approbation → échec propre,
+      ``failed`` raison ``image_missing`` (retour 1) : aucun ``tag``/``exec``/
+      ``stop``/``up``, pas de point de restauration — jamais un retour
+      arrière, base comprise, pour un parc intact ;
+    - ``pendant`` : disparue PENDANT le point de restauration (la
+      revérification d'avant l'a laissée passer) → la bascule est annoncée,
+      ``TxError("image_missing")`` de ``switch_app`` suit le chemin du retour
+      arrière (retour 3), le vivant est revenu.
+    """
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     live_head = helpers.app_head(fx)
     live_env = (fx.app_dir / ".env").read_bytes()
     runner, tx = _app_ready_to_approve(tmp_path, fx)
-    _docker_failing(runner, lambda cmd: cmd[1:4] == ["image", "inspect", "monapp-api:latest"])
+    # la 1re inspection de l'image précède le point de restauration, la 2e
+    # est celle de ``switch_app``
+    _docker_failing(runner, lambda cmd: cmd[1:4] == ["image", "inspect", "monapp-api:latest"],
+                    nth=1 if vanished == "avant" else 2)
     tx.probe = _unhealthy_new_only(fx)
-    assert txmod.execute_app(tx) == 3
-    assert tx.job["state"] == "rolled_back"
+    assert txmod.execute_app(tx) == code
+    assert tx.job["state"] == state
     assert "monapp-api:latest" in tx.job["verdict"]["detail"]
     assert "introuvables" in tx.job["verdict"]["detail"]
-    # la bascule s'est arrêtée avant son stop : les seules commandes compose
-    # sont celles du retour arrière
-    assert [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]] == [
-        ["docker", "compose", "-p", "monapp", "stop"],
-        ["docker", "compose", "-p", "monapp", "up", "-d", "postgres"],
-        ["docker", "compose", "-p", "monapp", "up", "-d"]]
+    if vanished == "avant":
+        # rien de vivant n'a été touché : pas même un tag de restauration
+        assert _app_marks(runner) == []
+        assert not (tx.job_dir / "restore").exists()
+    else:
+        # la bascule s'est arrêtée avant son stop : les seules commandes
+        # compose sont celles du retour arrière
+        assert [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]] == [
+            ["docker", "compose", "-p", "monapp", "stop"],
+            ["docker", "compose", "-p", "monapp", "up", "-d", "postgres"],
+            ["docker", "compose", "-p", "monapp", "up", "-d"]]
     assert helpers.app_head(fx) == live_head and (fx.app_dir / ".env").read_bytes() == live_env
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
 
