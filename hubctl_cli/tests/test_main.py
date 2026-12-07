@@ -19,6 +19,39 @@ def _stop_poll_worker():
     menu.stop_poll_worker()
 
 
+@pytest.fixture(autouse=True)
+def _no_real_engine(monkeypatch):
+    """Aucun test de ce fichier ne parle à un démon réel ni à Docker : la
+    découverte du démon et l'exécuteur du moteur lèvent (le parc de
+    développement peut avoir un démon vivant — jamais touché)."""
+    from hubctl_cli import engine_client, engine_proc
+
+    def fail(*_a, **_k):
+        raise AssertionError("rien de réel dans les tests — substituez un espion")
+
+    monkeypatch.setattr(engine_client, "connect", fail)
+    monkeypatch.setattr(engine_proc, "run", fail)
+    monkeypatch.setattr(engine_proc, "probe_json", fail)
+
+
+def test_no_real_engine_guard_is_active(monkeypatch, tmp_path):
+    """La garde autouse de ce fichier est en place : sans substitution, un
+    appel réel à la découverte du démon ou à l'exécuteur du moteur lève —
+    jamais le démon vivant du parc de développement (jeton lisible sur
+    disque), jamais Docker.
+
+    Le test reste inoffensif si la garde manquait : la découverte s'arrête
+    avant toute sonde (``resolve_base_url`` ne renvoie aucun candidat) et la
+    commande est ``true``."""
+    from hubctl_cli import engine_client, engine_proc
+
+    monkeypatch.setattr(engine_client, "resolve_base_url", lambda **_kw: None)
+    with pytest.raises(AssertionError, match="rien de réel"):
+        engine_client.connect()
+    with pytest.raises(AssertionError, match="rien de réel"):
+        engine_proc.run(["true"], log_path=tmp_path / "run.log")
+
+
 def test_parser_flags():
     p = build_parser()
     args = p.parse_args(["--no-anim", "--dry-run"])
@@ -385,7 +418,8 @@ def test_dispatch_update_propage_le_nombre_echecs(monkeypatch):
 
 def test_cli_update_hub_dispatches_to_engine(monkeypatch):
     """`hubctl update hub` passe par `action_update_hub_via_engine` (une
-    seule soumission) et ne touche PLUS à l'ancien chemin in-process."""
+    seule soumission) : ni le chemin d'une app, ni aucun ancien chemin
+    in-process."""
     from hubctl_cli import actions
 
     seen: dict = {}
@@ -399,9 +433,9 @@ def test_cli_update_hub_dispatches_to_engine(monkeypatch):
     monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
 
     def forbidden(*_a, **_k):
-        raise AssertionError("le hub ne doit plus passer par _update_targets_pool")
+        raise AssertionError("le hub ne doit passer par aucun chemin d'app")
 
-    monkeypatch.setattr(actions, "_update_targets_pool", forbidden)
+    monkeypatch.setattr(actions, "action_update_app_via_engine", forbidden)
     assert m.main(["update", "hub"]) == 0
     assert seen == {"yes": False}
 
@@ -422,27 +456,90 @@ def test_cli_update_hub_propage_yes(monkeypatch):
     assert seen == {"yes": True}
 
 
-def test_cli_update_app_keeps_legacy_path(monkeypatch):
-    """Une app (slug) garde le chemin existant — le moteur n'est JAMAIS
-    appelé pour une app en livraison 1 (les apps suivent en livraison 2)."""
-    from types import SimpleNamespace
+# ── Tâche 12 (livraison 2) : `update app <slug>` et `update apps-scan` ──────
 
-    from hubctl_cli import actions
 
-    monkeypatch.setattr(actions.hub_state, "get_active_apps",
-                        lambda: [SimpleNamespace(name="app-exemple")])
-    monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
-    monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
+def test_cli_parser_has_app_and_apps_scan(capsys):
+    """Les deux formes de la livraison 2 sont reconnues : ``update app <slug>
+    [--yes]`` et ``update apps-scan``. ``--dry-run`` reste une option GLOBALE
+    (ruling T17) : refusée sur le sous-parseur ``update``. L'aide de
+    ``update`` montre les deux formes."""
+    p = build_parser()
+    a = p.parse_args(["update", "app", "monapp", "--yes"])
+    assert a.command == "update" and a.update_yes is True
+    assert list(a.targets) == ["app", "monapp"]
+    b = p.parse_args(["update", "apps-scan"])
+    assert b.command == "update" and list(b.targets) == ["apps-scan"]
+    c = p.parse_args(["--dry-run", "update", "app", "monapp"])
+    assert c.global_dry_run is True
+    with pytest.raises(SystemExit):
+        p.parse_args(["update", "app", "monapp", "--dry-run"])
+    with pytest.raises(SystemExit) as excinfo:
+        p.parse_args(["update", "--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "hubctl update app <slug>" in help_text
+    assert "hubctl update apps-scan" in help_text
 
-    def forbidden(*_a, **_k):
-        raise AssertionError("le moteur ne doit pas être appelé pour une app")
 
-    monkeypatch.setattr(actions, "action_update_hub_via_engine", forbidden)
-    pool = mock.Mock(return_value=0)
-    monkeypatch.setattr(actions, "_update_targets_pool", pool)
-    assert m.main(["update", "app-exemple"]) == 0
-    pool.assert_called_once()
-    assert pool.call_args.args[1] == ["app-exemple"]
+def test_update_without_target_prints_help(monkeypatch, capsys):
+    """``hubctl update`` sans cible : l'aide liste les trois formes — ``hub``,
+    ``app <slug>``, ``apps-scan`` — ; rien n'est exécuté, rc 1."""
+    monkeypatch.setattr(m, "_resolve_mode", lambda args: "prod")
+    with mock.patch.object(m, "action_update") as fn:
+        rc = m.main(["update"])
+    assert rc == 1
+    fn.assert_not_called()
+    out = capsys.readouterr().out
+    assert "hubctl update hub" in out
+    assert "hubctl update app <slug>" in out
+    assert "hubctl update apps-scan" in out
+
+
+def test_cli_update_app_dispatches_to_engine(monkeypatch):
+    """``hubctl update app <slug> --yes`` : UNE cible d'app, confiée à
+    ``action_update`` — le moteur ; le Hub n'est jamais sollicité."""
+    monkeypatch.setattr(m, "_resolve_mode", lambda args: "prod")
+    with mock.patch.object(m, "action_update", return_value=0) as fn:
+        rc = m.main(["update", "app", "monapp", "--yes"])
+    assert rc == 0
+    fn.assert_called_once()
+    assert fn.call_args.kwargs["targets"] == ["monapp"]
+    assert fn.call_args.kwargs["yes"] is True
+    assert fn.call_args.kwargs["dry_run"] is False
+
+
+def test_cli_update_app_propagates_global_dry_run(monkeypatch):
+    monkeypatch.setattr(m, "_resolve_mode", lambda args: "prod")
+    with mock.patch.object(m, "action_update", return_value=0) as fn:
+        rc = m.main(["--dry-run", "update", "app", "monapp"])
+    assert rc == 0
+    assert fn.call_args.kwargs["dry_run"] is True
+
+
+def test_cli_update_apps_scan_dispatches(monkeypatch):
+    """``hubctl update apps-scan`` : le rapport d'adoption (lecture seule) —
+    aucune soumission ; le code de retour est celui du rapport."""
+    spy = mock.Mock(return_value=0)
+    monkeypatch.setattr(m, "action_apps_scan", spy)
+    with mock.patch.object(m, "action_update") as update:
+        assert m.main(["update", "apps-scan"]) == 0
+    update.assert_not_called()
+    spy.assert_called_once()
+    assert list(spy.call_args.kwargs) == ["console"]
+
+
+def test_cli_update_malformed_new_forms_are_usage_errors(monkeypatch):
+    """``app`` sans slug, ``app`` avec plusieurs slugs, ``apps-scan`` suivi
+    d'une cible : erreur d'usage (rc 2) — rien n'est exécuté."""
+    for argv in (["update", "app"],
+                 ["update", "app", "monapp", "autreapp"],
+                 ["update", "apps-scan", "monapp"]):
+        with mock.patch.object(m, "action_update") as update, \
+                mock.patch.object(m, "action_apps_scan") as scan:
+            assert m.main(argv) == 2, argv
+        update.assert_not_called()
+        scan.assert_not_called()
 
 
 def test_cli_update_show_source_dispatches(monkeypatch):

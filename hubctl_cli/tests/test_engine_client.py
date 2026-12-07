@@ -17,12 +17,67 @@ import stat
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 
 import pytest
 
 from hubctl_cli import engine_client as client
+from hubctl_cli import engine_journal as jrn
 from hubctl_cli import engine_proc
+
+
+@pytest.fixture(autouse=True)
+def _no_real_engine(monkeypatch):
+    """Aucun test de ce fichier ne parle à un démon réel ni à Docker : la
+    découverte du démon (``connect``, son exécuteur et sa sonde) et
+    l'exécuteur du moteur lèvent, sauf si le test leur substitue un faux
+    client ou un exécuteur injecté. Le parc de développement peut avoir un
+    démon vivant, avec un jeton lisible sur disque — jamais touché."""
+    def fail(*_a, **_k):
+        raise AssertionError("rien de réel dans les tests — substituez un espion")
+
+    monkeypatch.setattr(client, "connect", fail)
+    monkeypatch.setattr(engine_proc, "run", fail)
+    monkeypatch.setattr(engine_proc, "probe_json", fail)
+
+
+# ── Garde : rien de réel dans ces tests ──────────────────────────────────────
+
+
+def test_no_real_engine_guard_is_active(monkeypatch, tmp_path):
+    """La garde autouse de ce fichier est en place : sans substitution, un
+    appel réel à la découverte du démon ou à l'exécuteur du moteur lève —
+    jamais le démon vivant du parc de développement (jeton lisible sur
+    disque), jamais Docker.
+
+    Le test reste inoffensif si la garde manquait : la découverte s'arrête
+    avant toute sonde (``resolve_base_url`` ne renvoie aucun candidat) et la
+    commande est ``true``."""
+    def no_candidate(**_kw):
+        return None
+    monkeypatch.setattr(client, "resolve_base_url", no_candidate)
+
+    with pytest.raises(AssertionError, match="rien de réel"):
+        client.connect()
+    with pytest.raises(AssertionError, match="rien de réel"):
+        engine_proc.run(["true"], log_path=tmp_path / "run.log")
+
+
+def test_resolve_base_url_reads_executor_and_probe_at_call_time(monkeypatch):
+    """``resolve_base_url`` lit son exécuteur et sa sonde À L'APPEL : sans
+    exécuteur injecté, la garde l'atteint — un appel nu ne touche ni Docker
+    ni un démon. (Défauts capturés à la définition, il passerait outre.)
+
+    Filets du test : une régression ne lancerait ni sous-processus ni
+    requête — ``Popen`` et ``urlopen`` sont refusés."""
+    def refuse(*_a, **_k):
+        raise AssertionError("appel réel non substitué")
+
+    monkeypatch.setattr("subprocess.Popen", refuse)
+    monkeypatch.setattr("urllib.request.urlopen", refuse)
+    with pytest.raises(AssertionError, match="rien de réel"):
+        client.resolve_base_url(environ={})
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -52,6 +107,11 @@ _PLAN = {
     "env": {"added": [], "removed": [], "missing_required": []},
     "host_steps": [],
 }
+
+# Identité d'une app fictive telle que la CLI la résout (dossier ≠ slug).
+_IDENTITY = {"folder": "Mon_App", "compose_project": "monapp",
+             "remote_url": "https://exemple.test/org/monapp.git",
+             "app_slug": "monapp", "path": "/parc/APPS/Mon_App"}
 
 
 class _FakeClient:
@@ -106,6 +166,76 @@ class _FakeClient:
     def cancel(self, job_id):
         self.cancelled = True
         return 200, {"id": job_id}
+
+
+# ── Jobs d'app (tâche 12, livraison 2) ───────────────────────────────────────
+
+
+def _app_plan() -> dict:
+    """Plan d'app factice complet : la forme que le moteur attache au job à
+    l'approbation — versions, identité résolue par la CLI, socle (pin →
+    résolu), fusion du ``.env``, étapes hôte, avertissements."""
+    return {
+        "kind": "app", "subject": "monapp",
+        "from_version": "4.10.0", "to_version": "4.11.0",
+        "target_sha": "c" * 40,
+        "source_url": _IDENTITY["remote_url"],
+        "identity": dict(_IDENTITY),
+        "socle": {"pin": "2.46.0", "resolved": "2.46.0"},
+        "env": {"added": ["NEW_KEY"], "removed": ["OLD_KEY"],
+                "missing_required": []},
+        "host_steps": [],
+        "warnings": [],
+    }
+
+
+class _SpyClient(_FakeClient):
+    """Client espion d'un job : ``created`` est la LISTE des demandes reçues
+    par ``create_job`` (``request`` compris), ``approvals`` celle des valeurs
+    d'approbation. Le contrat des routes est celui de :class:`_FakeClient` ;
+    avec ``guard=True``, la soumission et l'approbation appliquent la VRAIE
+    garde secrets du démon (un secret dans la demande → 400 ``{"erreur": …}``,
+    comme POST /jobs et POST /jobs/<id>/approve)."""
+
+    def __init__(self, *, guard: bool = False, **kw):
+        super().__init__(**kw)
+        self.created: list[dict] = []       # écrase le dict du parent
+        self.approvals: list[dict] = []
+        self.guard = guard
+
+    def _refuse(self, payload: dict) -> None:
+        if self.guard:
+            try:
+                jrn._refuse_secrets(payload)
+            except ValueError as error:
+                raise client.EngineError(400, {"erreur": str(error)}) from None
+
+    def create_job(self, kind, subject, *, dry_run=False, auto_approve=False,
+                   request=None):
+        # pas de délégation : le parent réassignerait ``created`` (dict)
+        self.created.append({"kind": kind, "subject": subject,
+                             "dry_run": dry_run, "auto_approve": auto_approve,
+                             "request": request})
+        self._refuse(dict(request or {}))
+        if self.create_code == 409:
+            return 409, {"detail": "un job est déjà en cours",
+                         "job": {"id": "autre", "state": "running"}}
+        return 202, {"job": {"id": "job-1", "state": "queued",
+                             "plan": None, "request": {}}}
+
+    def approve(self, job_id, values):
+        self.approvals.append(dict(values))
+        self._refuse({"values": dict(values)})     # comme POST /jobs/<id>/approve
+        return super().approve(job_id, values)
+
+
+def _fake_client(plan: dict | None = None, **kw) -> _SpyClient:
+    """Client espion servant ``plan`` (défaut : un plan d'app) ; à vide, les
+    états mènent à ``awaiting_approval`` → ``running`` → ``succeeded``."""
+    return _SpyClient(plan=plan if plan is not None else _app_plan(), **kw)
+
+
+_APP_REQUEST = {"mode": "update", "identity": dict(_IDENTITY)}
 
 
 @contextmanager
@@ -216,6 +346,30 @@ def test_client_sends_token_header():
     assert recorded["headers"].get("X-Atelier-Token") == "secret-token"
     assert recorded["body"] == {"kind": "hub", "subject": "hub",
                                 "dry_run": False, "auto_approve": False}
+
+
+def test_create_job_sends_app_request_at_top_level():
+    """Job d'app (tâche 12, livraison 2) : les clés de ``request``
+    (``mode``, ``identity``) partent AU PREMIER NIVEAU du corps de
+    POST /jobs, comme la route les lit — jamais imbriquées sous ``request``."""
+    with _http_stub({"/jobs": {"job": {"id": "job-1"}}}) as (base, recorded):
+        code, _payload = client.EngineClient(base, "t").create_job(
+            "app", "monapp", request={"mode": "update", "identity": _IDENTITY})
+    assert code in (200, 202)
+    assert recorded["body"] == {"kind": "app", "subject": "monapp",
+                                "dry_run": False, "auto_approve": False,
+                                "mode": "update", "identity": _IDENTITY}
+
+
+def test_create_job_flags_win_over_homonymous_request_keys():
+    """``dry_run``/``auto_approve`` explicites font foi sur toute clé homonyme
+    de ``request`` — même règle que le démon (les drapeaux gagnent)."""
+    with _http_stub({"/jobs": {"job": {"id": "job-1"}}}) as (base, recorded):
+        client.EngineClient(base, "t").create_job(
+            "app", "monapp", dry_run=True,
+            request={"mode": "update", "dry_run": False, "kind": "hub"})
+    assert recorded["body"]["dry_run"] is True
+    assert recorded["body"]["kind"] == "app" and recorded["body"]["subject"] == "monapp"
 
 
 def test_client_raises_engine_error_outside_expected_statuses():
@@ -429,3 +583,221 @@ def test_follow_gives_up_after_the_grace_period(monkeypatch):
     out = _console()
     rc = client.action_update_hub_via_engine(out, client=fake, yes=True)
     assert rc == 4 and "démon perdu" in out.text
+
+
+# ── submit_and_follow : suivi générique d'un job (tâche 12, livraison 2) ─────
+# Le Hub et les apps suivent le même chemin : soumission, plan, confirmation,
+# approbation, événements, codes 0/1/2/3/4. Seuls changent la demande et le
+# formateur du plan.
+
+
+def test_update_app_dispatches_to_engine():
+    """Un job d'app se soumet avec sa demande (``mode``, ``identity``) au
+    premier niveau et se suit jusqu'au verdict — même chemin que le Hub."""
+    fake = _fake_client(plan=_app_plan())                 # espion create_job
+    out = _console()
+    rc = client.submit_and_follow(out, fake, kind="app", subject="monapp",
+                                  request={"mode": "update", "identity": {}},
+                                  dry_run=False, yes=True, isatty=lambda: False)
+    assert rc == 0 and fake.created[0]["kind"] == "app"
+    assert fake.created[0] == {"kind": "app", "subject": "monapp",
+                               "dry_run": False, "auto_approve": False,
+                               "request": {"mode": "update", "identity": {}}}
+    assert fake.approved is True
+
+
+def test_submit_and_follow_passes_request_to_create_job():
+    """La demande reçoit ``dry_run``→``auto_approve`` comme le Hub : un
+    dry-run n'attend jamais d'approbation."""
+    fake = _fake_client(states=["preparing", "succeeded"])
+    out = _console()
+    rc = client.submit_and_follow(out, fake, kind="app", subject="monapp",
+                                  request={"mode": "update"},
+                                  dry_run=True, yes=False, isatty=lambda: False)
+    assert rc == 0
+    assert fake.created == [{"kind": "app", "subject": "monapp",
+                             "dry_run": True, "auto_approve": True,
+                             "request": {"mode": "update"}}]
+    assert fake.approved is False and "(dry-run" in out.text
+
+
+def test_submit_and_follow_without_request_keeps_hub_body():
+    """``request=None`` : create_job est appelé SANS le mot-clé ``request``
+    (les clients de la livraison 1 n'en veulent pas) — corps Hub inchangé."""
+    seen: dict = {}
+
+    class _HubOnlyClient(_FakeClient):
+        """N'accepte PAS ``request`` : le client factice de la livraison 1."""
+
+        def create_job(self, kind, subject, *, dry_run=False, auto_approve=False):
+            seen.update(kind=kind, subject=subject, dry_run=dry_run,
+                        auto_approve=auto_approve)
+            return super().create_job(kind, subject, dry_run=dry_run,
+                                      auto_approve=auto_approve)
+
+    fake = _HubOnlyClient()
+    rc = client.submit_and_follow(_console(), fake, kind="hub", subject="hub",
+                                  request=None, dry_run=False, yes=True,
+                                  isatty=lambda: False)
+    assert rc == 0
+    assert seen == {"kind": "hub", "subject": "hub", "dry_run": False,
+                    "auto_approve": False}
+
+
+def test_submit_and_follow_renders_plan_with_render_plan():
+    """``render_plan`` formate le plan du job : son texte s'affiche à
+    l'approbation, à la place du formateur du plan Hub."""
+    fake = _fake_client()
+    out = _console()
+    rc = client.submit_and_follow(
+        out, fake, kind="app", subject="monapp",
+        request={"mode": "update", "identity": {}}, dry_run=False, yes=True,
+        isatty=lambda: False,
+        render_plan=lambda plan: f"PLAN-APP {plan['subject']} "
+                                 f"{plan['from_version']}→{plan['to_version']}")
+    assert rc == 0
+    assert "PLAN-APP monapp 4.10.0→4.11.0" in out.text
+    assert "plan : 4.10.0" not in out.text
+
+
+def test_submit_and_follow_default_plan_is_the_hub_plan():
+    """Sans ``render_plan`` : le plan Hub (livraison 1) — comportement par
+    défaut inchangé pour les appelants qui n'en donnent pas."""
+    fake = _fake_client()
+    out = _console()
+    rc = client.submit_and_follow(out, fake, kind="hub", subject="hub",
+                                  request=None, dry_run=False, yes=True,
+                                  isatty=lambda: False)
+    assert rc == 0 and "plan : 4.10.0 → 4.11.0" in out.text
+
+
+# ── Règle 8 : un secret ne voyage jamais dans une demande de job ─────────────
+# Le démon répond 400 à toute valeur (ou clé) secrète — à la soumission comme
+# à l'approbation. Pour un job d'app, la CLI donne la consigne utile (écrire
+# la valeur dans le .env de l'app puis relancer) au lieu d'un code brut.
+
+
+def _plan_missing(*names: str) -> dict:
+    plan = _app_plan()
+    plan["env"]["missing_required"] = list(names)
+    return plan
+
+
+def test_update_app_secret_named_missing_value_gives_env_remedy(monkeypatch):
+    """Variable obligatoire manquante à nom de secret (``SMTP_PASSWORD``) :
+    la CLI ne la demande PAS au terminal (le démon répondrait 400) et donne
+    la consigne — écrire la valeur dans le ``.env`` de l'app (dossier réel)
+    puis relancer. Rien n'est soumis."""
+    def no_input(prompt=""):
+        raise AssertionError("un secret ne doit jamais être demandé au terminal")
+
+    monkeypatch.setattr("builtins.input", no_input)
+    fake = _fake_client(plan=_plan_missing("SMTP_PASSWORD"),
+                        states=["awaiting_approval"], guard=True)
+    out = _console()
+    rc = client.submit_and_follow(out, fake, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False, yes=True,
+                                  isatty=lambda: True)
+    assert rc == 2
+    assert fake.approvals == [] and fake.approved is False
+    assert "SMTP_PASSWORD" in out.text
+    assert "APPS/Mon_App/.env" in out.text and "relancez" in out.text
+    assert "HTTP 400" not in out.text
+
+
+def test_update_app_missing_values_without_secret_name_are_asked(monkeypatch):
+    """Seuls les noms de secret sont écartés : les autres valeurs manquantes
+    restent demandées une à une au terminal et approuvées comme avant."""
+    answers = iter(["smtp.example.test"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    fake = _fake_client(plan=_plan_missing("SMTP_HOST"), guard=True)
+    rc = client.submit_and_follow(_console(), fake, kind="app",
+                                  subject="monapp", request=_APP_REQUEST,
+                                  dry_run=False, yes=True, isatty=lambda: True)
+    assert rc == 0
+    assert fake.approvals == [{"SMTP_HOST": "smtp.example.test"}]
+
+
+def test_update_app_secret_refused_by_daemon_gives_env_remedy(monkeypatch):
+    """Le démon répond 400 (ici : valeur à forme de jeton sous un nom
+    anodin, que la CLI n'avait pas anticipée) — la cause en clair et la
+    consigne du ``.env`` ; jamais le corps brut, ni le remède générique du
+    parc (jeton), ni la valeur refusée."""
+    typed = "https://compte:passe@exemple.test/hook"
+    monkeypatch.setattr("builtins.input", lambda prompt="": typed)
+    fake = _fake_client(plan=_plan_missing("WEBHOOK_URL"),
+                        states=["awaiting_approval"], guard=True)
+    out = _console()
+    rc = client.submit_and_follow(out, fake, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False,
+                                  yes=True, isatty=lambda: True)
+    assert rc == 1
+    assert fake.approvals == [{"WEBHOOK_URL": typed}]     # soumise UNE fois
+    assert "la demande de job contient" in out.text       # la cause, en clair
+    assert "APPS/Mon_App/.env" in out.text and "relancez" in out.text
+    assert "HTTP 400" not in out.text and "{'erreur'" not in out.text
+    assert "~/.config/hubctl" not in out.text             # remède du parc retiré
+    assert "passe@" not in out.text                       # valeur jamais recopiée
+
+
+def test_update_app_submission_refused_by_daemon_gives_env_remedy():
+    """Un secret dans la demande elle-même (ex. des ``values`` d'une
+    installation) : le démon répond 400 à la soumission — refus en clair et
+    consigne du ``.env``, retour 1, rien n'est suivi."""
+    fake = _fake_client(guard=True)
+    out = _console()
+    rc = client.submit_and_follow(
+        out, fake, kind="app", subject="monapp",
+        request={"mode": "install", "identity": dict(_IDENTITY),
+                 "values": {"SMTP_PASSWORD": "x"}},
+        dry_run=False, yes=True, isatty=lambda: False)
+    assert rc == 1
+    assert "la demande de job contient un secret" in out.text
+    assert "APPS/Mon_App/.env" in out.text and "relancez" in out.text
+    assert "HTTP 400" not in out.text and "job soumis" not in out.text
+    assert fake.approved is False
+
+
+def test_update_app_non_secret_refusal_has_no_env_remedy():
+    """Un 400 sans secret (ex. subject invalide) : la cause en clair, sans la
+    consigne du ``.env`` qui ne lui correspondrait pas."""
+    class _Refusing(_SpyClient):
+        def create_job(self, kind, subject, **kw):
+            raise client.EngineError(400, {"erreur": "subject invalide"})
+
+    out = _console()
+    rc = client.submit_and_follow(out, _Refusing(), kind="app",
+                                  subject="invalide", request=_APP_REQUEST,
+                                  dry_run=False, yes=True, isatty=lambda: False)
+    assert rc == 1
+    assert out.text == "✗ soumission refusée par le démon : subject invalide"
+
+
+def test_hub_refusal_display_is_unchanged():
+    """Hub (livraison 1, à l'octet près) : un 400 du démon garde le message
+    brut d'origine — ni mise en forme, ni consigne des secrets d'app."""
+    class _Refusing(_SpyClient):
+        def create_job(self, kind, subject, **kw):
+            raise client.EngineError(400, {"erreur": "soumission invalide"})
+
+    out = _console()
+    rc = client.action_update_hub_via_engine(out, client=_Refusing(), yes=True)
+    assert rc == 1
+    assert out.text == ("✗ soumission refusée par le démon : "
+                        "HTTP 400 : {'erreur': 'soumission invalide'}")
+
+
+def test_hub_secret_named_missing_value_is_still_asked(monkeypatch):
+    """Le Hub garde le comportement de la livraison 1 : une valeur manquante
+    à nom de secret lui est demandée au terminal (seuls les jobs d'app
+    l'écartent)."""
+    answers = iter(["une-valeur"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    fake = _FakeClient(plan=_plan_missing("HUB_PASSWORD"),
+                       states=["awaiting_approval", "running", "succeeded"])
+    out = _console()
+    rc = client.action_update_hub_via_engine(out, client=fake, yes=True,
+                                             isatty=lambda: True)
+    assert rc == 0
+    assert fake.approved_values == {"HUB_PASSWORD": "une-valeur"}
+    assert ".env de l'app" not in out.text
