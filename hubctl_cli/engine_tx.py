@@ -171,6 +171,17 @@ def _fail(tx: BaseTx, error: TxError, *, from_version: str | None = None,
           error=error.detail or error.reason)
 
 
+def fail_without_transaction(journal_root: Path, job_id: str, error: TxError) -> None:
+    """Termine en ``failed`` un job refusé AVANT toute transaction (requête
+    d'app sans identité complète — tâche 11) : verdict de la catégorie de
+    l'erreur (``identity``) et de son remède, la cause dans ``error``. Aucun
+    espace de travail, aucune commande : rien n'a été lancé."""
+    engine_journal.set_state(journal_root, job_id, "failed",
+                             verdict=_verdict(error.reason, error.detail,
+                                              remedy=error.remedy),
+                             error=error.detail or error.reason)
+
+
 def _read_or_empty(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
@@ -2504,10 +2515,16 @@ _INSTALL_REQUIRED_FILES = (_APP_COMPOSE, ".env.example", "Makefile", "VERSION")
 _APP_VERSION_KEY = "APP_VERSION"
 
 
+def is_install_request(request: dict) -> bool:
+    """Vrai pour une requête de job d'installation (``mode == "install"``) :
+    l'app n'existe pas encore en vivant, le ``.env`` naît dans le work
+    space."""
+    return str((request or {}).get("mode") or "") == INSTALL_MODE
+
+
 def is_install(tx: AppTx) -> bool:
-    """Vrai pour un job d'installation (``request.mode == "install"``) : l'app
-    n'existe pas encore en vivant, le ``.env`` naît dans le work space."""
-    return str((tx.job.get("request") or {}).get("mode") or "") == INSTALL_MODE
+    """Vrai pour un job d'installation (voir :func:`is_install_request`)."""
+    return is_install_request(tx.job.get("request") or {})
 
 
 def _simple_name(value: str) -> bool:
