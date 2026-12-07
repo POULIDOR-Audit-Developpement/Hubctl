@@ -548,6 +548,27 @@ def test_switch_env_copy_never_truncates_live_env(tmp_path, monkeypatch):
         == helpers.DEFAULT_LIVE_ENV
 
 
+def test_restore_point_dump_is_private_0600(tmp_path, monkeypatch):
+    """Revue I1 : le dump PostgreSQL (``restore/<base>.sql`` — données de
+    la base : hashes, tokens) n'est jamais lisible par d'autres que le
+    moteur : 0600, quelle que soit l'umask."""
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+
+    def dump(cmd, kw):
+        if "pg_dump" in cmd:
+            Path(kw["stdout_path"]).write_bytes(b"-- dump postgres\n")
+        return proc.CmdResult(returncode=0)
+
+    runner.script["docker"] = dump
+    old_umask = os.umask(0o022)          # umask standard : le dump naît 0644
+    try:
+        txmod.create_restore_point(tx)
+    finally:
+        os.umask(old_umask)
+    dump_path = tx.job_dir / "restore" / "hub_auth.sql"
+    assert os.stat(dump_path).st_mode & 0o777 == 0o600
+
+
 def test_rollback_failure_keeps_restore_point_and_ends_rollback_failed(tmp_path):
     fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
     tx.probe = _unhealthy

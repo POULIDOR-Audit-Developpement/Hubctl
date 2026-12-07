@@ -614,6 +614,8 @@ def create_restore_point(tx: HubTx) -> dict:
                       f"pg_dump de la base {db} a échoué (code {result.returncode})",
                       remedy="voir logs/dump.log dans le dossier du job — "
                              "pas de bascule sans point de restauration complet")
+    if dump_path.exists():          # créé par run() (stdout_path) ; absent
+        os.chmod(dump_path, 0o600)  # seulement dans les faux des tests (revue I1)
     env_live = tx.hub_dir / ".env"
     if not env_live.is_file():
         raise TxError("restore_point", ".env vivant introuvable")
