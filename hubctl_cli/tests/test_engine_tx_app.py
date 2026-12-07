@@ -762,7 +762,14 @@ def test_app_prepare_refuses_source_url_with_embedded_credentials(tmp_path):
     identity = {**helpers.identity_request_of(fx),
                 "remote_url": "https://compte:jeton-fictif@forge.example/org/app.git"}
     job = jrn.create_job(fx.journal_root, kind="app", subject=identity["app_slug"],
-                         request={"mode": "update", "identity": identity, "values": {}})
+                         request={"mode": "update", "identity": helpers.identity_request_of(fx),
+                                  "values": {}})
+    # Première ligne de défense : la garde du journal (tâche 10) refuse déjà
+    # une telle URL à la création. Ce test éprouve la SECONDE — le moteur
+    # lui-même — sur un job.json écrit avant cette garde (job repris après
+    # mise à jour du démon), réécrit ici avec l'écrivain atomique du journal.
+    job["request"]["identity"] = identity
+    jrn.write_json_atomic(jrn.job_dir(fx.journal_root, job["id"]) / "job.json", job)
     runner = helpers.HybridRunner()
     tx = _app_tx(fx, runner, job_id=job["id"])
     assert txmod.prepare_app(tx) is None
