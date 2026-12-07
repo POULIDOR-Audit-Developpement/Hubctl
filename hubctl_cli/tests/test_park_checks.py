@@ -704,6 +704,160 @@ class TestRunChecks:
         assert any(f.check == "app.app-exemple" for f in findings)
 
 
+# ── Préchecks d'une app pour le moteur de jobs (kind=app) ───────────────────
+# Refus AVANT toute mutation (livraison 2, tâche 5) : ce qu'un job `app` ne
+# doit jamais contourner. Rien n'est corrigé ici — des constats et des remèdes.
+
+_APP_REQUIRED_FILES = ("docker-compose.yml", ".env.example", "Makefile",
+                      "VERSION")
+
+
+def _make_app_repo(tmp_path: Path) -> Path:
+    """App gérée minimale : dépôt sur ``main`` attaché et propre, fichiers
+    requis suivis, ``.env`` vivant non suivi (ignoré, comme le template)."""
+    app = _init_repo(tmp_path / "parc" / "APPS" / "app-exemple")
+    (app / ".gitignore").write_text(".env\n")
+    for name in (".gitignore", *_APP_REQUIRED_FILES):
+        (app / name).touch()
+        _git("add", "--", name, cwd=app)
+    _git("commit", "-m", "app initiale", cwd=app)
+    (app / ".env").write_text("APP_SLUG=app-exemple\n")
+    return app
+
+
+def _porcelain(repo: Path) -> list[str]:
+    """Lignes brutes de ``git status --porcelain`` du dépôt."""
+    r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"],
+                       capture_output=True, text=True, check=True)
+    return r.stdout.splitlines()
+
+
+class TestRunAppPrechecks:
+    def _problems(self, app: Path) -> list[Finding]:
+        return [f for f in park_checks.run_app_prechecks(app, app.parents[1])
+                if not f.ok]
+
+    def test_clean_app_has_no_problem(self, tmp_path):
+        app = _make_app_repo(tmp_path)
+        findings = park_checks.run_app_prechecks(app, app.parents[1])
+        assert findings and all(f.ok for f in findings), findings
+        assert {f.check for f in findings} == {"app.branch", "app.clean",
+                                               "app.files", "app.slug"}
+
+    def test_detached_head_blocks_with_main_remedy(self, tmp_path):
+        app = _make_app_repo(tmp_path)
+        _git("checkout", "--detach", cwd=app)
+        problems = self._problems(app)
+        assert [f.check for f in problems] == ["app.branch"]
+        assert problems[0].remedy
+        assert "reposez-vous sur main" in problems[0].remedy
+        assert f"git -C {app} checkout main" in problems[0].remedy
+        assert _head_branch(app) is None, "rien n'a été corrigé"
+
+    @pytest.mark.parametrize("staged", [False, True], ids=["modifié", "indexé"])
+    def test_tracked_modification_blocks(self, tmp_path, staged):
+        app = _make_app_repo(tmp_path)
+        (app / "Makefile").write_text("modifié localement\n")
+        if staged:
+            _git("add", "--", "Makefile", cwd=app)
+        problems = self._problems(app)
+        assert [f.check for f in problems] == ["app.clean"]
+        assert "Makefile" in problems[0].detail
+        assert problems[0].remedy
+        assert "committez ou mettez de côté" in problems[0].remedy
+
+    @pytest.mark.parametrize("relative", [
+        "ssl/server.crt",                   # tolérés : certificats
+        "DATA/export.csv",                  # … données de l'app
+        ".worktrees/agent/x.py",            # … worktrees des agents
+        ".openchamber/session.json",        # … état des agents
+        ".api-image.stamp",                 # … stamp d'image
+        ".env.pre-update-20261201-000000",  # … sauvegardes de .env
+        "docs/notes.md",                    # hors liste : jamais un problème
+    ])
+    def test_untracked_never_blocks(self, tmp_path, relative):
+        """La propreté regarde le suivi git : un non-suivi ne bloque jamais
+        (sinon le parc réel, qui en porte partout, serait indéployable)."""
+        app = _make_app_repo(tmp_path)
+        path = app / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+        untracked = [line[3:].rstrip("/") for line in _porcelain(app)
+                     if line.startswith("??")]
+        assert relative.split("/")[0] in untracked, "précondition : non suivi"
+        assert self._problems(app) == []
+
+    @pytest.mark.parametrize("missing", _APP_REQUIRED_FILES)
+    def test_missing_required_file_blocks(self, tmp_path, missing):
+        app = _make_app_repo(tmp_path)
+        _git("rm", "-q", "--", missing, cwd=app)
+        _git("commit", "-q", "-m", "retrait", cwd=app)    # arbre suivi propre
+        problems = self._problems(app)
+        assert [f.check for f in problems] == ["app.files"]
+        assert missing in problems[0].detail
+
+    @pytest.mark.parametrize("env_text", [None, "", "APP_SLUG=\n",
+                                          "# APP_SLUG=app-exemple\n"])
+    def test_missing_app_slug_blocks(self, tmp_path, env_text):
+        app = _make_app_repo(tmp_path)
+        if env_text is None:
+            (app / ".env").unlink()
+        else:
+            (app / ".env").write_text(env_text)
+        problems = self._problems(app)
+        assert [f.check for f in problems] == ["app.slug"]
+        assert "APP_SLUG" in problems[0].detail
+
+    def test_workshop_marker_blocks(self, tmp_path):
+        app = _make_app_repo(tmp_path)
+        (app / ".workshop.env").write_text("X=1\n")
+        problems = self._problems(app)
+        assert [f.check for f in problems] == ["app.workshop"]
+        assert "atelier" in problems[0].detail.lower()
+        assert (app / ".workshop.env").read_text() == "X=1\n"   # rien touché
+
+    def test_reports_every_problem_at_once(self, tmp_path):
+        app = _make_app_repo(tmp_path)
+        (app / ".workshop.env").write_text("X=1\n")
+        (app / "Makefile").write_text("modifié localement\n")
+        (app / ".env").write_text("AUTRE=1\n")
+        _git("checkout", "--detach", cwd=app)
+        assert {f.check for f in self._problems(app)} == {
+            "app.branch", "app.clean", "app.slug", "app.workshop"}
+
+    def test_without_git_repo_blocks_without_crash(self, tmp_path):
+        """Dossier sans dépôt (posé par copie, ou installation) : un constat
+        bloquant, jamais une exception."""
+        app = tmp_path / "parc" / "APPS" / "app-exemple"
+        app.mkdir(parents=True)
+        problems = self._problems(app)
+        assert [f.check for f in problems] == ["app.repo"]
+
+    def test_only_reads_git_and_never_mutates(self, tmp_path, monkeypatch):
+        """Lecture seule : ni fetch, ni checkout, ni stash — l'arbre, HEAD et
+        le marqueur d'atelier sont strictement intacts."""
+        app = _make_app_repo(tmp_path)
+        (app / ".workshop.env").write_text("X=1\n")
+        (app / "Makefile").write_text("modifié localement\n")
+        _git("checkout", "--detach", cwd=app)
+        before = _rev_parse(app)
+        seen: list[tuple[str, ...]] = []
+        real_run = park_checks._run
+
+        def spy(*args, cwd=None, timeout=None):
+            seen.append(tuple(args))
+            return real_run(*args, cwd=cwd, timeout=timeout)
+
+        monkeypatch.setattr(park_checks, "_run", spy)
+        assert self._problems(app)
+        assert seen, "les constats se fondent sur des lectures git"
+        assert {args[:2] for args in seen} <= {("git", "rev-parse"),
+                                               ("git", "status")}
+        assert _rev_parse(app) == before and _head_branch(app) is None
+        assert (app / ".workshop.env").read_text() == "X=1\n"
+        assert (app / "Makefile").read_text() == "modifié localement\n"
+
+
 class TestReviewFixes:
     """Findings de la revue finale (C1, I1, I2, I5, I6)."""
 

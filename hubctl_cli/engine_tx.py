@@ -33,7 +33,7 @@ import json
 import os
 import shutil
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,9 +60,10 @@ class TxError(Exception):
 
 
 @dataclass
-class HubTx:
-    """Contexte d'une transaction du Hub : parc, état moteur, job, exécuteurs
-    injectés (``run``, ``probe``, ``host_check``) et budgets par étape.
+class BaseTx:
+    """Contexte commun d'une transaction du moteur, Hub ou app (livraison 2,
+    tâche 5) : parc, état moteur, job, exécuteurs injectés (``run``,
+    ``probe``, ``host_check``) et budgets par étape.
     Mutable : les tests (et la reprise) remplacent la sonde ou la veille
     entre deux phases (Ruling tâche 10 : le plan teste ``tx.probe = …``)."""
 
@@ -88,6 +89,15 @@ class HubTx:
     def work_dir(self) -> Path:
         return engine_journal.work_root(self.state_root) / str(self.job["id"])
 
+    def log(self, step: str) -> Path:
+        return self.job_dir / "logs" / f"{step}.log"
+
+
+@dataclass
+class HubTx(BaseTx):
+    """Transaction du Hub (livraison 1, inchangée) : le méta EST le parc,
+    HUB_base son sous-module."""
+
     @property
     def hub_dir(self) -> Path:
         return self.parc_root / "HUB_base"
@@ -99,9 +109,6 @@ class HubTx:
     @property
     def project(self) -> str:
         return self.hub_dir.name.lower()
-
-    def log(self, step: str) -> Path:
-        return self.job_dir / "logs" / f"{step}.log"
 
 
 # ── Petits utilitaires partagés par toutes les étapes ────────────────────────
@@ -212,6 +219,47 @@ def image_name(project: str, service: str, tag: str = "latest") -> str:
     return f"{project}-{service}:{tag}"
 
 
+def _service_lines(compose_text: str) -> Iterator[tuple[str, int, str]]:
+    """Lignes utiles d'un compose, sans YAML : ``(service, indentation,
+    clé)``, dans l'ordre du fichier — même lecture que :func:`build_services`
+    (clés de service à deux espaces sous ``services:``, attributs en
+    dessous, commentaires ignorés ; convention du parc)."""
+    in_services = False
+    current: str | None = None
+    for raw in compose_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0:
+            in_services = stripped == "services:"
+            current = None
+            continue
+        if not in_services:
+            continue
+        key = stripped.split("#", 1)[0].strip()
+        if indent == 2 and key.endswith(":"):
+            current = key[:-1].strip()
+        if current is not None:
+            yield current, indent, key
+
+
+def service_names(compose_text: str) -> list[str]:
+    """Services déclarés par un compose, dans l'ordre du fichier."""
+    return [service for service, indent, _key in _service_lines(compose_text)
+            if indent == 2]
+
+
+def service_images(compose_text: str) -> dict[str, str]:
+    """``{service: image}`` des services qui déclarent ``image:`` (valeur
+    dépouillée de ses guillemets), dans l'ordre du fichier."""
+    images: dict[str, str] = {}
+    for service, indent, key in _service_lines(compose_text):
+        if indent == 4 and key.startswith("image:"):
+            images[service] = key[len("image:"):].strip().strip("\"'")
+    return images
+
+
 def db_target(tx: HubTx) -> tuple[str, str, str]:
     """(conteneur, utilisateur, base) lus dans le ``.env`` vivant : le
     conteneur du Hub est ``hub-db``, ``POSTGRES_USER`` (défaut ``hubadmin``)
@@ -220,6 +268,213 @@ def db_target(tx: HubTx) -> tuple[str, str, str]:
     return ("hub-db",
             values.get("POSTGRES_USER") or "hubadmin",
             values.get("POSTGRES_DB") or "hub_auth")
+
+
+# ── Transaction d'app (jobs kind=app, livraison 2) ──────────────────────────
+#
+# L'identité d'une app (dossier réel, projet compose, source, slug) est résolue
+# par la CLI à la soumission et voyage dans ``job["request"]["identity"]`` : la
+# transaction n'en déduit rien du slug. Dossier ≠ slug dans le parc — jamais
+# de projet compose fantôme ``-p <slug>``.
+
+_APP_COMPOSE = "docker-compose.yml"
+
+# Budget des lectures docker rapides (docker ps, compose images), en secondes.
+_DOCKER_READ_TIMEOUT = 60.0
+
+
+@dataclass
+class AppTx(BaseTx):
+    """Contexte d'une transaction d'app : dossier réel de l'app, projet
+    compose et ``.env`` vivant, tous lus dans l'identité de la requête."""
+
+    @property
+    def identity(self) -> dict:
+        """Identité de la requête du job ; ``{}`` si la demande n'en porte
+        pas (un job incomplet est refusé avant la transaction)."""
+        return dict((self.job.get("request") or {}).get("identity") or {})
+
+    @property
+    def app_dir(self) -> Path:
+        """Dossier RÉEL de l'app dans le parc : ``APPS/<dossier>`` de
+        l'identité — le dossier, jamais le slug."""
+        return self.parc_root / "APPS" / str(self.identity["folder"])
+
+    @property
+    def socle_dir(self) -> Path:
+        """Checkout HUBsocle du parc."""
+        return self.parc_root / "HUBsocle"
+
+    @property
+    def project(self) -> str:
+        """Projet compose de l'app : celui de l'identité."""
+        return str(self.identity["compose_project"])
+
+    @property
+    def env(self) -> dict[str, str]:
+        """Valeurs du ``.env`` vivant de l'app ; ``{}`` si le fichier est
+        absent (installation : rien n'existe encore)."""
+        return engine_env.parse_env(_read_or_empty(self.app_dir / ".env"))
+
+    @property
+    def pg_service(self) -> str:
+        """Service compose portant l'image PostgreSQL (``image: postgres…``) ;
+        ``TxError("db")`` s'il n'y en a pas."""
+        compose_path = self.app_dir / _APP_COMPOSE
+        for service, image in service_images(
+                _read_or_empty(compose_path)).items():
+            if image.startswith("postgres"):
+                return service
+        raise TxError(
+            "db", f"aucun service à image postgres dans {compose_path}",
+            remedy="le docker-compose.yml de l'app doit porter la base dans "
+                   "un service `image: postgres…`")
+
+    def db_target(self) -> tuple[str, str, str]:
+        """(conteneur, utilisateur, base) de l'app : conteneur résolu par les
+        labels compose (:func:`db_container`), ``POSTGRES_USER`` et
+        ``POSTGRES_DB`` du ``.env`` vivant."""
+        values = self.env
+        return (db_container(self),
+                values.get("POSTGRES_USER") or "",
+                values.get("POSTGRES_DB") or "")
+
+    def health_url(self) -> str:
+        """Porte de santé de l'app : ``/api/health`` sur le port API publié
+        (``API_PORT`` du ``.env`` vivant). Port absent →
+        ``TxError("identity")`` : jamais un port deviné."""
+        port = self.env.get("API_PORT", "").strip()
+        if not port:
+            raise TxError(
+                "identity", f"API_PORT absent du .env de {self.app_dir}",
+                remedy="renseigner API_PORT dans le .env de l'app, puis "
+                       "relancer")
+        return f"http://127.0.0.1:{port}/api/health"
+
+
+def db_container(tx: AppTx) -> str:
+    """Nom du conteneur PostgreSQL de l'app, résolu par les labels compose
+    (projet + service) : le template pose ``container_name:
+    ${APP_SLUG}-postgres``, le nom réel ne se déduit donc PAS du projet.
+    ``TxError("db")`` si docker échoue ou si aucun conteneur ne répond."""
+    result = tx.run(
+        ["docker", "ps",
+         "--filter", f"label=com.docker.compose.project={tx.project}",
+         "--filter", f"label=com.docker.compose.service={tx.pg_service}",
+         "--format", "{{.Names}}"],
+        log_path=tx.log("db"), capture=True, timeout=_DOCKER_READ_TIMEOUT)
+    if result.returncode != 0:
+        raise TxError("db", f"docker ps a échoué (code {result.returncode})",
+                      remedy="voir logs/db.log dans le dossier du job")
+    names = result.stdout.strip().splitlines()
+    if not names:
+        raise TxError(
+            "db", f"aucun conteneur {tx.pg_service} en service pour le "
+                  f"projet {tx.project}",
+            remedy="vérifier que l'app est démarrée : docker compose -p "
+                   f"{tx.project} ps")
+    return names[0].strip()
+
+
+def compose_images(run, workdir: Path, project: str, *,
+                   log_path: Path) -> dict[str, str]:
+    """``{service: image:tag}`` des images réellement en service dans le
+    projet compose — autoritaire, même si le compose déclare ``image:`` ;
+    l'``ID`` de l'image quand elle n'est plus étiquetée (après un build,
+    celle de l'ancien conteneur).
+
+    ``docker compose -p <projet> images --format '{{json .}}'`` ; la sortie
+    varie selon la version de compose et toutes se lisent ici, en stdlib :
+    objet cléé par nom de conteneur (compose ≥ 5), tableau d'objets, ou un
+    objet JSON par ligne. Seules les versions anciennes nomment le service :
+    sinon il se déduit du nom du conteneur et des services déclarés par le
+    ``docker-compose.yml`` de ``workdir`` ; à défaut, l'image reste rapportée
+    sous le nom du conteneur. ``TxError("images")`` si la commande échoue ou
+    si sa sortie n'est pas du JSON."""
+    result = run(["docker", "compose", "-p", project, "images", "--format",
+                  "{{json .}}"],
+                 cwd=Path(workdir), log_path=log_path, capture=True,
+                 timeout=_DOCKER_READ_TIMEOUT)
+    if result.returncode != 0:
+        raise TxError(
+            "images", f"docker compose -p {project} images a échoué "
+                      f"(code {result.returncode})",
+            remedy=f"voir {log_path} dans le dossier du job")
+    declared = service_names(_read_or_empty(Path(workdir) / _APP_COMPOSE))
+    return _images_from_output(result.stdout, declared, project)
+
+
+def _json_values(text: str) -> Iterator[object]:
+    """Valeurs JSON successives d'une sortie docker, quelle qu'en soit la
+    mise en forme (tableau, objet, un objet par ligne, objets concaténés) ;
+    ``TxError("images")`` si elle n'est pas du JSON."""
+    decoder = json.JSONDecoder()
+    position, length = 0, len(text)
+    while position < length:
+        while position < length and text[position].isspace():
+            position += 1
+        if position >= length:
+            return
+        try:
+            value, position = decoder.raw_decode(text, position)
+        except ValueError as error:
+            raise TxError(
+                "images", "sortie de docker compose images illisible") from error
+        yield value
+
+
+def _service_of_container(container: str, declared: list[str],
+                          project: str) -> str:
+    """Service d'un conteneur d'après son nom : nommage compose par défaut
+    ``<projet>-<service>[-<réplique>]``, ou ``container_name:`` (template :
+    ``${APP_SLUG}-<service>``) — le plus long des services déclarés qui
+    termine le nom. Le nom du conteneur lui-même si rien ne correspond."""
+    body = container.removeprefix(f"{project}-")
+    if body != container:
+        if body in declared:
+            return body
+        head, _, replica = body.rpartition("-")
+        if replica.isdigit() and head in declared:
+            return head
+    for service in sorted(declared, key=len, reverse=True):
+        if container.endswith(f"-{service}"):
+            return service
+    return container
+
+
+def _images_from_output(text: str, declared: list[str],
+                        project: str) -> dict[str, str]:
+    """``{service: image}`` d'une sortie de ``docker compose images`` :
+    ``Repository:Tag`` quand l'image est étiquetée ; son ``ID`` sinon (une
+    image qui a perdu son étiquette — après un build, celle de l'ancien
+    conteneur — n'a pas d'autre référence exacte : jamais un ``:latest``
+    deviné, qui désignerait l'image neuve) ; ``Image`` en dernier recours
+    (versions anciennes de compose)."""
+    images: dict[str, str] = {}
+    for value in _json_values(text):
+        if isinstance(value, list):
+            entries = [(None, item) for item in value]
+        elif isinstance(value, dict) and value and all(
+                isinstance(item, dict) for item in value.values()):
+            entries = list(value.items())          # cléé par nom de conteneur
+        elif isinstance(value, dict):
+            entries = [(None, value)]
+        else:
+            entries = []
+        for container, info in entries:
+            if not isinstance(info, dict):
+                continue
+            name = (container or info.get("ContainerName")
+                    or info.get("Container"))
+            service = info.get("Service") or _service_of_container(
+                str(name or ""), declared, project)
+            repository, tag = (str(info.get("Repository") or ""),
+                               str(info.get("Tag") or ""))
+            image = (f"{repository}:{tag}" if repository and tag
+                     else str(info.get("ID") or info.get("Image") or ""))
+            if service and image:
+                images[str(service)] = image
+    return images
 
 
 # ── Étapes internes de la préparation ────────────────────────────────────────

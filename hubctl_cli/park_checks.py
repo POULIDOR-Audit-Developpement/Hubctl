@@ -3,7 +3,9 @@
 
 """Vérifications git partagées du parc (plan « unification des mises à jour »).
 
-Consommé par les pré-checks de ``hubctl update`` et par ``hubctl doctor``.
+Consommé par les pré-checks de ``hubctl update`` et par ``hubctl doctor`` ;
+:func:`run_app_prechecks` sert au moteur de jobs pour une app (lecture seule,
+avant toute mutation).
 
 Conventions :
 - Chaque vérification retourne des :class:`Finding` (check, ok, detail,
@@ -32,6 +34,8 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from hubctl_cli import env_manager
 
 # Défaut du timeout des commandes git réseau (fetch). Le défaut historique de
 # 30 s tuait les fetch à froid sur liens lents (retour serveur :
@@ -552,6 +556,112 @@ def check_toolchain() -> list[Finding]:
 def run_update_prechecks(parc_root: Path) -> list[Finding]:
     """Pré-checks du flux ``update hub`` : méta + HUB_base."""
     return check_meta_ready(Path(parc_root)) + check_hub_base(Path(parc_root))
+
+
+# ── Préchecks d'une app pour le moteur de jobs (kind=app) ───────────────────
+
+# La forme d'une app gérée du parc : sans ces fichiers, un job n'a pas de quoi
+# préparer une mise à jour.
+_APP_REQUIRED_FILES = ("docker-compose.yml", ".env.example", "Makefile",
+                       "VERSION")
+
+# Marqueur d'un atelier actif sur l'app (cf. actions._ws_env_path) : tant
+# qu'il existe, rien ne doit muter l'app de production.
+_WORKSHOP_MARKER = ".workshop.env"
+
+
+def _app_label(app_dir: Path, parc_root: Path) -> str:
+    """Chemin de l'app vu du parc (``APPS/<dossier>``), son chemin brut s'il
+    n'est pas sous la racine du parc."""
+    try:
+        return str(Path(app_dir).relative_to(Path(parc_root)))
+    except ValueError:
+        return str(app_dir)
+
+
+def run_app_prechecks(app_dir: Path, parc_root: Path) -> list[Finding]:
+    """Pré-checks d'une app avant un job du moteur (``kind=app``) : ce que la
+    transaction refuse AVANT de toucher quoi que ce soit.
+
+    Lecture seule — ni fetch, ni correction, jamais de mutation :
+    - marqueur d'atelier ``.workshop.env`` présent → bloquant ;
+    - HEAD détaché → bloquant (l'app suit ``main``, attachée) ;
+    - modifications SUIVIES non commitées → bloquant ; un non-suivi ne
+      l'est jamais (``ssl/``, ``DATA/``, ``.worktrees/``, ``.openchamber/``,
+      ``.api-image.stamp``, ``.env.pre-*`` comme tout autre) : la propreté
+      regarde le suivi git, comme pour le méta ;
+    - ``docker-compose.yml``, ``.env.example``, ``Makefile`` et ``VERSION``
+      présents ; ``APP_SLUG`` renseigné dans le ``.env`` vivant.
+
+    ``parc_root`` ne sert qu'à nommer l'app dans les constats (chemin vu du
+    parc). Les constats sains sont retournés aussi : seul ``ok=False`` compte.
+    """
+    app_dir = Path(app_dir)
+    label = _app_label(app_dir, parc_root)
+    findings: list[Finding] = []
+
+    # L'atelier d'abord : il interdit toute mutation, même sur une app saine.
+    if (app_dir / _WORKSHOP_MARKER).exists():
+        findings.append(Finding(
+            check="app.workshop",
+            ok=False,
+            detail=f"un atelier est actif sur {label} "
+                   f"(marqueur {_WORKSHOP_MARKER} présent)",
+            remedy="terminez ou videz l'atelier de cette app avant de relancer",
+        ))
+
+    if not (app_dir / ".git").exists() and not (app_dir / ".git").is_file():
+        findings.append(Finding(
+            check="app.repo",
+            ok=False,
+            detail=f"dépôt git absent dans {label}",
+            remedy=None,
+        ))
+        return findings
+
+    branch = _current_branch(app_dir)
+    findings.append(Finding(
+        check="app.branch",
+        ok=branch == "main",
+        detail=f"branche courante de {label} : {branch or 'HEAD détaché'}",
+        remedy=None if branch == "main"
+        else f"reposez-vous sur main : git -C {app_dir} checkout main",
+    ))
+
+    dirty = [line.split()[-1] for line in _dirty_tracked(app_dir)]
+    findings.append(Finding(
+        check="app.clean",
+        ok=not dirty,
+        detail=(f"modifications suivies non commitées dans {label} : "
+                + ", ".join(dirty[:5])) if dirty
+        else f"arbre suivi de {label} propre",
+        remedy=None if not dirty
+        else f"committez ou mettez de côté vos modifications : "
+             f"git -C {app_dir} stash",
+    ))
+
+    missing = [name for name in _APP_REQUIRED_FILES
+               if not (app_dir / name).is_file()]
+    findings.append(Finding(
+        check="app.files",
+        ok=not missing,
+        detail=(f"fichiers requis absents de {label} : " + ", ".join(missing))
+        if missing else f"fichiers requis de {label} présents",
+        remedy=None if not missing
+        else f"restaurer un clone complet de l'app dans {app_dir}",
+    ))
+
+    slug = env_manager.read_env(app_dir / ".env").get("APP_SLUG", "").strip()
+    findings.append(Finding(
+        check="app.slug",
+        ok=bool(slug),
+        detail=f"APP_SLUG absent du .env de {label}" if not slug
+        else f"APP_SLUG renseigné dans le .env de {label}",
+        remedy=None if slug
+        else f"renseigner APP_SLUG dans {app_dir / '.env'}",
+    ))
+
+    return findings
 
 
 def run_checks(parc_root: Path, apps: list[str]) -> list[Finding]:
