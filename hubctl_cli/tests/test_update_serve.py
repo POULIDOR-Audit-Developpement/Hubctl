@@ -781,21 +781,27 @@ def _rev_parse(repo: Path, ref: str = "HEAD") -> str:
     return out.stdout.strip()
 
 
-def _wait_repair_cycle(port: int, timeout: float = 30.0) -> dict:
+def _wait_repair_cycle(port: int, timeout: float = 30.0, *,
+                       with_log: bool = False) -> dict:
     """Poll GET /repair/status jusqu'au verdict du cycle (success/failed) —
     le cycle tourne dans le worker du ThreadPoolExecutor, sa fin est
-    asynchrone (motif ``_wait_state``). Timeout → échec avec le dernier
-    état lu pour le diagnostic."""
+    asynchrone (motif ``_wait_state``). ``with_log`` : attendre AUSSI que le
+    worker ait fusionné le journal du verdict dans l'état disque
+    (``log_path`` + ``tail``) — il ne le fait qu'APRÈS le verdict : sans
+    cette attente, un statut lu dans la fenêtre en était dépourvu
+    (``KeyError: 'log_path'``, instable en suite complète). Timeout → échec
+    avec le dernier état lu pour le diagnostic."""
     deadline = time.monotonic() + timeout
     state: dict = {}
     while time.monotonic() < deadline:
         code, state = _request(port, "GET", "/repair/status")
         assert code in (200, 404)
         if state.get("cycle_state") in ("success", "failed"):
-            return state
+            if not with_log or state.get("log_path"):
+                return state
         time.sleep(0.05)
-    pytest.fail(f"verdict du cycle repair non atteint en {timeout} s "
-                f"(dernier: {state})")
+    pytest.fail(f"cycle repair sans {'verdict ni journal' if with_log else 'verdict'} "
+                f"en {timeout} s (dernier: {state})")
 
 
 def test_repair_status_no_auth_401(tmp_path):
@@ -859,7 +865,9 @@ def test_repair_run_202_then_success(tmp_path):
         assert code == 202
         assert payload["job"]["state"] == "running"
 
-        state = _wait_repair_cycle(port)
+        # le statut embarque le journal du verdict (log_path + tail) : sa
+        # lecture attend la fusion faite par le worker APRÈS le verdict
+        state = _wait_repair_cycle(port, with_log=True)
         assert state["cycle_state"] == "success"
         assert state["counters"]["applied"] == 0  # parc aligné : rien à faire
         assert state["log_path"] and Path(state["log_path"]).exists()
@@ -869,6 +877,28 @@ def test_repair_run_202_then_success(tmp_path):
         code, payload = _request(port, "POST", "/repair/run")
         assert code == 202
         assert _wait_repair_cycle(port)["cycle_state"] == "success"
+
+
+# ── Le statut du cycle attend le journal du verdict (flake des suites complètes) ──
+# Constat : le worker ne fusionne le journal du verdict dans l'état disque
+# (log_path + tail) qu'APRÈS avoir écrit le verdict ; un statut lu dès le
+# verdict en était dépourvu — KeyError: 'log_path' intermittent en suite
+# complète, systématique dès que la fusion tarde.
+
+
+def test_repair_run_202_then_success_survives_a_slow_log_merge(tmp_path, monkeypatch):
+    """Le scénario de :func:`test_repair_run_202_then_success` rejoué avec un
+    worker qui tarde à fusionner son journal : la lecture du statut doit
+    attendre cette fusion (``log_path`` + ``tail`` embarqués) au lieu de
+    retourner dès le verdict."""
+    real_merge = update_serve._merge_repair_log
+
+    def slow_merge(*args, **kw):
+        time.sleep(0.5)             # le worker tarde à fusionner son journal
+        return real_merge(*args, **kw)
+
+    monkeypatch.setattr(update_serve, "_merge_repair_log", slow_merge)
+    test_repair_run_202_then_success(tmp_path)
 
 
 def test_repair_run_409_while_update_job_running(tmp_path):
