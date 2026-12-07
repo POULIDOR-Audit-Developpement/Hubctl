@@ -43,10 +43,21 @@ borne, ``.env`` final écrit tel quel, dépôt vivant avancé au SHA cible,
 ``sync-env``), porte de santé sur le numéro de version, verdict ; un échec
 après la borne repasse par le retour arrière, base comprise.
 
+Le mode INSTALLATION d'un job app (``request.mode == "install"``, tâche 9)
+n'a rien de vivant : l'identité est construite par la CLI à la soumission
+(le moteur ne la résout pas), le work space abrite un CLONE RÉEL de la
+source (pas un worktree : aucun dépôt vivant d'où le détacher), le ``.env``
+y naît de l'``.env.example`` (secrets générés une fois), et la bascule
+déplace ce clone vers ``APPS/<dossier>/`` avant le ``up -d``. Sans état
+antérieur, pas de point de restauration ni de retour arrière : un échec
+après la borne DÉFAIT l'installation (``docker compose down`` sans ``-v``,
+dossier créé retiré, ``failed`` raison ``install``) — jamais ``rolled_back``.
+
 Aucun import différé dans les modules du moteur (spéc §7) : la bascule
 remplace les fichiers du parc sous les pieds du job.
 """
 
+import errno
 import json
 import os
 import shutil
@@ -873,12 +884,14 @@ def _app_prechecks(tx: AppTx) -> None:
             remedy=" ; ".join(f.remedy for f in problems if f.remedy) or None)
 
 
-def _app_source_url(tx: AppTx) -> str:
+def _app_source_url(tx: AppTx, *, installing: bool = False) -> str:
     """URL de source de l'app, normalisée en HTTPS : celle de l'identité —
     jamais l'origin du clone vivant, jamais l'URL du méta. Refus
     ``identity`` si elle manque, ou si elle porte des identifiants incorporés
     (``https://compte:jeton@hôte/…``) : ils partiraient dans l'``argv`` du
-    fetch — le PAT n'a qu'un lieu, le fichier hôte."""
+    fetch — le PAT n'a qu'un lieu, le fichier hôte. ``installing`` : remèdes
+    d'une installation (aucun clone vivant à corriger : on repart de la
+    CLI)."""
     remote_url = str(tx.identity.get("remote_url") or "").strip()
     if not remote_url:
         # le moteur ne la devine jamais (spéc §10)
@@ -886,27 +899,40 @@ def _app_source_url(tx: AppTx) -> str:
             "identity",
             "la requête du job ne porte pas l'URL de la source de l'app "
             "(remote_url absent de l'identité)",
-            remedy="vérifiez le remote du clone de l'app, puis resoumettez "
-                   "le job depuis la CLI de ce parc "
-                   "(hubctl update app <slug>) : elle résout l'identité")
+            remedy=("resoumettez l'installation depuis la CLI de ce parc "
+                    "(hubctl app install <url>) : elle construit l'identité"
+                    if installing else
+                    "vérifiez le remote du clone de l'app, puis resoumettez "
+                    "le job depuis la CLI de ce parc "
+                    "(hubctl update app <slug>) : elle résout l'identité"))
     source_url = engine_git.normalize_git_url(remote_url)
     try:
         parts = urlsplit(source_url)
     except ValueError as error:
         raise TxError("identity",
                       f"l'URL de la source de l'app est illisible : {error}",
-                      remedy="corrigez le remote du clone de l'app, puis "
-                             "resoumettez le job depuis la CLI de ce parc") from error
+                      remedy=("corrigez l'URL de la source, puis resoumettez "
+                              "l'installation depuis la CLI de ce parc "
+                              "(hubctl app install <url>)"
+                              if installing else
+                              "corrigez le remote du clone de l'app, puis "
+                              "resoumettez le job depuis la CLI de ce parc")
+                      ) from error
     if parts.username is not None or parts.password is not None:
         raise TxError(
             "identity",
             "l'URL de la source de l'app porte des identifiants incorporés "
             f"(…@{parts.netloc.rpartition('@')[2]}) : ils partiraient dans la "
-            "ligne de commande du fetch",
-            remedy="retirez les identifiants du remote du clone de l'app — le "
-                   "PAT se configure dans ~/.config/hubctl/update_source.pat "
+            "ligne de commande du " + ("clone" if installing else "fetch"),
+            remedy="retirez les identifiants "
+                   + ("de l'URL de la source" if installing
+                      else "du remote du clone de l'app")
+                   + " — le PAT se configure dans "
+                   "~/.config/hubctl/update_source.pat "
                    "(hubctl update --set-source) — puis resoumettez le job "
-                   "depuis la CLI de ce parc (hubctl update app <slug>)")
+                   "depuis la CLI de ce parc ("
+                   + ("hubctl app install <url>)" if installing
+                      else "hubctl update app <slug>)"))
     return source_url
 
 
@@ -1959,7 +1985,9 @@ def decide_recovery(job: dict, events: list[dict]) -> str | None:
 
 def _work_app_dir(tx: AppTx) -> Path:
     """L'app de l'espace de travail : ``work/<job-id>/APPS/<dossier>``, la
-    forme du parc — le dossier réel, jamais le slug."""
+    forme du parc — le dossier réel, jamais le slug. En installation, c'est
+    le clone réel de la source (dossier = slug de l'identité) que la bascule
+    déplace vers ``APPS/<dossier>/``."""
     return tx.work_dir / engine_identity.APPS_DIRNAME / tx.app_dir.name
 
 
@@ -2205,7 +2233,7 @@ def succeed_app(tx: AppTx, reason: str) -> None:
     secrets = _pat_secrets(tx)
     _purge_previous(tx, str(tx.job.get("subject")),
                     run=_with_secrets(tx.run, secrets),
-                    worktree_items=_app_worktree_items(tx))
+                    worktree_items=_job_worktree_items(tx))
 
 
 def _fail_before_switch_app(tx: AppTx, plan: dict, error: TxError) -> None:
@@ -2266,13 +2294,19 @@ def _run_approved_app(tx: AppTx) -> int:
 
 def execute_app(tx: AppTx) -> int:
     """Pilote un job app selon son état, en boucle jusqu'à un état qui ne se
-    poursuit pas seul (même machine à états que le Hub) :
-    ``queued`` → :func:`prepare_app` ; ``awaiting_approval`` approuvé →
-    approbation, point de restauration, bascule, porte de santé, verdict ;
+    poursuit pas seul (même machine à états que le Hub), par le chemin de
+    son mode : ``request.mode == "install"`` → installation
+    (:func:`prepare_app_install`, :func:`_run_approved_install`,
+    :func:`_install_undo` en lieu et place du retour arrière) ; sinon mise à
+    jour — ``queued`` → :func:`prepare_app` ; ``awaiting_approval`` approuvé
+    → approbation, point de restauration, bascule, porte de santé, verdict ;
     ``blocked_host_step`` + « recontrôler » → nouvelle passe d'étapes hôte,
     vide → ``awaiting_approval`` sans rebuild ; ``interrupted`` + reprise →
     nouvelle préparation ; ``rolling_back`` → :func:`rollback_app`.
     Retourne 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon."""
+    if is_install(tx):
+        return _drive(tx, prepare=prepare_app_install,
+                      run_approved=_run_approved_install, rollback=_install_undo)
     return _drive(tx, prepare=prepare_app, run_approved=_run_approved_app,
                   rollback=rollback_app)
 
@@ -2444,3 +2478,505 @@ def _rollback_failed_app(tx: AppTx, cause: str, detail: str) -> None:
         up_command=f"docker compose -p {tx.project} up -d",
         repo_step=", remise du dépôt de l'app à son SHA d'origine "
                   "(git.branch et git.sha du manifeste)")
+
+
+# ── Installation d'une app (livraison 2, tâche 9, spéc §12) ──────────────────
+#
+# En mode installation l'app n'existe pas encore en vivant. L'identité est
+# CONSTRUITE par la CLI à la soumission (dossier = slug, projet compose,
+# source) : le moteur ne la résout pas et ne la recoupe pas avec un disque
+# vide — ``validate_identity`` ne s'applique pas —, il en contrôle la forme
+# et refuse au moindre doute. Le work space abrite un CLONE RÉEL de la
+# source (pas un worktree : aucun dépôt vivant d'où le détacher) et la
+# bascule le déplace vers ``APPS/<dossier>/``. Il n'y a pas d'état
+# antérieur : jamais de point de restauration, jamais de retour arrière —
+# un échec après la borne DÉFAIT l'installation.
+
+INSTALL_MODE = "install"
+INSTALL_REMEDY = "corrigez puis relancez hubctl app install"
+# Ce qui fait une app installable par le moteur (les mêmes fichiers que les
+# pré-checks d'une app gérée, hors dépôt : le clone l'est toujours).
+_INSTALL_REQUIRED_FILES = (_APP_COMPOSE, ".env.example", "Makefile", "VERSION")
+# Version de l'app dans son ``.env`` : argument de build du compose, cuit
+# dans l'image (le socle y écrit /app/VERSION — c'est le numéro que la porte
+# de santé attend). ``make sync-env`` l'alignait sur le fichier VERSION à
+# chaque build ; le moteur ne passe pas par make : il écrit l'alignement.
+_APP_VERSION_KEY = "APP_VERSION"
+
+
+def is_install(tx: AppTx) -> bool:
+    """Vrai pour un job d'installation (``request.mode == "install"``) : l'app
+    n'existe pas encore en vivant, le ``.env`` naît dans le work space."""
+    return str((tx.job.get("request") or {}).get("mode") or "") == INSTALL_MODE
+
+
+def _simple_name(value: str) -> bool:
+    """Vrai pour un simple nom de dossier — jamais un chemin : l'installation
+    ne sort jamais de ``APPS/``."""
+    return bool(value) and value not in (".", "..") and Path(value).name == value
+
+
+def app_request_problem(request: dict) -> TxError | None:
+    """Contrôle de FORME de l'identité d'une requête de job ``app`` —
+    installation comme mise à jour — avant toute transaction : les trois clés
+    indispensables (``engine_identity.REQUIRED_REQUEST_KEYS`` : dossier, slug,
+    projet compose) non vides, dossier et slug de simples noms de ``APPS/``
+    (jamais un chemin). Retourne ``None`` si la requête est complète, sinon
+    la ``TxError("identity")`` à lever — le moteur ne devine jamais, et ne
+    meurt jamais en ``KeyError`` sur une requête incomplète."""
+    identity = (request or {}).get("identity")
+    data = identity if isinstance(identity, dict) else {}
+    values = {key: str(data.get(key) or "").strip()
+              for key in engine_identity.REQUIRED_REQUEST_KEYS}
+    missing = [key for key, value in values.items() if not value]
+    if missing:
+        return TxError(
+            "identity",
+            "identité de la requête incomplète (request.identity) : "
+            + ", ".join(f"« {key} » absent ou vide" for key in missing),
+            remedy="soumettez le job depuis la CLI de ce parc (hubctl app "
+                   "install <url> ou hubctl update app <slug>) : elle "
+                   "construit l'identité")
+    for key in ("folder", "app_slug"):
+        if not _simple_name(values[key]):
+            return TxError(
+                "identity",
+                f"« {values[key]} » n'est pas un dossier de "
+                f"{engine_identity.APPS_DIRNAME}/",
+                remedy="soumettez le job depuis la CLI de ce parc : elle "
+                       "nomme le dossier réel de l'app sous "
+                       f"{engine_identity.APPS_DIRNAME}/")
+    return None
+
+
+def _install_worktree_items(tx: AppTx) -> list[tuple[Path, str, Path]]:
+    """Worktrees d'un job d'installation : le socle SEUL du work space — le
+    clone de l'app y est un vrai dépôt, pas un worktree (règle 7) ; ``[]``
+    sans espace de travail."""
+    if not tx.work_dir.exists():
+        return []
+    return [(tx.socle_dir, "", tx.work_dir / _SOCLE_DIRNAME)]
+
+
+def _job_worktree_items(tx: AppTx) -> list[tuple[Path, str, Path]]:
+    """Worktrees du job à libérer en fin de job : l'app et le socle pour une
+    mise à jour ; le socle seul pour une installation, dont le clone est
+    déplacé (réussite) ou supprimé avec le work space (échec)."""
+    if is_install(tx):
+        return _install_worktree_items(tx)
+    return _app_worktree_items(tx)
+
+
+def _release_install_workspace(tx: AppTx,
+                               items: list[tuple[Path, str, Path]] | None = None
+                               ) -> None:
+    """Libère le work space d'une installation (fin de job, échec, reprise) :
+    les worktrees réellement posés — ``items``, que la préparation connaît ;
+    par défaut celui du socle du work space — retirés du checkout vivant par
+    l'exécuteur rédigeant le PAT, puis le dossier supprimé, clone réel de
+    l'app compris (règle 7). Rien n'est lancé contre le parc tant que le socle
+    du work space n'a pas été posé."""
+    if items is None:
+        items = _install_worktree_items(tx)
+    engine_git.release_worktrees(
+        _with_secrets(tx.run, _pat_secrets(tx)), items,
+        log_path=tx.log("workspace"))
+    shutil.rmtree(tx.work_dir, ignore_errors=True)
+
+
+def _existing_app_dir_error(tx: AppTx) -> TxError:
+    """Le refus d'une installation dont le dossier existe déjà (en vivant ou
+    apparu entre la préparation et la bascule) : rien n'est jamais écrasé."""
+    folder = tx.app_dir.name
+    return TxError(
+        "identity",
+        f"le dossier {engine_identity.APPS_DIRNAME}/{folder} existe déjà : "
+        "l'app est installée sur ce parc, ou il y reste une installation "
+        "précédente",
+        remedy=f"pour la mettre à jour : hubctl update app "
+               f"{tx.identity.get('app_slug')} ; pour la réinstaller, "
+               f"retirez vous-même {engine_identity.APPS_DIRNAME}/{folder} "
+               "après en avoir sauvegardé ce qui doit l'être, puis relancez "
+               "hubctl app install")
+
+
+def _install_pin(tx: AppTx, work_app: Path) -> str | None:
+    """Pin de socle d'une installation : ``APP_SOCLE_VERSION`` du
+    ``.env.example`` cloné quand il est renseigné ; sinon la version du socle
+    du parc — l'alignement que ``sync-env`` aurait appliqué ; ``None`` sans
+    aucun des deux (la tête du socle vivant sera prise)."""
+    pin = engine_env.parse_env(
+        _read_or_empty(work_app / ".env.example")).get(_SOCLE_PIN_KEY, "").strip()
+    if pin:
+        return pin
+    try:
+        return socle.socle_version(tx.socle_dir) or None
+    except OSError:
+        return None
+
+
+def _render_install_env(tx: AppTx, work_app: Path, *, to_version: str | None,
+                        pin: str | None) -> dict:
+    """Le ``.env`` d'une installation, calculé UNE fois et écrit 0600 dans le
+    clone du work space : :func:`engine_env.render_app_env` sur l'exemple
+    cloné, les valeurs de la requête et le compose ; puis les alignements que
+    ``make sync-env`` aurait écrits et que la bascule ne rejouera jamais —
+    ``APP_VERSION`` = ``VERSION`` de la source (la version cuite au build,
+    celle que la porte de santé attend), le pin de socle du parc quand
+    l'exemple n'en donne pas, et le slug de l'identité (le défaut de
+    l'exemple est un gabarit). Retourne
+    ``{"added", "removed", "missing_required"}`` pour le plan : toutes les
+    clés naissent avec l'installation, aucune n'est retirée."""
+    values = dict((tx.job.get("request") or {}).get("values") or {})
+    text = engine_env.render_app_env(
+        _read_or_empty(work_app / ".env.example"), values,
+        _read_or_empty(work_app / _APP_COMPOSE))
+    final = engine_env.parse_env(text)
+    align = {}
+    if to_version:
+        align[_APP_VERSION_KEY] = to_version
+    if pin and not final.get(_SOCLE_PIN_KEY, "").strip():
+        align[_SOCLE_PIN_KEY] = pin
+    slug = str(tx.identity.get("app_slug") or "").strip()
+    if slug:
+        # le slug de l'identité fait loi : dossier, projet compose et déclaration
+        # sont le même — le défaut de l'exemple (``mon-app``) est un gabarit,
+        # comme le CLI l'écrasait. Une valeur de requête divergente a été
+        # refusée dès l'étape identité.
+        align[engine_identity.APP_SLUG_KEY] = slug
+    text = engine_env.apply_values(text, align)
+    final = engine_env.parse_env(text)
+    required = engine_env.required_vars(*_compose_texts(work_app))
+    env_path = work_app / ".env"
+    env_path.write_text(text, encoding="utf-8")
+    os.chmod(env_path, 0o600)
+    return {"added": list(final), "removed": [],
+            "missing_required": sorted(
+                key for key in required if not final.get(key, "").strip())}
+
+
+def prepare_app_install(tx: AppTx) -> dict | None:
+    """Prépare l'installation d'une app et retourne le plan (``None`` en cas
+    d'échec). Même contrat que :func:`prepare_app` : rien de vivant n'est
+    touché et le plan est figé sur disque. États de sortie :
+    ``awaiting_approval``, ``blocked_host_step``, ``succeeded``
+    (``dry_run``) ou ``failed`` (verdict ``identity``/``disk``/``source``/
+    ``socle``/``build``/``image_missing``).
+
+    Ordre : identité (forme de la requête, dossier ``APPS/<dossier>`` absent)
+    → garde disque → fetch (CLONE réel de l'URL de l'identité, branche
+    ``main``, sous ``work/<job>/APPS/<dossier>/`` ; structure du gabarit
+    validée) → socle (pin de l'exemple, sinon du parc ; checkout du work
+    space à la version du pin) → ``.env`` généré → build (images du socle
+    garanties d'abord) → images → étapes hôte → plan ``mode="install"``,
+    ``from_version`` vide, aucune image en service.
+    """
+    to_version: str | None = None
+    worktree_items: list[tuple[Path, str, Path]] = []
+    _save(tx, "preparing", step="identity")
+    try:
+        request = dict(tx.job.get("request") or {})
+        problem = app_request_problem(request)
+        if problem is not None:
+            raise problem
+        slug = str(tx.identity.get("app_slug") or "").strip()
+        asked_slug = str((request.get("values") or {}).get(
+            engine_identity.APP_SLUG_KEY) or "").strip()
+        if asked_slug and asked_slug != slug:
+            # décision de l'appelant et identité divergent : le moteur ne
+            # choisit pas — jamais une app installée sous deux slugs
+            raise TxError(
+                "identity",
+                f"la requête demande le slug « {slug} » (identité) mais sa "
+                f"valeur APP_SLUG en déclare un autre (« {asked_slug} »)",
+                remedy="resoumettez l'installation depuis la CLI de ce parc "
+                       "(hubctl app install <url>) : slug du dossier, du "
+                       "projet compose et du .env sont le même")
+        if tx.app_dir.exists() or tx.app_dir.is_symlink():
+            raise _existing_app_dir_error(tx)
+        _disk_guard()
+
+        _save(tx, "preparing", step="fetch")
+        source_url = _app_source_url(tx, installing=True)
+        # le PAT du fichier hôte unique (``update_source.pat``), partagé par
+        # le méta et les apps ; son URL (``update_source.json``) est celle du
+        # MÉTA : jamais lue ici.
+        pat = engine_git.load_source_config(tx.state_root).pat
+        secrets = (pat,) if pat else ()
+        # à partir d'ici TOUTE commande du job rédige le PAT (règle 6)
+        run = _with_secrets(tx.run, secrets)
+        if tx.work_dir.exists():
+            # reprise d'une préparation interrompue : le clone repart de zéro
+            _release_install_workspace(tx)
+        work_app = _work_app_dir(tx)
+        try:
+            target_sha = engine_git.clone_repo(
+                run, source_url, work_app, pat=pat, branch=APP_BRANCH,
+                log_path=tx.log("fetch"), timeout=tx.budgets.fetch)
+        except engine_git.SourceError as error:
+            raise TxError("source", f"source de l'app : {error}") from error
+        absent = [name for name in _INSTALL_REQUIRED_FILES
+                  if not (work_app / name).is_file()]
+        if absent:
+            raise TxError(
+                "identity",
+                "fichiers requis absents de la source " + source_url
+                + f" (branche {APP_BRANCH}) : " + ", ".join(absent),
+                remedy="dépôt non conforme au gabarit d'app : il doit porter "
+                       "docker-compose.yml, .env.example, Makefile et VERSION "
+                       "sur sa branche main (gabarit HUBapp_TEMPLATE_base) — "
+                       "corrigez la source, puis relancez hubctl app install")
+        to_version = _read_or_empty(work_app / "VERSION").strip() or None
+        pin = _install_pin(tx, work_app)
+
+        _save(tx, "preparing", step="socle")
+        socle_sha = _app_socle_sha(tx, run, pin, pat)
+        work_socle = tx.work_dir / _SOCLE_DIRNAME
+        # posé à partir d'ici : un échec ensuite le retirera du checkout vivant
+        worktree_items = [(tx.socle_dir, socle_sha, work_socle)]
+        engine_git.materialize(run, worktree_items,
+                               log_path=tx.log("workspace"))
+
+        _save(tx, "preparing", step="env")
+        env_info = _render_install_env(tx, work_app, to_version=to_version,
+                                       pin=pin)
+
+        _save(tx, "preparing", step="build")
+        if pin:
+            _ensure_socle_images(tx, run, pin, work_socle)   # d'abord les images de base
+        _build(tx, work_app, secrets=secrets)
+
+        _save(tx, "preparing", step="images")
+        # « la bascule ne build pas » : les tags qu'attendra le ``up -d`` sont
+        # vérifiés et figés dans le plan, la bascule les revérifie. Rien
+        # n'est encore en service : aucune image à re-marquer.
+        build_images = _app_build_images(tx, work_app)
+        _verify_images(tx, build_images, secrets=secrets)
+
+        _save(tx, "preparing", step="host_steps")
+        found_steps = list(tx.host_check(run, tx.parc_root,
+                                         log_path=tx.log("host_steps"),
+                                         timeout=tx.budgets.host_check))
+        plan = _app_plan(
+            tx, mode=INSTALL_MODE, from_version=None, to_version=to_version,
+            target_sha=target_sha, source_url=source_url, env=env_info,
+            socle={"pin": pin, "resolved": True}, host_steps=found_steps,
+            already_up_to_date=False, images_expected={},
+            build_images=build_images,
+            warnings=non_postgres_data_warnings(_compose_texts(work_app)))
+        if found_steps:
+            # arrêt avant toute mutation du vivant ; le build a déjà eu lieu
+            plan["remedy"] = engine_host.HOST_STEP_REMEDY
+            _write_plan(tx, plan)
+            _save(tx, "blocked_host_step", plan=plan,
+                  versions={"from": None, "to": to_version},
+                  verdict=_verdict("host_steps", _host_step_text(found_steps),
+                                   from_version=None, to_version=to_version,
+                                   remedy=engine_host.HOST_STEP_REMEDY))
+            return plan
+
+        _write_plan(tx, plan)
+        if tx.dry_run:
+            _release_install_workspace(tx)
+            _save(tx, "succeeded", plan=plan,
+                  versions={"from": None, "to": to_version},
+                  verdict=_verdict("dry_run",
+                                   "simulation : aucun changement appliqué",
+                                   from_version=None, to_version=to_version))
+            return plan
+        _save(tx, "awaiting_approval", plan=plan,
+              versions={"from": None, "to": to_version})
+        return plan
+    except TxError as error:
+        _fail(tx, error, to_version=to_version)
+        _release_install_workspace(tx, worktree_items)
+        return None
+    except engine_git.SourceError as error:
+        _fail(tx, TxError("source", str(error)), to_version=to_version)
+        _release_install_workspace(tx, worktree_items)
+        return None
+
+
+def _move_install_tree(source: Path, destination: Path,
+                       reappeared: Callable[[], TxError]) -> None:
+    """Déplace le clone du work space vers son dossier définitif du parc :
+    ``os.rename``, atomique sur un même filesystem ; d'un filesystem à
+    l'autre (``EXDEV`` : l'état du moteur sous ``~/.config``, le parc ailleurs)
+    repli de ``shutil.move`` — copie puis suppression, les modes sont
+    conservés, le ``.env`` reste 0600 — après un nouveau contrôle : le dossier
+    réapparu entre-temps est refusé (``reappeared``), jamais un clone glissé
+    DANS un dossier existant. ``TxError("switch")`` si le déplacement échoue ;
+    rien de vivant n'est modifié avant."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(source, destination)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            if destination.exists() or destination.is_symlink():
+                raise reappeared() from error
+            raise TxError(
+                "switch",
+                f"le clone de l'app n'a pas pu être déplacé vers "
+                f"{destination} ({error.strerror})",
+                remedy="vérifiez les droits sur le parc, puis relancez "
+                       "hubctl app install") from error
+    # filesystems distincts : copie puis suppression
+    if destination.exists() or destination.is_symlink():
+        raise reappeared()
+    try:
+        shutil.move(str(source), str(destination))
+    except OSError as error:
+        raise TxError(
+            "switch",
+            f"le clone de l'app n'a pas pu être copié vers {destination} "
+            f"({error.strerror})",
+            remedy="vérifiez l'espace disque et les droits sur le parc, puis "
+               "relancez hubctl app install") from error
+
+
+def switch_install(tx: AppTx) -> None:
+    """Bascule d'une installation (spéc §7-4) : contrôles AVANT la borne — le
+    dossier ``APPS/<dossier>`` doit toujours être absent (une installation
+    concurrente, un reste d'installation : ``TxError("identity")``), le clone
+    du work space doit être là, la porte de santé du ``.env`` final doit être
+    sondable (``API_PORT``), les images que le ``up -d`` attend doit exister
+    (« la bascule ne build pas » est une garantie vérifiée) —, puis la borne
+    — état ``running``, étape ``switch``, événement ``switch_started`` —,
+    déplacement du clone vers ``APPS/<dossier>/`` (le ``.env`` final part avec
+    l'arbre, 0600) et ``docker compose -p <projet> up -d`` depuis ce dossier.
+    Jamais ``make``, jamais ``sync-env`` : plus rien n'est réécrit."""
+    plan = dict(tx.job.get("plan") or {})
+    secrets = _pat_secrets(tx)
+    work_app = _work_app_dir(tx)
+    # Revérifications AVANT la borne : rien de vivant n'est encore modifié —
+    # un échec propre ici termine en ``failed`` (nettoyage, rien à défaire).
+    if tx.app_dir.exists() or tx.app_dir.is_symlink():
+        raise _existing_app_dir_error(tx)
+    if not (work_app / _APP_COMPOSE).is_file():
+        raise TxError(
+            "switch",
+            f"le clone de l'espace de travail de l'installation a disparu "
+            f"({work_app})",
+            remedy="relancez l'installation : sa préparation repart d'un "
+                   "clone neuf")
+    final_env = engine_env.parse_env(_read_or_empty(work_app / ".env"))
+    if not final_env.get("API_PORT", "").strip():
+        raise TxError(
+            "identity",
+            "API_PORT absent du .env final de l'app : sa porte de santé ne "
+            "pourrait pas être sondée après la bascule",
+            remedy="renseignez API_PORT à l'approbation du job (ou dans les "
+                   "valeurs de la requête), puis relancez")
+    _verify_images(tx, plan.get("build_images") or [], secrets=secrets)
+    # la borne : à partir d'ici, la bascule touche le vivant
+    _save(tx, "running", step="switch", switch_started=True)
+    engine_journal.append_event(tx.journal_root, str(tx.job["id"]),
+                                "switch_started", step="switch")
+    _move_install_tree(work_app, tx.app_dir,
+                       lambda: _existing_app_dir_error(tx))
+    env_live = tx.app_dir / ".env"
+    if env_live.exists():
+        os.chmod(env_live, 0o600)            # le .env final, tel quel, privé
+    result = tx.run(["docker", "compose", "-p", tx.project, "up", "-d"],
+                    cwd=tx.app_dir, log_path=tx.log("up"),
+                    timeout=tx.budgets.up, secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("switch",
+                      f"docker compose -p {tx.project} up -d a échoué "
+                      f"(code {result.returncode})",
+                      remedy="voir logs/up.log dans le dossier du job")
+
+
+def _install_undo(tx: AppTx, *, cause: str) -> None:
+    """Défait une installation dont la bascule a échoué (après la borne, porte
+    de santé non passée comprise) ou a été interrompue : il n'y a AUCUN état
+    antérieur à restaurer — :func:`rollback_app` ne doit jamais servir ici
+    (sans manifeste, elle finirait en ``rollback_failed``).
+
+    Le projet compose de l'app est arrêté — ``docker compose -p <projet>
+    down`` SANS ``-v``, jamais de volume retiré — depuis le dossier créé,
+    puis ce dossier est supprimé. Un arrêt ou une suppression en échec ne
+    masque jamais la cause : il est consigné au détail et au remède. Issue
+    unique : ``failed``, raison ``install``, détail = la cause (le constat de
+    la porte de santé le cas échéant), remède « corrigez puis relancez hubctl
+    app install » — jamais ``rolled_back``. Le work space est purgé."""
+    plan = dict(tx.job.get("plan") or {})
+    _save(tx, "rolling_back", step="install_undo")
+    secrets = _pat_secrets(tx)
+    notes: list[str] = []
+    if tx.app_dir.exists() or tx.app_dir.is_symlink():
+        result = tx.run(["docker", "compose", "-p", tx.project, "down"],
+                        cwd=tx.app_dir, log_path=tx.log("down"),
+                        timeout=tx.budgets.up, secrets=secrets)
+        if result.returncode != 0 or result.timed_out:
+            notes.append(
+                f"l'arrêt du projet compose {tx.project} a échoué (code "
+                f"{result.returncode}, voir logs/down.log) : des conteneurs "
+                f"de l'installation peuvent tourner encore — arrêtez-les : "
+                f"docker compose -p {tx.project} down")
+        try:
+            if tx.app_dir.is_symlink() or tx.app_dir.is_file():
+                tx.app_dir.unlink()
+            else:
+                shutil.rmtree(tx.app_dir)
+        except OSError as error:
+            notes.append(
+                f"le dossier {tx.app_dir} n'a pas pu être supprimé "
+                f"({error.strerror}) : retirez-le avant de relancer "
+                "l'installation")
+    detail = cause + (" — " + " ; ".join(notes) if notes else "")
+    remedy = INSTALL_REMEDY
+    if notes:
+        remedy += " ; d'abord, à la main : " + " ; ".join(notes)
+    _save(tx, "failed",
+          verdict=_verdict("install", detail, from_version=None,
+                           to_version=plan.get("to_version"), remedy=remedy),
+          error=detail)
+    # même libération que ``succeed_app`` (revue I3) : worktree du socle retiré
+    # du checkout vivant et work space supprimé — APRÈS l'état final
+    _release_install_workspace(tx)
+
+
+def _fail_before_switch_install(tx: AppTx, plan: dict, error: TxError) -> None:
+    """Échec avant la borne d'une installation : rien de vivant n'a été
+    modifié — ``failed`` avec la catégorie de l'erreur, worktree du socle
+    retiré et work space (clone compris) purgé."""
+    _fail(tx, error, from_version=plan.get("from_version"),
+          to_version=plan.get("to_version"))
+    _release_install_workspace(tx)
+
+
+def _run_approved_install(tx: AppTx) -> int:
+    """La suite d'un job d'installation approuvé : approbation des valeurs →
+    bascule (le clone devient l'app vivante, ``up -d``) → porte de santé sur
+    la version cible → succès (``installed``). Une ``TxError`` avant la borne
+    termine en ``failed`` (work space purgé, rien de vivant modifié) ; après,
+    l'installation est DÉFAITE (:func:`_install_undo`) — retour 1 dans les deux
+    cas. Filet (revue C) : toute exception non-``TxError`` APRÈS la borne
+    déclenche aussi l'annulation, jamais un ``failed`` muet ; avant la borne,
+    elle remonte (le moteur la convertit en ``failed``)."""
+    request = dict(tx.job.get("request") or {})
+    if not (request.get("approved") or request.get("auto_approve")):
+        return 1                       # attend l'approbation : ne se poursuit pas seul
+    plan = dict(tx.job.get("plan") or {})
+    try:
+        approve_app(tx, dict(request.get("values") or {}))
+        switch_install(tx)
+        health = check_health_app(tx, expected=plan.get("to_version"))
+    except TxError as error:
+        if _switch_began(tx):
+            _install_undo(tx, cause=error.detail or error.reason)
+        else:
+            _fail_before_switch_install(tx, plan, error)
+        return 1
+    except Exception as error:  # filet revue C : verdict explicite, jamais un crash muet
+        if _switch_began(tx):
+            _install_undo(tx, cause=str(error))
+            return 1
+        raise                       # avant la borne : ``failed`` reste possible
+    if not health.ok:
+        _install_undo(tx, cause=f"porte de santé non passée : {health.detail}")
+        return 1
+    succeed_app(tx, "installed")
+    return 0
