@@ -1863,6 +1863,37 @@ def _run_approved(tx: HubTx) -> int:
     return 0
 
 
+def _reset_approval_if_target_moved(tx: BaseTx, approved_plan: dict) -> None:
+    """Une reprise dont la cible a changé retire l'approbation (Hub et app)
+    : l'admin a approuvé un plan, pas un autre (spéc §7-2 — « la
+    confirmation de l'admin qui lance la suite »). Appelée APRÈS la nouvelle
+    préparation d'un job repris (``interrupted`` + ``resume``) avec le plan
+    qui était approuvé : si le job est en ``awaiting_approval`` sur une
+    cible différente et que sa demande porte encore ``approved``, le drapeau
+    revient à faux — persisté, le job attend une nouvelle confirmation — et
+    l'événement ``approval_reset`` journalise l'ancienne et la nouvelle
+    cible. ``auto_approve`` n'est pas retiré : consentement explicite à
+    exécuter sans confirmation. Cible inchangée, ou préparation finie
+    autrement qu'en attente (``failed``, ``blocked_host_step``, déjà à
+    jour) : rien ne bouge."""
+    if str(tx.job.get("state") or "") != "awaiting_approval":
+        return
+    plan = dict(tx.job.get("plan") or {})
+    target_sha = plan.get("target_sha")
+    if not target_sha or target_sha == approved_plan.get("target_sha"):
+        return                  # cible inchangée : l'approbation vaut pour ce plan
+    request = dict(tx.job.get("request") or {})
+    if not request.get("approved"):
+        return
+    request["approved"] = False
+    _save(tx, "awaiting_approval", request=request)
+    engine_journal.append_event(
+        tx.journal_root, str(tx.job["id"]), "approval_reset",
+        previous_target_sha=approved_plan.get("target_sha"),
+        previous_version=approved_plan.get("to_version"),
+        target_sha=target_sha, version=plan.get("to_version"))
+
+
 def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
            run_approved: Callable[..., int],
            rollback: Callable[..., None]) -> int:
@@ -1870,6 +1901,9 @@ def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
     selon son état, en boucle jusqu'à un état qui ne se poursuit pas seul.
     ``prepare`` (depuis ``queued`` ou une reprise), ``run_approved`` (job
     approuvé) et ``rollback`` (retour arrière repris) sont ceux du kind.
+    Une reprise (``interrupted`` + ``resume``) refait la préparation — la
+    cible a pu changer : l'approbation alors ne vaut plus
+    (:func:`_reset_approval_if_target_moved`).
     Retourne 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon."""
     while True:
         state = str(tx.job.get("state") or "")
@@ -1908,7 +1942,9 @@ def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
             request = dict(tx.job.get("request") or {})
             if not request.get("resume"):
                 return 1               # attend la reprise d'un clic
+            approved_plan = dict(tx.job.get("plan") or {})
             prepare(tx)                # cible éventuellement changée : nouveau plan
+            _reset_approval_if_target_moved(tx, approved_plan)
             continue
         if state == "rolling_back":
             cause = str((tx.job.get("verdict") or {}).get("detail")
