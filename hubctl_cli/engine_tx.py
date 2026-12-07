@@ -804,6 +804,11 @@ def rollback(tx: HubTx, *, cause: str) -> None:
                            to_version=to_version, remedy=None),
           error=cause)
     _discard_restore_point(tx, manifest)
+    # même libération que ``succeed`` (revue I3) : worktrees retirés des
+    # dépôts vivants et dossier de travail supprimé — APRÈS l'état final
+    engine_git.release_worktrees(tx.run, _worktree_items(tx),
+                                 log_path=tx.log("workspace"))
+    shutil.rmtree(tx.work_dir, ignore_errors=True)
 
 
 def _rollback_failed(tx: HubTx, cause: str, detail: str) -> None:

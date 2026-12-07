@@ -595,6 +595,23 @@ def test_non_ancestor_target_fails_before_boundary(tmp_path):
     assert not tx.work_dir.exists()         # nettoyage complet, comme failed
 
 
+def test_rolled_back_releases_worktrees_and_workdir(tmp_path):
+    """Revue I3 : ``rolled_back`` libère l'espace de travail comme le fait
+    ``succeed`` — worktrees du job retirés des dépôts vivants (``git
+    worktree list`` sans entrée du job) et dossier ``work/<id>`` supprimé
+    (sinon ~1 Go et des entrées résiduelles)."""
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    tx.probe = _unhealthy            # la nouvelle version ne devient jamais saine
+    assert txmod.execute(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    assert not tx.work_dir.exists()
+    for repo in (fx.parc, fx.hub_dir):
+        listing = subprocess.run(["git", "worktree", "list", "--porcelain"],
+                                 cwd=repo, check=True, capture_output=True,
+                                 text=True).stdout
+        assert str(tx.work_dir) not in listing
+
+
 def test_rollback_failure_keeps_restore_point_and_ends_rollback_failed(tmp_path):
     fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
     tx.probe = _unhealthy
