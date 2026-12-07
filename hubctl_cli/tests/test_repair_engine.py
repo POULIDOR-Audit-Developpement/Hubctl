@@ -12,6 +12,8 @@ parc factice = méta sur ``main`` + HUB_base en submodule (HEAD détaché,
 l'état d'un déploiement) + apps clonées sous ``APPS/``.
 """
 import json
+import os
+import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -297,38 +299,37 @@ def test_lock_refuses_second_run(tmp_path):
     assert result["state"] == "success"
 
 
-def test_update_job_running_defers_cycle(tmp_path):
-    """Job update « en cours » selon l'interface legacy (``update_state.json``
-    ``running`` — fichier résiduel d'un ancien démon) → tout auto_safe
-    différé (« update en cours »), jamais parallèle. Sans état legacy →
-    le cycle s'exécute : l'état des jobs vit dans le journal du moteur
-    (tâche 14, garde d'obsolescence retirée — la reprise ``recover_jobs``
-    la remplace ; côté démon, ``start_repair`` consulte l'activité réelle
-    du moteur)."""
+def test_active_engine_job_refuses_the_one_shot_cycle(tmp_path):
+    """Bonus (ruling coordonnateur 07/12) : un job du moteur ACTIF (état de
+    ``ACTIVE_STATES`` avec ``runner.pid`` vivant) REFUSE le cycle one-shot —
+    jamais parallèle à une mise à jour. Message clair, état disque
+    ``refused`` ; exécutant mort → le cycle s'exécute normalement."""
+    from hubctl_cli import engine_journal
+
     parc = _make_parc(tmp_path)
     app, origin = _add_app(parc, tmp_path)
     _commit(origin, "release.txt", "v2")  # app en retard → auto_safe
     sd = _state_dir(tmp_path)
-
-    fresh = datetime.now().astimezone().isoformat(timespec="seconds")
-    (sd / "update_state.json").write_text(
-        json.dumps({"state": "running", "started_at": fresh}), encoding="utf-8")
+    journal = sd / "journal"
+    job = engine_journal.create_job(journal, kind="hub", subject="hub",
+                                    request={})
+    engine_journal.set_state(journal, job["id"], "running")
+    (journal / job["id"] / "runner.pid").write_text(f"{os.getpid()}\n")
 
     result = repair_engine.run_repair(parc, state_dir=sd)
-    assert result["state"] == "success"
-    assert result["counters"]["applied"] == 0
-    assert result["counters"]["deferred"] == 1
-    (r,) = result["results"]
-    assert r["status"] == "deferred"
-    assert "update en cours" in r["reason"]
+    assert result["state"] == "refused"
+    assert "job de mise à jour" in result["reason"]
     assert _rev_parse(app, "HEAD") != _rev_parse(origin, "main"), "rien tiré"
     state = repair_engine.read_repair_state(sd)
-    assert state["cycle_state"] == "success"
+    assert state["cycle_state"] == "refused"
+    assert state["reason"] == result["reason"]
 
-    # interface legacy idle (aucun job legacy) → le cycle s'exécute
-    (sd / "update_state.json").write_text(json.dumps({"state": "idle"}),
-                                          encoding="utf-8")
+    # exécutant mort (job fantôme) → plus rien en course : le cycle passe
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    (journal / job["id"] / "runner.pid").write_text(f"{proc.pid}\n")
     result2 = repair_engine.run_repair(parc, state_dir=sd)
+    assert result2["state"] == "success"
     assert result2["counters"]["applied"] == 1
     assert _rev_parse(app, "HEAD") == _rev_parse(origin, "main")
 
@@ -436,7 +437,7 @@ def test_state_and_history_written_atomically(tmp_path):
     assert sum(1 for line in lines if line["type"] == "cycle") == 1
 
 
-def test_apply_finding_action_whitelist(tmp_path):
+def test_apply_finding_action_whitelist(tmp_path, monkeypatch):
     """``apply_finding_action`` : ne connaît que les actions structurées de
     son propre ``state.json`` — id inconnu (ou payload-commande) refusé,
     id déjà appliqué refusé, id connu non appliqué → exécution."""
@@ -445,13 +446,19 @@ def test_apply_finding_action_whitelist(tmp_path):
     _commit(origin, "release.txt", "v2")
     sd = _state_dir(tmp_path)
 
-    # cycle différé (update en cours) : l'action est connue, pas appliquée
-    fresh = datetime.now().astimezone().isoformat(timespec="seconds")
-    (sd / "update_state.json").write_text(
-        json.dumps({"state": "running", "started_at": fresh}), encoding="utf-8")
+    # cycle avec l'exécution différée (mock) : l'action est connue du plan,
+    # jamais appliquée — la whitelist reste testable sans job actif
+    real_execute = repair_engine._execute_action
+
+    def deferred_only(action, parc_root):
+        return repair_engine._result(action, "deferred", "test : différé")
+
+    monkeypatch.setattr(repair_engine, "_execute_action", deferred_only)
     deferred = repair_engine.run_repair(parc, state_dir=sd)
     (action,) = deferred["results"]
     fid = action["id"]
+    monkeypatch.setattr(repair_engine, "_execute_action",
+                        real_execute)  # la suite applique pour de vrai
 
     # payload-commande / id inconnu → refus (whitelist, pas d'exécution)
     injected = repair_engine.apply_finding_action("rm -rf / && git push --force",

@@ -5,6 +5,8 @@
 (Livraison 1, tâche 2).
 """
 import json
+import os
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -87,3 +89,69 @@ def test_terminal_and_active_states():
 def test_read_job_unknown_id_raises(tmp_path):
     with pytest.raises(jrn.JobNotFoundError):
         jrn.read_job(tmp_path, "20990101-000000-hub-hub-dead")
+
+
+# ── Garde one-shot réparation (bonus, ruling coordonnateur 07/12) ────────────
+
+
+def _dead_pid() -> int:
+    """Un pid certainement mort : sous-processus terminé puis reaped."""
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    try:
+        os.kill(proc.pid, 0)
+    except ProcessLookupError:
+        return proc.pid
+    raise AssertionError("pid réutilisé trop vite : le test est invalide")
+
+
+def _note_runner(root, job_id: str, pid: int) -> None:
+    (root / job_id / "runner.pid").write_text(f"{pid}\n", encoding="utf-8")
+
+
+def test_has_active_job_true_with_live_runner(tmp_path):
+    job = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, job["id"], "running")
+    _note_runner(tmp_path, job["id"], os.getpid())  # pid de test : vivant
+    assert jrn.has_active_job(tmp_path) is True
+
+
+def test_has_active_job_false_with_dead_runner(tmp_path):
+    job = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, job["id"], "running")
+    _note_runner(tmp_path, job["id"], _dead_pid())
+    assert jrn.has_active_job(tmp_path) is False
+
+
+def test_has_active_job_false_without_runner_note(tmp_path):
+    job = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, job["id"], "running")
+    assert jrn.has_active_job(tmp_path) is False
+
+
+def test_has_active_job_ignores_terminal_and_waiting_states(tmp_path):
+    done = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, done["id"], "succeeded")
+    _note_runner(tmp_path, done["id"], os.getpid())  # terminal : jamais « actif »
+    waiting = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, waiting["id"], "awaiting_approval")
+    _note_runner(tmp_path, waiting["id"], os.getpid())  # attente ≠ ACTIVE_STATES
+    assert jrn.has_active_job(tmp_path) is False
+
+
+def test_has_active_job_sees_rolling_back_as_active(tmp_path):
+    job = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, job["id"], "rolling_back")
+    _note_runner(tmp_path, job["id"], os.getpid())
+    assert jrn.has_active_job(tmp_path) is True
+
+
+def test_journal_runner_alive_matches_demon_contract(tmp_path):
+    """Le démon (update_serve.runner_alive) et le journal partagent UNE
+    seule logique de vivacité — un pid non signalable est vivant."""
+    job = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    _note_runner(tmp_path, job["id"], _dead_pid())
+    assert jrn.runner_alive(tmp_path, job["id"]) is False
+    _note_runner(tmp_path, job["id"], os.getpid())
+    assert jrn.runner_alive(tmp_path, job["id"]) is True
+    assert jrn.runner_alive(tmp_path, "job-inconnu") is False

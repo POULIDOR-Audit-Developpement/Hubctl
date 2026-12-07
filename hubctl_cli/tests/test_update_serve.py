@@ -887,23 +887,28 @@ def test_repair_apply_unknown_id_refused(tmp_path):
         assert payload
 
 
-def test_repair_apply_executes_whitelisted_action(tmp_path):
+def test_repair_apply_executes_whitelisted_action(tmp_path, monkeypatch):
     """POST /repair/apply avec l'id d'une action auto-safe connue du
-    dernier cycle (différé car un update tournait — état écrit par le
+    dernier cycle (différée par l'exécution mockée — état écrit par le
     one-shot) → 200 ``{"applied": True, ...}`` : le pull fast-forward
     s'exécute réellement et l'état disque trace l'application."""
     parc, _sub, _sub_origin = _make_parc(tmp_path)
     app, app_origin = _add_app(parc, tmp_path)
     _commit(app_origin, "release.txt", "v2")  # l'app passe en retard
     with _running_server(tmp_path, parc=parc) as srv:
-        # cycle « one-shot » différé (update en cours, état frais) — écrit
-        # par le moteur HORS daemon : /repair/apply relit le disque
-        fresh = datetime.now().astimezone().isoformat(timespec="seconds")
-        srv["state_file"].write_text(
-            json.dumps({"state": "running", "started_at": fresh}),
-            encoding="utf-8")
+        # cycle « one-shot » à l'exécution différée (mock) — écrit par le
+        # moteur HORS daemon : /repair/apply relit le disque. (Bonus 07/12 :
+        # la diférence « update en cours » héritée d'update_state.json est
+        # remplacée par le refus du cycle sur job moteur actif.)
+        real_execute = repair_engine._execute_action
+
+        def deferred_only(action, parc_root):
+            return repair_engine._result(action, "deferred", "test : différé")
+
+        monkeypatch.setattr(repair_engine, "_execute_action", deferred_only)
         deferred = repair_engine.run_repair(parc,
                                             state_dir=srv["repair_state_dir"])
+        monkeypatch.setattr(repair_engine, "_execute_action", real_execute)
         assert deferred["state"] == "success"
         assert deferred["counters"]["deferred"] == 1
         (action,) = deferred["results"]

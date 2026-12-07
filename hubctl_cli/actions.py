@@ -3676,8 +3676,9 @@ def action_repair(console=None, *, assume_yes: bool = False,
     globale, passée par le dispatch) : tout est différé, rien n'est appliqué,
     l'état disque n'est pas modifié.
 
-    Retour : 0 = sain ou réparé sans pending ; 1 = pending ou échec du cycle
-    (lock occupé compris). Apps par défaut : clones détectés sous
+    Retour : 0 = sain ou réparé sans pending ; 1 = pending, échec du cycle
+    (lock occupé compris) ou cycle REFUSÉ (un job du moteur est actif —
+    bonus ruling 07/12). Apps par défaut : clones détectés sous
     ``<parc>/APPS`` (même motif que ``action_doctor``).
     """
     con = console or _console
@@ -3696,6 +3697,14 @@ def action_repair(console=None, *, assume_yes: bool = False,
     if state == "busy":
         con.print("[red]✗ une autre réparation est en cours (lock occupé) — "
                   "pas de nouvelle tentative[/red]")
+        return 1
+    if state == "refused":
+        # Bonus ruling 07/12 : un cycle n'est JAMAIS parallèle à un job du
+        # moteur — refus explicite, code non nul.
+        con.print(f"[red]✗ {summary.get('reason') or 'cycle refusé'}[/red]")
+        con.print("[yellow]  relancez `hubctl repair` une fois la mise à "
+                  "jour terminée (état du moteur : `hubctl update "
+                  "--serve` /journal).[/yellow]")
         return 1
     if state == "failed":
         con.print(f"[red]✗ cycle de réparation en échec : "

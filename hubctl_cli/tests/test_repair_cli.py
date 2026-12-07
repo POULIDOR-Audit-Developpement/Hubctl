@@ -11,12 +11,14 @@ Vrais dépôts git jetables (pattern ``test_park_checks``) : chaque scénario
 monte un parc factice et isole l'état via ``HUBCTL_STATE_DIR``.
 """
 import json
+import os
 from pathlib import Path
 
 import pytest
 from rich.console import Console
 
 from hubctl_cli import actions
+from hubctl_cli import repair_engine
 from hubctl_cli.tests.test_park_checks import (
     _commit,
     _git,
@@ -118,6 +120,31 @@ def test_repair_exit_1_with_pending(tmp_path, monkeypatch):
     assert any(p["check"] == "app.monapp" for p in state["pending"])
     assert state["applied_ids"] == [], "rien d'auto-safe sur une divergence"
     assert _rev_parse(app, "HEAD") == head_before
+
+
+def test_repair_refused_while_engine_job_active(tmp_path, monkeypatch, capsys):
+    """Bonus (ruling 07/12) : `hubctl repair` one-shot pendant un job du
+    moteur (exécutant vivant) → cycle refusé, message clair, code NON NUL,
+    état disque ``refused``."""
+    from hubctl_cli import engine_journal
+
+    parc = _make_parc(tmp_path)
+    app, origin = _add_app(parc, tmp_path)
+    _commit(origin, "release.txt", "v2")
+    sd = _isolated_state(tmp_path, monkeypatch)
+    journal = engine_journal.journal_root(sd)
+    job = engine_journal.create_job(journal, kind="hub", subject="hub",
+                                    request={})
+    engine_journal.set_state(journal, job["id"], "running")
+    (journal / job["id"] / "runner.pid").write_text(f"{os.getpid()}\n")
+
+    rc = actions.action_repair(console=Console(record=True), parc_root=parc,
+                               apps=["monapp"])
+    assert rc == 1, "le cycle refusé doit sortir avec un code non nul"
+    assert _rev_parse(app, "HEAD") != _rev_parse(origin, "main"), "rien tiré"
+    state = repair_engine.read_repair_state(sd)
+    assert state["cycle_state"] == "refused"
+    assert "job de mise à jour" in state["reason"]
 
 
 def test_repair_json_summary_in_state(tmp_path, monkeypatch):

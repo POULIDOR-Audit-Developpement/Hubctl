@@ -509,32 +509,19 @@ def legacy_run(journal_root: Path, *,
 
 def runner_alive(journal_root: Path, job_id: str) -> bool:
     """Vrai si l'exécutant noté pour ce job (``runner.pid``) vit encore.
-    Fichier absent ou pid illisible → False (aucun exécutant connu). Un
-    pid existant mais non signalable (PermissionError) EST vivant.
-    NB : la réutilisation d'un pid par l'OS peut faire vivant un exécutant
-    mort — borne connue, même ordre de grandeur que l'ancien flag mémoire,
-    sans son oubli au redémarrage."""
-    path = Path(engine_journal.job_dir(journal_root, job_id)) / "runner.pid"
-    try:
-        pid = int(path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return False
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass  # le processus existe : l'agent n'a juste pas le droit de le signaler
-    return True
+    DÉLÉGUÉ à ``engine_journal.runner_alive`` (bonus ruling 07/12) : le
+    démon et le garde one-shot de réparation partagent UNE seule logique de
+    vivacité, factorisée dans le journal (source de vérité disque, spec §8).
+    """
+    return engine_journal.runner_alive(journal_root, job_id)
 
 
 def record_runner(journal_root: Path, job_id: str, pid: int) -> None:
     """Note le pid de l'exécutant du job (``runner.pid``). L'ÉTAT du job
     reste piloté par le job lui-même (sous-processus, verdict écrit au
     journal) — ce fichier ne sert qu'à la reprise et aux refus 409."""
-    path = Path(engine_journal.job_dir(journal_root, job_id)) / "runner.pid"
+    path = (Path(engine_journal.job_dir(journal_root, job_id))
+            / engine_journal.RUNNER_PID_FILE)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"{int(pid)}\n", encoding="utf-8")
 

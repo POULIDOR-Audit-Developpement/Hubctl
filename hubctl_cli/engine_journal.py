@@ -21,6 +21,7 @@ from pathlib import Path
 STATE_DIR_ENV = "HUBCTL_STATE_DIR"
 EVENTS_FILE = "events.jsonl"
 JOB_FILE = "job.json"
+RUNNER_PID_FILE = "runner.pid"
 
 TERMINAL_STATES = frozenset(
     {"succeeded", "failed", "rolled_back", "rollback_failed", "cancelled"}
@@ -61,6 +62,56 @@ def work_root(state_root: Path | None = None) -> Path:
 def is_terminal(state: str) -> bool:
     """Vrai si l'état est terminal (le job ne reprend jamais)."""
     return state in TERMINAL_STATES
+
+
+def pid_alive(pid: int) -> bool:
+    """Vrai si le pid signale encore vivant (kill 0). Un pid existant mais
+    non signalable (PermissionError) EST vivant. NB : la réutilisation d'un
+    pid par l'OS peut faire vivant un exécutant mort — borne connue, même
+    ordre de grandeur que l'ancien flag mémoire du démon, sans son oubli au
+    redémarrage."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # le processus existe : l'agent n'a juste pas le droit de le signaler
+    return True
+
+
+def runner_alive(journal_root: Path, job_id: str) -> bool:
+    """Vrai si l'exécutant noté pour ce job (``runner.pid``) vit encore.
+    Fichier absent ou pid illisible → False (aucun exécutant connu).
+
+    Logique UNIQUE (bonus ruling 07/12) : le démon (``update_serve``) et le
+    garde one-shot de réparation lisent la même vivacité — la factorisation
+    vit ici car ce module ne dépend de rien d'autre du paquet."""
+    path = job_dir(journal_root, job_id) / RUNNER_PID_FILE
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    return pid_alive(pid)
+
+
+def has_active_job(journal_root: Path) -> bool:
+    """Vrai si un job ACTIF (``ACTIVE_STATES`` : preparing/running/
+    rolling_back) a un exécutant vivant (``runner.pid``) — le seul garde
+    one-shot de réparation (bonus ruling 07/12) : un cycle n'est JAMAIS
+    parallèle à un job du moteur. Source de vérité = le disque, jamais la
+    mémoire ; les états d'attente (queued, awaiting_approval…) n'y comptent
+    pas : rien ne tourne."""
+    root = Path(journal_root)
+    if not root.is_dir():
+        return False
+    for job in list_jobs(root, limit=200):
+        if str(job.get("state") or "") not in ACTIVE_STATES:
+            continue
+        if runner_alive(root, str(job.get("id") or "")):
+            return True
+    return False
 
 
 def new_job_id(kind: str, subject: str, *, now: datetime | None = None) -> str:
