@@ -1557,12 +1557,13 @@ def rollback(tx: HubTx, *, cause: str) -> None:
     sous-modules remis à leur état d'origine, images précédentes
     re-marquées, ``up -d``, porte de santé rejouée sur la version d'origine.
 
-    Issues : ``rolled_back`` (la restauration mécanique a réussi ; le point
-    de restauration, consommé, est purgé — rétention = 1) ou
-    ``rollback_failed`` (mécanique en échec ou manifeste absent ; le point
-    de restauration est conservé, procédure manuelle au remède). La porte
-    de santé rejouée ne retourne pas ``rollback_failed`` : son constat est
-    porté au détail du verdict — le retour arrière lui-même a réussi."""
+    Issues : ``rolled_back`` (la restauration mécanique a réussi ET
+    l'ancienne version repasse la porte de santé ; le point de restauration,
+    consommé, est purgé — rétention = 1) ou ``rollback_failed`` (mécanique
+    en échec, manifeste absent, ou porte de santé non repassée sur la
+    version d'origine ; le point de restauration est conservé, procédure
+    manuelle au remède — spec §13 : sans service sain, l'admin n'a que lui
+    pour réessayer, jamais de « ✓ Rollback terminé » mensonger)."""
     _save(tx, "rolling_back", step="rollback")
     manifest = _read_manifest(tx)
     if manifest is None:
@@ -1579,10 +1580,15 @@ def rollback(tx: HubTx, *, cause: str) -> None:
     from_version = versions.get("from") or plan.get("from_version")
     to_version = versions.get("to") or plan.get("to_version")
     health = check_health(tx, expected=str(from_version or ""))
-    detail = cause if health.ok else \
-        f"{cause} — la porte de santé n'est pas repassée sur {from_version} : {health.detail}"
+    if not health.ok:
+        # l'ancienne version n'est pas revenue saine : le retour arrière a
+        # échoué — pas de service sain, le point de restauration reste le
+        # seul moyen de réessayer (spec §13 : jamais de « ✓ Rollback
+        # terminé » mensonger)
+        _rollback_failed(tx, cause, "", health=(from_version, health.detail))
+        return
     _save(tx, "rolled_back",
-          verdict=_verdict("rolled_back", detail, from_version=from_version,
+          verdict=_verdict("rolled_back", cause, from_version=from_version,
                            to_version=to_version, remedy=None),
           error=cause)
     _discard_restore_point(tx, manifest)
@@ -1595,17 +1601,29 @@ def rollback(tx: HubTx, *, cause: str) -> None:
 
 def _rollback_failed(tx: BaseTx, cause: str, detail: str, *,
                      up_command: str = "docker compose up -d",
-                     repo_step: str = "") -> None:
+                     repo_step: str = "",
+                     health: tuple[str | None, str] | None = None) -> None:
     """Retour arrière en échec : le point de restauration est conservé et le
     remède décrit la procédure manuelle — jamais de « ✓ Rollback terminé »
     mensonger (spéc §13). ``up_command`` : la remontée du composant dans
     cette procédure ; ``repo_step`` : l'étape de remise en état de son dépôt
-    (vide pour le Hub, dont la procédure est inchangée) — Hub et app."""
+    (vide pour le Hub, dont la procédure est inchangée) — Hub et app.
+
+    Deux causes d'échec, même issue : la mécanique en échec (``detail`` :
+    l'étape en cause) ou — elle ayant réussi — une porte de santé qui ne
+    repasse pas sur la version d'origine (``health`` : ``(version d'origine,
+    constat)``). Sans service sain, l'admin n'a que le point de restauration
+    pour réessayer : il n'est jamais purgé, l'espace de travail non plus."""
     plan = dict(tx.job.get("plan") or {})
+    if health is None:
+        failed, error = f"retour arrière en échec : {detail}", detail or cause
+    else:
+        failed = error = (f"la porte de santé n'est pas repassée sur "
+                          f"{health[0]} : {health[1]}")
     _save(tx, "rollback_failed",
           verdict=_verdict(
               "rollback_failed",
-              f"{cause} — retour arrière en échec : {detail}",
+              f"{cause} — {failed}",
               from_version=plan.get("from_version"),
               to_version=plan.get("to_version"),
               remedy="procédure manuelle : le point de restauration est conservé "
@@ -1613,7 +1631,7 @@ def _rollback_failed(tx: BaseTx, cause: str, detail: str, *,
                      "(terminaison des connexions, DROP/CREATE, ON_ERROR_STOP=1), "
                      "repos de env.bak, re-marquage des images :rollback-* sur "
                      f":latest{repo_step}, puis {up_command}"),
-          error=detail or cause)
+          error=error)
 
 
 def _rollback_mechanics(tx: HubTx, manifest: dict) -> None:
@@ -2343,13 +2361,14 @@ def rollback_app(tx: AppTx, *, cause: str) -> None:
     — retour arrière seul), images précédentes re-marquées, ``up -d``, porte
     de santé rejouée sur la version d'origine.
 
-    Issues : ``rolled_back`` (la restauration mécanique a réussi ; le point
-    de restauration, consommé, est purgé — rétention = 1) ou
-    ``rollback_failed`` (mécanique en échec — ``TxError("rollback")`` et
-    assimilés — ou manifeste absent ; le point de restauration est conservé,
-    procédure manuelle au remède). La porte de santé rejouée ne retourne pas
-    ``rollback_failed`` : son constat est porté au détail du verdict — le
-    retour arrière lui-même a réussi."""
+    Issues : ``rolled_back`` (la restauration mécanique a réussi ET
+    l'ancienne version repasse la porte de santé ; le point de restauration,
+    consommé, est purgé — rétention = 1) ou ``rollback_failed`` (mécanique
+    en échec — ``TxError("rollback")`` et assimilés —, manifeste absent, ou
+    porte de santé non repassée sur la version d'origine ; le point de
+    restauration est conservé, procédure manuelle au remède — spec §13 :
+    sans service sain, l'admin n'a que lui pour réessayer, jamais de « ✓
+    Rollback terminé » mensonger)."""
     _save(tx, "rolling_back", step="rollback")
     try:
         manifest = _read_manifest(tx)
@@ -2369,12 +2388,16 @@ def rollback_app(tx: AppTx, *, cause: str) -> None:
         health = check_health_app(
             tx, expected=str(from_version) if from_version else None)
     except TxError as error:
-        # porte de santé illisible (.env sans port) : le constat va au détail
+        # porte de santé illisible (.env sans port) : constat d'échec, même issue
         health = engine_proc.HealthResult(ok=False, detail=error.detail or error.reason)
-    detail = cause if health.ok else \
-        f"{cause} — la porte de santé n'est pas repassée sur {from_version} : {health.detail}"
+    if not health.ok:
+        # l'ancienne version n'est pas revenue saine (ou sa porte est
+        # illisible) : le retour arrière a échoué — pas de service sain, le
+        # point de restauration reste le seul moyen de réessayer (spec §13)
+        _rollback_failed_app(tx, cause, "", health=(from_version, health.detail))
+        return
     _save(tx, "rolled_back",
-          verdict=_verdict("rolled_back", detail, from_version=from_version,
+          verdict=_verdict("rolled_back", cause, from_version=from_version,
                            to_version=to_version, remedy=None),
           error=cause)
     secrets = _pat_secrets(tx)
@@ -2492,12 +2515,16 @@ def _rollback_app_mechanics(tx: AppTx, manifest: dict) -> None:
                       f"(code {result.returncode})")
 
 
-def _rollback_failed_app(tx: AppTx, cause: str, detail: str) -> None:
-    """Retour arrière d'app en échec : point de restauration conservé,
-    procédure manuelle sous le projet compose de l'app — dépôt vivant remis
-    à son SHA d'origine compris (il peut en être resté à la cible)."""
+def _rollback_failed_app(tx: AppTx, cause: str, detail: str, *,
+                         health: tuple[str | None, str] | None = None) -> None:
+    """Retour arrière d'app en échec (mécanique — ``detail`` — ou porte de
+    santé non repassée — ``health``, cf. :func:`_rollback_failed`) : point
+    de restauration conservé, procédure manuelle sous le projet compose de
+    l'app — dépôt vivant remis à son SHA d'origine compris (il peut en être
+    resté à la cible)."""
     _rollback_failed(
         tx, cause, detail,
         up_command=f"docker compose -p {tx.project} up -d",
         repo_step=", remise du dépôt de l'app à son SHA d'origine "
-                  "(git.branch et git.sha du manifeste)")
+                  "(git.branch et git.sha du manifeste)",
+        health=health)

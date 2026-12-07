@@ -14,8 +14,8 @@ attendues vérifiées AVANT toute approbation, étapes hôte détectées. Sortie
 (prechecks/disk/source/build/image_missing).
 
 Les helpers de ce fichier (``_tx``, ``_ready_to_approve``, ``_unhealthy``,
-``_healthy``, ``COMPOSE_WITH_REQUIRED_BRAND_NEW``) sont réutilisés par les
-tâches 9 à 11.
+``_unhealthy_new_only``, ``_healthy``, ``COMPOSE_WITH_REQUIRED_BRAND_NEW``)
+sont réutilisés par les tâches 9 à 11.
 """
 import dataclasses
 import errno
@@ -63,6 +63,19 @@ def _healthy(version):
     """Sonde toujours saine, avec le numéro de version donné."""
     def probe(url, *, timeout=0.0):
         return {"status": "healthy", "version": version}
+    return probe
+
+
+def _unhealthy_new_only(fx, new="3.101.0"):
+    """Sonde réaliste : la NOUVELLE version ne redevient jamais saine ;
+    l'ancienne, revenue en service après le retour arrière, est saine à son
+    numéro. Un retour arrière dont l'ancienne version n'est pas saine
+    ÉCHOUE (``rollback_failed``) : les tests d'un retour arrière réussi ont
+    donc besoin de cette sonde, et non de ``_unhealthy``."""
+    def probe(url, *, timeout=0.0):
+        live = (fx.hub_dir / "VERSION").read_text().strip()
+        return ({"status": "starting", "version": live} if live == new
+                else {"status": "healthy", "version": live})
     return probe
 
 
@@ -541,7 +554,7 @@ def test_failure_before_switch_ends_failed_and_cleans_workdir(tmp_path):
 
 def test_health_timeout_rolls_back_with_db_restore(tmp_path):
     fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
-    tx.probe = _unhealthy            # la nouvelle version ne redevient jamais saine
+    tx.probe = _unhealthy_new_only(fx)   # la nouvelle jamais saine, l'ancienne saine à son retour
     assert txmod.execute(tx) == 3
     cmds = [" ".join(c) for c, _ in runner.calls]
     assert any("pg_terminate_backend" in c for c in cmds)
@@ -573,6 +586,7 @@ def test_enospc_at_switch_env_copy_rolls_back_not_failed(tmp_path, monkeypatch):
         return real_copyfile(src, dst)
 
     monkeypatch.setattr(txmod.shutil, "copyfile", enospc_at_switch)
+    tx.probe = _unhealthy_new_only(fx)   # l'ancienne version revient saine
     assert txmod.execute(tx) == 3
     assert tx.job["state"] == "rolled_back"        # retour arrière tenté
     assert tx.job["state"] != "failed"             # jamais terminal ``failed``
@@ -597,6 +611,7 @@ def test_switch_env_copy_never_truncates_live_env(tmp_path, monkeypatch):
         return real_copyfile(src, dst)
 
     monkeypatch.setattr(txmod.shutil, "copyfile", enospc_truncating)
+    tx.probe = _unhealthy_new_only(fx)   # l'ancienne version revient saine
     assert txmod.execute(tx) == 3
     assert tx.job["state"] == "rolled_back"
     # le .env vivant n'est jamais laissé tronqué : contenu d'origine
@@ -657,7 +672,7 @@ def test_rolled_back_releases_worktrees_and_workdir(tmp_path):
     worktree list`` sans entrée du job) et dossier ``work/<id>`` supprimé
     (sinon ~1 Go et des entrées résiduelles)."""
     fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
-    tx.probe = _unhealthy            # la nouvelle version ne devient jamais saine
+    tx.probe = _unhealthy_new_only(fx)   # la nouvelle jamais saine, l'ancienne saine à son retour
     assert txmod.execute(tx) == 3
     assert tx.job["state"] == "rolled_back"
     assert not tx.work_dir.exists()
@@ -724,7 +739,7 @@ def test_rollback_without_restore_point_ends_rollback_failed(tmp_path):
 
 def test_successful_rollback_purges_its_restore_point(tmp_path):
     fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
-    tx.probe = _unhealthy
+    tx.probe = _unhealthy_new_only(fx)   # la nouvelle jamais saine, l'ancienne saine à son retour
     assert txmod.execute(tx) == 3
     assert tx.job["state"] == "rolled_back"
     # rétention = 1 : le point de restauration consommé est purgé (tags et restore/)

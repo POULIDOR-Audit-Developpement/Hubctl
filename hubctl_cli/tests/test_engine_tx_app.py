@@ -2179,7 +2179,7 @@ def test_app_health_timeout_rolls_back_with_db_restore(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     runner, tx = _app_ready_to_approve(tmp_path, fx)
-    tx.probe = _unhealthy
+    tx.probe = _unhealthy_new_only(fx)   # la nouvelle jamais saine, l'ancienne saine à son retour
     assert txmod.execute_app(tx) == 3
     cmds = [" ".join(c) for c, _ in runner.calls]
     assert any("pg_terminate_backend" in c for c in cmds)
@@ -2573,20 +2573,26 @@ def test_app_rollback_detached_live_repo_returns_to_sha(tmp_path):
 
 
 def test_app_rollback_old_version_unhealthy_reports_it(tmp_path):
-    """L'ancienne version non plus ne redevient pas saine : la mécanique a
-    réussi — ``rolled_back`` (retour 3), point de restauration consommé — et
-    le verdict le dit : le constat de la porte de santé rejouée suit la
-    cause (sémantique du Hub, jamais un ``rollback_failed`` pour un retour
-    arrière qui a eu lieu)."""
+    """L'ancienne version non plus ne redevient pas saine : le retour
+    arrière a ÉCHOUÉ — jamais de « ✓ Rollback terminé » mensonger (spec
+    §13). État ``rollback_failed`` (retour 1) ; le verdict porte la cause
+    suivie du constat de la porte de santé rejouée, le remède est la
+    procédure manuelle, et le point de restauration est CONSERVÉ : l'admin a
+    de quoi réessayer. La mécanique, elle, a bien eu lieu — l'app vivante
+    est revenue à l'ancienne version."""
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     runner, tx = _app_ready_to_approve(tmp_path, fx)
     tx.probe = _unhealthy
-    assert txmod.execute_app(tx) == 3
-    assert tx.job["state"] == "rolled_back"
-    detail = tx.job["verdict"]["detail"]
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "rollback_failed"
+    verdict = tx.job["verdict"]
+    assert verdict["reason"] == "rollback_failed"
+    detail = verdict["detail"]
     assert detail.startswith("porte de santé non passée : ")
     assert "— la porte de santé n'est pas repassée sur 4.10.0 : " in detail
-    assert tx.job["error"] == "porte de santé non passée : porte de santé non passée après 0 s : status='starting'"
-    assert not (tx.job_dir / "restore").exists()
+    assert tx.job["error"] == ("la porte de santé n'est pas repassée sur 4.10.0 : "
+                               "porte de santé non passée après 0 s : status='starting'")
+    assert "procédure manuelle" in verdict["remedy"]
+    assert (tx.job_dir / "restore").exists()          # conservé, pas purgé
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"

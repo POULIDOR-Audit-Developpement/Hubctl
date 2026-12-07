@@ -288,3 +288,80 @@ def test_app_missing_image_fails_clean_before_restore_point(tmp_path):
     assert helpers.app_head(fx) == live_head
     assert (fx.app_dir / ".env").read_bytes() == live_env
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+# ── Correctif 3 : un retour arrière dont la santé ne repasse pas ÉCHOUE ──────
+
+# Détail de la porte de santé rejouée d'une sonde jamais saine (budget épuisé).
+_UNHEALTHY_DETAIL = "porte de santé non passée après 0 s : status='starting'"
+
+
+def _assert_rollback_failed_unhealthy(tx, *, live_version, new_version):
+    """Le job finit ``rollback_failed`` (retour 1) pour une porte de santé
+    qui ne repasse pas sur la version d'origine : le verdict porte la cause
+    suivie du constat, le remède est la procédure manuelle (spéc §13)."""
+    assert tx.job["state"] == "rollback_failed"
+    verdict = tx.job["verdict"]
+    assert verdict["reason"] == "rollback_failed"
+    assert verdict["detail"] == (
+        f"porte de santé non passée : {_UNHEALTHY_DETAIL} — la porte de santé "
+        f"n'est pas repassée sur {live_version} : {_UNHEALTHY_DETAIL}")
+    assert tx.job["error"] == (
+        f"la porte de santé n'est pas repassée sur {live_version} : {_UNHEALTHY_DETAIL}")
+    assert (verdict["from_version"], verdict["to_version"]) == (live_version, new_version)
+    assert verdict["remedy"] and "procédure manuelle" in verdict["remedy"]
+    assert "point de restauration est conservé" in verdict["remedy"]
+
+
+def test_hub_rollback_with_unhealthy_old_version_ends_rollback_failed_and_keeps_restore_point(
+        tmp_path):
+    """La nouvelle version ne redevient jamais saine → retour arrière ; la
+    mécanique réussit, mais l'ANCIENNE version ne repasse pas davantage la
+    porte de santé. L'admin n'a alors ni service sain ni de quoi réessayer :
+    le job finit ``rollback_failed`` (retour 1) au lieu de « rolled_back », le
+    point de restauration est CONSERVÉ — jamais purgé — et le remède est la
+    procédure manuelle (spéc §13 : jamais de « ✓ Rollback terminé »
+    mensonger). L'espace de travail suit : conservé, comme pour toute
+    mécanique en échec."""
+    fx, runner, tx = hub_tests._ready_to_approve(tmp_path, version="3.101.0")
+    tx.probe = hub_tests._unhealthy       # ni la nouvelle ni l'ancienne n'est saine
+    assert txmod.execute(tx) == 1
+    _assert_rollback_failed_unhealthy(tx, live_version="3.100.0", new_version="3.101.0")
+    # la mécanique a bien eu lieu : le parc est revenu à l'ancienne version…
+    cmds = [" ".join(c) for c, _kw in runner.calls]
+    assert any("ON_ERROR_STOP=1" in c for c in cmds)          # replay du dump
+    assert "docker compose -p hub_base up -d" in cmds         # ancienne version remontée
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
+    # …mais le point de restauration n'est PAS consommé : tags ``:rollback-*``
+    # intacts, ``restore/`` en place, espace de travail conservé
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "rmi"]]
+    assert (tx.job_dir / "restore" / "manifest.json").exists()
+    assert (tx.job_dir / "restore" / "env.bak").exists()
+    assert tx.work_dir.exists()
+
+
+def test_app_rollback_with_unhealthy_old_version_ends_rollback_failed_and_keeps_restore_point(
+        tmp_path):
+    """Même garde pour un job app : retour arrière mécaniquement réussi mais
+    ancienne version jamais saine → ``rollback_failed`` (retour 1), point de
+    restauration CONSERVÉ (dump, ``.env``, manifeste), procédure manuelle
+    sous le projet compose de l'app — dépôt remis à son SHA d'origine
+    compris."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = app_tests._app_ready_to_approve(tmp_path, fx)
+    live_head = helpers.app_head(fx)
+    tx.probe = app_tests._unhealthy
+    assert txmod.execute_app(tx) == 1
+    _assert_rollback_failed_unhealthy(tx, live_version="4.10.0", new_version="4.11.0")
+    assert "docker compose -p monapp up -d" in tx.job["verdict"]["remedy"]
+    assert "SHA d'origine" in tx.job["verdict"]["remedy"]
+    # l'app vivante est revenue à l'ancienne version…
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+    assert helpers.app_head(fx) == live_head
+    # …et le point de restauration reste entier, prêt pour la reprise manuelle
+    restore = tx.job_dir / "restore"
+    assert (restore / "manifest.json").exists()
+    assert (restore / "app_db.sql").exists() and (restore / "env.bak").exists()
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "rmi"]]
+    assert tx.work_dir.exists()
