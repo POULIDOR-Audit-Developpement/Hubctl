@@ -3,7 +3,9 @@
 
 """Tests de engine_tx — transaction d'app (``AppTx``) et préchecks d'app
 (tâche 5 de la livraison 2 du plan « refonte du système de mise à jour »),
-puis préparation d'un job app en mode mise à jour (tâche 6).
+puis préparation d'un job app en mode mise à jour (tâche 6), transaction
+complète (tâche 7 : approbation, point de restauration, bascule, santé,
+succès) et retour arrière (tâche 8).
 
 Contrats testés :
 - ``BaseTx`` : les champs génériques de ``HubTx`` sont extraits sans changement
@@ -30,10 +32,19 @@ Contrats testés :
   (résolue sur le ref FETCHÉ — une installation cliente n'a pas de branche
   locale), sa tête vivante sans pin et sans fetch réseau ; ses images manquantes
   sont construites localement, jamais pullées.
+- tâches 7 et 8 (``execute_app``) : le plan gagne ``build_images`` et
+  ``warnings`` ; le point de restauration ne re-marque que les services
+  construits (postgres jamais) et dump la base ; la bascule contrôle l'app
+  vivante AVANT la borne (ancestralité, porte de santé sondable), avance le
+  dépôt vivant et relance le projet compose de l'identité sous ``stop`` puis
+  ``up -d`` ; les valeurs décisionnelles du ``.env`` ne sont jamais réécrites ;
+  après la borne, tout échec repasse par le retour arrière (base restaurée,
+  ``.env``, dépôt, images) — jamais de « ✓ Rollback terminé » mensonger.
 
 Les helpers de ce fichier (``_app_tx``, ``_unhealthy``, ``_track``,
-``_set_env``, ``_set_pat``, ``_RecordingRunner``) sont réutilisés par les
-tâches 6 à 9.
+``_set_env``, ``_set_pat``, ``_RecordingRunner``, ``_app_ready_to_approve``,
+``_app_at_switch``, ``_app_docker``, ``_docker_failing``) sont réutilisés par
+les tâches 7 à 9.
 """
 import dataclasses
 import json
@@ -41,6 +52,7 @@ import os
 import shutil
 import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1100,14 +1112,18 @@ def test_app_prepare_plan_shape_and_step_order(tmp_path):
     assert set(plan) == {"kind", "subject", "mode", "identity", "from_version",
                          "to_version", "target_sha", "source_url", "env", "socle",
                          "host_steps", "already_up_to_date", "images_expected",
-                         "project"}
+                         "project", "warnings", "build_images"}
     assert (plan["kind"], plan["subject"], plan["mode"]) == ("app", "monapp", "update")
     assert plan["identity"] == helpers.identity_request_of(fx)
     assert plan["target_sha"] == target_sha and plan["source_url"] == str(fx.remote_app)
     assert plan["project"] == "monapp" and plan["host_steps"] == []
     assert plan["already_up_to_date"] is False
+    assert plan["warnings"] == []                 # aucune persistance hors postgres
     # images en service du projet {service: image}, lues depuis le work space
     assert plan["images_expected"] == _IMAGES_EXPECTED
+    # tags qu'attend le up -d vivant (services construits) : la bascule les
+    # revérifie ; postgres n'en fait jamais partie
+    assert plan["build_images"] == ["monapp-api:latest", "monapp-frontend:latest"]
     assert plan["env"] == {"added": ["NEW_KEY"], "removed": [
         "APP_SLUG", "FRONTEND_PORT", "APP_SOCLE_VERSION", "POSTGRES_HOST",
         "POSTGRES_USER", "POSTGRES_DB", "HUB_HOST", "APP_SUBNET"],
@@ -1304,3 +1320,838 @@ def test_app_prepare_expected_image_missing_ends_failed(tmp_path):
     assert tx.job["verdict"]["remedy"]
     assert not tx.work_dir.exists()
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+# ── Tâche 7 : approbation, point de restauration, bascule, santé, succès ─────
+#
+# Helpers (``_healthy``, ``_instant``, ``_app_docker``, ``_app_ready_to_approve``,
+# ``_app_mark``, ``_docker_failing``) réutilisés par les tâches 8 et 9.
+
+
+def _healthy(version):
+    """Sonde toujours saine, avec le numéro de version donné."""
+    def probe(url, *, timeout=0.0):
+        return {"status": "healthy", "version": version}
+    return probe
+
+
+def _instant(_seconds: float) -> None:
+    """Veille de test : la porte de santé sonde sans attendre."""
+    return None
+
+
+def _app_docker(*, images=_COMPOSE_V5_IMAGES, container="monapp-postgres"):
+    """Fabrique de ``CmdResult`` : docker factice d'une app EN SERVICE — le
+    conteneur postgres répond par son nom réel (lu sur les labels), ``compose
+    images`` rend la capture donnée, ``pg_dump`` écrit son dump dans
+    ``stdout_path`` comme le vrai exécuteur ; tout réussit."""
+    def docker(cmd, kw):
+        if cmd[1] == "ps":
+            return proc.CmdResult(returncode=0, stdout=f"{container}\n")
+        if cmd[:2] == ["docker", "compose"] and "images" in cmd:
+            return proc.CmdResult(returncode=0, stdout=images)
+        if "pg_dump" in cmd:
+            Path(kw["stdout_path"]).write_bytes(b"-- dump postgres de test\n")
+        return proc.CmdResult(returncode=0)
+    return docker
+
+
+def _docker_failing(runner, match, *, nth=1, result=None):
+    """Fait échouer la n-ière commande docker vérifiant ``match`` (les autres
+    gardent le comportement programmé) — pour injecter un échec précis."""
+    base = runner.script["docker"]
+    seen = {"n": 0}
+
+    def docker(cmd, kw):
+        if match(cmd):
+            seen["n"] += 1
+            if seen["n"] == nth:
+                return result if result is not None else proc.CmdResult(returncode=1)
+        return base(cmd, kw)
+
+    runner.script["docker"] = docker
+
+
+# Un service de persistance hors PostgreSQL : ses volumes ne sont couverts par
+# aucun dump (le point de restauration ne garde que la base postgres).
+_CACHE_SERVICE = (
+    "  cache:\n"
+    "    image: redis:7-alpine\n"
+    "    volumes:\n"
+    "      - ./cache-data:/data\n")
+
+
+@pytest.mark.parametrize("compose", [
+    # la base du compose : couverte par le dump, jamais signalée
+    "services:\n"
+    "  postgres:\n"
+    "    image: postgres:15-alpine\n"
+    "    volumes:\n"
+    "      - ./DATA/postgres:/var/lib/postgresql/data\n",
+    'services:\n  db:\n    image: "postgres:16-bookworm"\n    volumes: []\n',
+    # aucun volume : rien à restaurer
+    "services:\n  api:\n    build:\n      context: .\n",
+    # les volumes NOMMÉS (définitions, hors de ``services:``) ne sont pas un service
+    "services:\n  api:\n    build:\n      context: .\n"
+    "volumes:\n  app-data:\n",
+], ids=["postgres", "postgres-entre-guillemets", "sans-volume", "volumes-nommés"])
+def test_non_postgres_data_warnings_is_empty_when_covered(compose):
+    assert txmod.non_postgres_data_warnings([compose]) == []
+
+
+@pytest.mark.parametrize("service_body", [
+    "    image: redis:7-alpine\n",             # cache avec persistance
+    "    build:\n      context: .\n",          # service construit (image construite ≠ postgres)
+], ids=["image", "construit"])
+def test_non_postgres_data_warnings_flags_every_volume_service(service_body):
+    compose = ("services:\n"
+               "  postgres:\n"
+               "    image: postgres:15-alpine\n"
+               "    volumes:\n"
+               "      - ./DATA/postgres:/var/lib/postgresql/data\n"
+               "  cache:\n" + service_body +
+               "    volumes:\n"
+               "      - ./cache-data:/data\n")
+    assert txmod.non_postgres_data_warnings([compose]) == [
+        "retour arrière sans restauration de données pour le service cache"]
+
+
+def test_non_postgres_data_warnings_one_per_service_in_file_order():
+    base = ("services:\n  cache:\n    image: redis:7-alpine\n"
+            "    volumes:\n      - ./c:/data\n")
+    override = ("services:\n  worker:\n    build:\n      context: .\n"
+                "    volumes:\n      - ./w:/data\n")
+    assert txmod.non_postgres_data_warnings([base, override, base]) == [
+        "retour arrière sans restauration de données pour le service cache",
+        "retour arrière sans restauration de données pour le service worker"]
+    assert txmod.non_postgres_data_warnings([]) == []
+
+
+def test_app_plan_warns_on_non_postgres_data_store(tmp_path):
+    """Ruling T12 : le moteur produit l'avertissement (la CLI l'affiche) — un
+    service doté de ``volumes:`` hors postgres n'est pas couvert par le retour
+    arrière ; sans un tel service, ``warnings`` est vide."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(
+        fx, "4.11.0",
+        compose=helpers.APP_COMPOSE.replace("networks:\n",
+                                            _CACHE_SERVICE + "networks:\n"))
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx(fx, runner)
+    plan = txmod.prepare_app(tx)
+    assert plan["warnings"] == [
+        "retour arrière sans restauration de données pour le service cache"]
+    assert tx.job["plan"]["warnings"] == plan["warnings"]
+    assert json.loads((tx.job_dir / "plan.json").read_text(
+        encoding="utf-8"))["warnings"] == plan["warnings"]
+
+
+def _app_ready_to_approve(tmp_path, fx, *, version="4.11.0", docker=None,
+                          values=None, **release):
+    """(exécuteur, transaction) prêts pour l'approbation d'une app : release
+    publiée par l'appelant — ou publiée ici, avec ``release`` (``env_example``,
+    ``compose``), quand la source n'a pas bougé : l'appelant qui ne l'a pas
+    faite obtient quand même le scénario de mise à jour —, ``prepare_app`` déjà
+    joué, job ``awaiting_approval`` et approuvé. La sonde répond saine avec la
+    version visée (la porte de santé passera), son budget est court et la
+    veille instantanée. Les commandes de la préparation sont purgées : les
+    tests ne jugent que la suite (approbation → point de restauration →
+    bascule)."""
+    identity = helpers.identity_request_of(fx)
+    source_head = _git("rev-parse", "main", cwd=fx.remote_app)
+    if helpers.app_head(fx) == source_head:              # pas de release publiée
+        helpers.publish_app_release(fx, version, **release)
+    job = jrn.create_job(fx.journal_root, kind="app", subject=identity["app_slug"],
+                         request={"mode": "update", "identity": identity,
+                                  "values": values or {}, "approved": True})
+    runner = helpers.HybridRunner(script={"docker": docker or _app_docker()})
+    tx = dataclasses.replace(
+        _app_tx(fx, runner, job_id=job["id"]), probe=_healthy(version),
+        budgets=proc.Budgets(health=0.5), sleep=_instant)
+    plan = txmod.prepare_app(tx)
+    assert plan is not None, tx.job.get("verdict")
+    assert tx.job["state"] == "awaiting_approval"
+    runner.calls.clear()
+    return runner, tx
+
+
+def _app_approve(env_key: str):
+    """(exemple, compose) d'une release exigeant une variable obligatoire
+    ``env_key`` à l'approbation."""
+    return {"env_example": f"API_PORT=\nPOSTGRES_PASSWORD=change\n{env_key}=\n",
+            "compose": helpers.APP_COMPOSE.replace(
+                "      - POSTGRES_DB=${POSTGRES_DB}\n",
+                "      - POSTGRES_DB=${POSTGRES_DB}\n"
+                f"      - {env_key}: ${{{env_key}:?réponse attendue à l'approbation}}\n")}
+
+
+def test_app_approve_writes_work_env_and_recomputes_missing(tmp_path):
+    """``approve_app`` suit les règles de ``approve`` : les valeurs d'approbation
+    vont dans le ``.env`` du work space (0600, jamais le vivant) et
+    ``plan.env.missing_required`` est recalculé ; une variable obligatoire
+    encore vide → ``TxError("values")`` : jamais un démarrage qui échoue."""
+    fx = helpers.make_app_parc(tmp_path)
+    runner, tx = _app_ready_to_approve(tmp_path, fx, **_app_approve("BRAND_NEW"))
+    assert tx.job["plan"]["env"]["missing_required"] == ["BRAND_NEW"]
+    with pytest.raises(txmod.TxError) as excinfo:
+        txmod.approve_app(tx, {})
+    assert excinfo.value.reason == "values"
+    assert "BRAND_NEW" in excinfo.value.detail and excinfo.value.remedy
+    assert not [c for c, _kw in runner.calls]            # rien lancé : le vivant intact
+    txmod.approve_app(tx, {"BRAND_NEW": "réponse", "NEW_KEY": "choix"})
+    work_env = tx.work_dir / "APPS" / "monapp" / ".env"
+    values = env.parse_env(work_env.read_text(encoding="utf-8"))
+    assert values["BRAND_NEW"] == "réponse" and values["NEW_KEY"] == "choix"
+    assert values["POSTGRES_PASSWORD"] == "secret" and values["API_PORT"] == "9101"
+    assert os.stat(work_env).st_mode & 0o777 == 0o600
+    assert tx.job["plan"]["env"]["missing_required"] == []
+    assert json.loads((tx.job_dir / "plan.json").read_text(encoding="utf-8")) \
+        == tx.job["plan"]
+    assert "BRAND_NEW" not in (fx.app_dir / ".env").read_text(encoding="utf-8")
+
+
+def test_app_restore_point_tags_built_services_and_dumps(tmp_path):
+    """Point de restauration d'une app : seuls les services CONSTRUITS sont
+    re-marqués (postgres jamais), à partir de l'image EN SERVICE du plan ; le
+    dump part du conteneur résolu sur les labels compose ; le ``.env`` vivant
+    est copié puis le manifeste écrit en dernier. Le DRAPEAU
+    ``switch_started`` est posé (poser des tags est déjà une mutation), pas
+    l'ÉVÉNEMENT (borne de bascule) ; rien de vivant ne bouge."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    live_head, live_env = helpers.app_head(fx), (fx.app_dir / ".env").read_bytes()
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    manifest = txmod.create_restore_point_app(tx)
+    docker = [(c, kw) for c, kw in runner.calls if c[0] == "docker"]
+    assert [c for c, _kw in docker] == [
+        ["docker", "ps",
+         "--filter", "label=com.docker.compose.project=monapp",
+         "--filter", "label=com.docker.compose.service=postgres",
+         "--format", "{{.Names}}"],
+        ["docker", "tag", "monapp-api", "monapp-api:rollback-4.10.0"],
+        ["docker", "tag", "monapp-frontend", "monapp-frontend:rollback-4.10.0"],
+        ["docker", "exec", "monapp-postgres", "pg_dump", "-U", "app_user", "app_db"]]
+    dump_kw = docker[-1][1]
+    assert dump_kw["stdout_path"] == tx.job_dir / "restore" / "app_db.sql"
+    assert dump_kw["timeout"] == proc.Budgets().dump             # budget dump
+    assert (tx.job_dir / "restore" / "app_db.sql").read_bytes() == b"-- dump postgres de test\n"
+    assert (tx.job_dir / "restore" / "env.bak").read_bytes() == live_env
+    assert os.stat(tx.job_dir / "restore" / "env.bak").st_mode & 0o777 == 0o600
+    assert manifest == {
+        "project": "monapp",
+        # [[service, étiquette de restauration]] — services construits seulement
+        "images": [["api", "rollback-4.10.0"], ["frontend", "rollback-4.10.0"]],
+        "in_service": {"api": "monapp-api:latest", "frontend": "monapp-frontend:latest"},
+        "db": {"container": "monapp-postgres", "user": "app_user",
+               "name": "app_db", "service": "postgres"},
+        "services": ["api", "frontend"],
+        "versions": {"from": "4.10.0", "to": "4.11.0"},
+        "git": {"branch": "main", "sha": live_head}}
+    assert json.loads((tx.job_dir / "restore" / "manifest.json").read_text(
+        encoding="utf-8")) == manifest
+    assert tx.job["switch_started"] is True                    # le drapeau…
+    assert (tx.job["state"], tx.job["step"]) == ("running", "restore_point")
+    assert tx.job["restore_point"] == str(tx.job_dir / "restore" / "manifest.json")
+    assert "switch_started" not in [e["type"] for e in jrn.read_events(   # …pas l'événement
+        fx.journal_root, tx.job["id"])]
+    # rien de vivant n'a bougé : ni dépôt, ni .env, ni conteneur
+    assert helpers.app_head(fx) == live_head and (fx.app_dir / ".env").read_bytes() == live_env
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+
+
+def _images_stdout(**services: dict) -> str:
+    """Sortie de ``compose images`` (objet cléé par conteneur, compose v5)
+    pour les services donnés : ``{service: champs}`` ; les noms de conteneurs
+    et de dépôts suivent la fixture (``monapp-<service>``)."""
+    return json.dumps({
+        f"monapp-{service}": {"ID": f"sha256:{index}", "Repository": "",
+                              "Tag": "", **info}
+        for index, (service, info) in enumerate(services.items(), start=1)})
+
+
+_TAGGED = {"Repository": "monapp-api", "Tag": "latest"}
+
+
+def test_app_restore_point_tags_untagged_image_by_its_id(tmp_path):
+    """Après le build, l'image de l'ancien conteneur a perdu son étiquette
+    ``:latest`` (compose la montre sans dépôt ni étiquette) : sa seule
+    référence exacte est son ID — il se re-marque tel quel, jamais un
+    ``:latest`` deviné qui désignerait l'image NEUVE."""
+    stdout = _images_stdout(
+        api={"ID": "sha256:abc123"},                         # plus d'étiquette
+        frontend={"ID": "sha256:def456", "Repository": "monapp-frontend",
+                  "Tag": "latest"},
+        postgres={"ID": "sha256:3333", "Repository": "postgres",
+                  "Tag": "15-alpine"})
+    fx = helpers.make_app_parc(tmp_path)
+    runner, tx = _app_ready_to_approve(tmp_path, fx, docker=_app_docker(images=stdout))
+    assert tx.job["plan"]["images_expected"]["api"] == "sha256:abc123"
+    manifest = txmod.create_restore_point_app(tx)
+    tags = [c for c, _kw in runner.calls if c[:2] == ["docker", "tag"]]
+    assert tags == [
+        ["docker", "tag", "sha256:abc123", "monapp-api:rollback-4.10.0"],
+        ["docker", "tag", "monapp-frontend", "monapp-frontend:rollback-4.10.0"]]
+    assert manifest["in_service"] == {"api": "sha256:abc123",
+                                      "frontend": "monapp-frontend:latest"}
+
+
+def test_app_restore_point_without_image_in_service_fails_closed(tmp_path):
+    """Aucune image en service pour un service construit (conteneur absent,
+    nom hors convention) : sans elle, le retour arrière n'aurait rien à
+    re-marquer — refus ``restore_point`` AVANT le premier tag et le dump."""
+    stdout = _images_stdout(api=_TAGGED,
+                            postgres={"ID": "sha256:3333", "Repository": "postgres",
+                                      "Tag": "15-alpine"})       # frontend absent
+    fx = helpers.make_app_parc(tmp_path)
+    runner, tx = _app_ready_to_approve(tmp_path, fx, docker=_app_docker(images=stdout))
+    assert tx.job["plan"]["images_expected"].get("frontend") is None
+    with pytest.raises(txmod.TxError) as excinfo:
+        txmod.create_restore_point_app(tx)
+    assert excinfo.value.reason == "restore_point"
+    assert "frontend" in excinfo.value.detail and excinfo.value.remedy
+    assert not [c for c, _kw in runner.calls if c[1] in ("tag", "exec")]
+
+
+def test_app_restore_point_without_db_settings_fails_closed(tmp_path):
+    """Ni utilisateur ni base lisible dans le ``.env`` vivant : jamais un
+    ``pg_dump`` aux arguments vides — refus ``db`` avant toute mutation."""
+    fx = helpers.make_app_parc(tmp_path)
+    _set_env(fx, {"POSTGRES_DB": None})
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    assert tx.job["state"] == "awaiting_approval"
+    with pytest.raises(txmod.TxError) as excinfo:
+        txmod.create_restore_point_app(tx)
+    assert excinfo.value.reason == "db"
+    assert "POSTGRES_DB" in excinfo.value.detail and excinfo.value.remedy
+    assert not [c for c, _kw in runner.calls if c[1] in ("tag", "exec")]
+
+
+def test_app_restore_point_dump_is_private_0600(tmp_path, monkeypatch):
+    """Revue I1 : le dump (données de la base) n'est lisible que par le
+    moteur — 0600, quelle que soit l'umask."""
+    fx = helpers.make_app_parc(tmp_path)
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    old_umask = os.umask(0o022)          # umask standard : le dump naît 0644
+    try:
+        txmod.create_restore_point_app(tx)
+    finally:
+        os.umask(old_umask)
+    dump_path = tx.job_dir / "restore" / "app_db.sql"
+    assert dump_path.is_file()
+    assert os.stat(dump_path).st_mode & 0o777 == 0o600
+
+
+def test_app_restore_point_redacts_pat_on_every_command(tmp_path):
+    """Règle 6 : toute commande git ou docker du point de restauration passe
+    ``secrets=(pat,)`` à l'exécuteur — la lecture du conteneur par labels et
+    les lectures git comprises — et aucun fichier du job ne porte le PAT."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    _set_pat(fx, "ghpXYZ123")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    txmod.create_restore_point_app(tx)
+    commands = [(c, kw) for c, kw in runner.calls if c[0] in ("git", "docker")]
+    assert {c[0] for c, _kw in commands} == {"git", "docker"}
+    assert [c for c, _kw in commands if c[0] == "docker"]      # ordre : ps, tags, dump
+    assert all(kw.get("secrets") == ("ghpXYZ123",) for _c, kw in commands), commands
+    assert all("ghpXYZ123" not in " ".join(c) for c, _kw in commands)
+    for path in sorted(tx.job_dir.rglob("*")):
+        if path.is_file():
+            assert "ghpXYZ123" not in path.read_text(encoding="utf-8",
+                                                     errors="replace"), path
+
+
+def _app_at_switch(tmp_path, fx, **kw):
+    """(exécuteur, transaction) d'une app approuvée dont le point de
+    restauration est posé — prêt pour ``switch_app`` ; les commandes déjà
+    jouées sont purgées."""
+    runner, tx = _app_ready_to_approve(tmp_path, fx, **kw)
+    txmod.create_restore_point_app(tx)
+    runner.calls.clear()
+    return runner, tx
+
+
+def test_app_switch_marks_switch_started_before_first_mutation(tmp_path):
+    """La borne précède la première commande de bascule : à chaque commande
+    docker de ``switch_app``, l'événement ``switch_started`` est au journal et
+    le drapeau est posé ; l'état est ``running``, étape ``switch``."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_at_switch(tmp_path, fx)
+    seen = []
+
+    def note(cmd, kw):
+        if cmd[0] == "docker":
+            job = jrn.read_job(fx.journal_root, tx.job["id"])
+            events = [e["type"] for e in jrn.read_events(fx.journal_root, tx.job["id"])]
+            seen.append((cmd[1], job["switch_started"], "switch_started" in events))
+
+    runner.before_call = note
+    txmod.switch_app(tx)
+    assert [step for step, _flag, _event in seen] == ["image", "image", "compose", "compose"]
+    assert all(flag and event for _step, flag, event in seen), seen
+    assert (tx.job["state"], tx.job["step"]) == ("running", "switch")
+    assert tx.job["switch_started"] is True
+
+
+def test_app_switch_copies_final_env_and_fast_forwards(tmp_path):
+    """Bascule courte d'une app : revérification des images attendues, ``.env``
+    final écrit tel quel dans le vivant (0600, jamais ``sync-env``), dépôt
+    vivant avancé au SHA cible (``merge --ff-only``, reste sur ``main``),
+    ``stop`` de tout le projet puis ``up -d`` sous le projet de l'identité —
+    jamais ``make``."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_at_switch(tmp_path, fx)
+    target = tx.job["plan"]["target_sha"]
+    txmod.switch_app(tx)
+    work_env = (tx.work_dir / "APPS" / "monapp" / ".env").read_bytes()
+    assert (fx.app_dir / ".env").read_bytes() == work_env
+    assert os.stat(fx.app_dir / ".env").st_mode & 0o777 == 0o600
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=fx.app_dir) == "main"
+    assert helpers.app_head(fx) == target
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.11.0"
+    assert _git("status", "--porcelain", cwd=fx.app_dir) == ""
+    compose = [(c, kw) for c, kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert [c for c, _kw in compose] == [
+        ["docker", "compose", "-p", "monapp", "stop"],
+        ["docker", "compose", "-p", "monapp", "up", "-d"]]
+    assert all(kw["cwd"] == fx.app_dir and kw["timeout"] == proc.Budgets().up
+               for _c, kw in compose)
+    inspects = [c[3] for c, _kw in runner.calls if c[:3] == ["docker", "image", "inspect"]]
+    assert inspects == ["monapp-api:latest", "monapp-frontend:latest"]
+    assert [c for c, _kw in runner.calls if c[:2] == ["git", "merge"]] == [
+        ["git", "merge", "--ff-only", target]]
+    assert not [c for c, _kw in runner.calls
+                if c[0] == "make" or "sync-env" in " ".join(c)]
+
+
+def test_app_switch_refuses_diverged_live_app_before_boundary(tmp_path):
+    """Revue I2 : le contrôle d'ancestralité précède la borne — une app
+    vivante qui a divergé de sa source (commit local : la cible n'est pas
+    atteignable en fast-forward) est refusée en raison ``source`` AVANT
+    l'événement ``switch_started`` : ni ``stop`` ni ``up``, le vivant intact —
+    jamais un retour arrière destructeur pour un échec propre."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_at_switch(tmp_path, fx)
+    live_env = (fx.app_dir / ".env").read_bytes()
+    target = tx.job["plan"]["target_sha"]
+    (fx.app_dir / "LOCAL.md").write_text("divergence locale\n", encoding="utf-8")
+    _git("add", "-A", cwd=fx.app_dir)
+    _git("commit", "-m", "commit local divergent", cwd=fx.app_dir)
+    diverged = helpers.app_head(fx)
+    with pytest.raises(txmod.TxError) as excinfo:
+        txmod.switch_app(tx)
+    assert excinfo.value.reason == "source"
+    assert "fast-forward" in excinfo.value.detail and excinfo.value.remedy
+    assert [c for c, _kw in runner.calls if c[:2] == ["git", "merge-base"]] == [
+        ["git", "merge-base", "--is-ancestor", diverged, target]]
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert not [c for c, _kw in runner.calls if c[:2] == ["git", "merge"]]
+    assert "switch_started" not in [e["type"] for e in jrn.read_events(fx.journal_root, tx.job["id"])]
+    assert helpers.app_head(fx) == diverged
+    assert (fx.app_dir / ".env").read_bytes() == live_env
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+def test_app_switch_without_api_port_fails_before_boundary(tmp_path):
+    """Le ``.env`` final ne porte pas d'``API_PORT`` : la porte de santé de
+    l'app ne pourrait pas être sondée (jamais un port deviné). Refus
+    ``identity`` AVANT la borne — plutôt qu'une bascule puis un retour
+    arrière, base comprise, pour rien."""
+    fx = helpers.make_app_parc(tmp_path)
+    _set_env(fx, {"API_PORT": None})
+    runner, tx = _app_at_switch(tmp_path, fx)
+    with pytest.raises(txmod.TxError) as excinfo:
+        txmod.switch_app(tx)
+    assert excinfo.value.reason == "identity"
+    assert "API_PORT" in excinfo.value.detail and excinfo.value.remedy
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert "switch_started" not in [e["type"] for e in jrn.read_events(fx.journal_root, tx.job["id"])]
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+def test_app_check_health_reads_live_api_port(tmp_path):
+    """``check_health_app`` sonde ``health_url()`` — ``/api/health`` sur le
+    port API du ``.env`` vivant — et exige le numéro de version attendu ;
+    ``expected=None`` (VERSION absente de la cible) : porte sur le seul
+    statut."""
+    fx = helpers.make_app_parc(tmp_path)
+    tx = _app_tx(fx, helpers.HybridRunner(), probe=_healthy("4.10.0"))
+    tx.budgets, tx.sleep = proc.Budgets(health=0.3), _instant
+    gate = txmod.check_health_app(tx, expected="4.11.0")
+    assert gate.ok is False
+    assert "4.11.0" in gate.detail and "4.10.0" in gate.detail
+    gate = txmod.check_health_app(tx, expected="4.10.0")
+    assert gate.ok is True and gate.version == "4.10.0"
+    gate = txmod.check_health_app(tx, expected=None)
+    assert gate.ok is True and gate.version == "4.10.0"
+    probed = []
+
+    def probe(url, *, timeout=0.0):
+        probed.append(url)
+        return {"status": "ok", "version": "4.11.0"}
+
+    tx.probe = probe
+    assert txmod.check_health_app(tx, expected="4.11.0").ok is True
+    assert probed and set(probed) == {"http://127.0.0.1:9101/api/health"}
+
+
+def _app_mark(cmd):
+    """Empreinte courte d'une commande docker (marqueurs du brief). Adaptée
+    au minimum : ``docker image inspect`` et ``docker ps`` — lectures de la
+    vraie séquence (revérification des images attendues, conteneur de la base
+    par labels) — ne marquent rien ; la comparaison porte sur l'ordre
+    RELATIF des marqueurs ``tag…`` → ``dump`` → ``stop`` → ``up``."""
+    if cmd[1] == "tag":     return "tag:" + cmd[2].split("/")[-1].split(":")[0]
+    if cmd[1] == "exec":    return "dump" if "pg_dump" in cmd else "psql"
+    if cmd[1] == "compose": return "up" if "up" in cmd else ("stop" if "stop" in cmd else "images")
+    if cmd[1] in ("image", "ps"): return ""
+    return cmd[1]
+
+
+def _app_marks(runner) -> list[str]:
+    """Marqueurs des commandes docker enregistrées, lectures ignorées."""
+    return [mark for mark in (_app_mark(c) for c, _kw in runner.calls if c[0] == "docker") if mark]
+
+
+def test_app_full_success_path_command_order(tmp_path):
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)          # prepare_app déjà joué
+    assert txmod.execute_app(tx) == 0
+    # ordre RELATIF : tags des services construits → dump → stop → up
+    assert _app_marks(runner) == [
+        "tag:monapp-api", "tag:monapp-frontend", "dump", "stop", "up"]
+    # la fixture justifie deux tags : api et frontend sont construits, postgres
+    # n'est jamais re-tagué
+    assert sum(1 for mark in _app_marks(runner) if mark.startswith("tag:")) == 2
+    assert tx.job["state"] == "succeeded"
+    assert tx.job["verdict"] == {"reason": "updated", "from_version": "4.10.0",
+                                 "to_version": "4.11.0",
+                                 "detail": "App monapp mise à jour : 4.10.0 → 4.11.0",
+                                 "remedy": None}
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.11.0"
+    assert not tx.work_dir.exists()                           # espace de travail purgé
+    assert _no_worktree_left(tx, fx.app_dir, fx.socle_dir)    # des DEUX dépôts vivants
+    # le point de restauration du job courant devient « le précédent »
+    assert (tx.job_dir / "restore" / "manifest.json").exists()
+
+
+def test_app_switch_preserves_decisional_values(tmp_path):
+    """Revue 2 : une mise à jour ne réécrit jamais les valeurs décisionnelles
+    du ``.env`` (slug, ports, hôte du Hub, sous-réseau, mots de passe, clés) :
+    le ``.env`` vivant après la bascule est le vivant d'avant, plus les clés
+    nouvelles de l'exemple — rien d'autre."""
+    fx = helpers.make_app_parc(tmp_path)
+    before = env.parse_env((fx.app_dir / ".env").read_text(encoding="utf-8"))
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    assert txmod.execute_app(tx) == 0
+    env_text = (fx.app_dir / ".env").read_text()
+    assert "POSTGRES_PASSWORD=secret" in env_text and "API_PORT=9101" in env_text
+    assert "APP_SLUG=monapp" in env_text
+    assert "NEW_KEY=" in env_text
+    assert env.parse_env(env_text) == {**before, "NEW_KEY": ""}
+    assert os.stat(fx.app_dir / ".env").st_mode & 0o777 == 0o600
+
+
+def _app_tx_of(fx, runner, job_id, *, version="4.11.0"):
+    """Transaction d'un job app EXISTANT, sonde saine à ``version``, porte de
+    santé courte, veille instantanée (reprise d'un job du journal)."""
+    return dataclasses.replace(
+        _app_tx(fx, runner, job_id=job_id), probe=_healthy(version),
+        budgets=proc.Budgets(health=0.5), sleep=_instant)
+
+
+def test_app_restore_point_dump_failure_prevents_switch(tmp_path):
+    """Un ``pg_dump`` en échec : ``failed`` raison ``dump`` AVANT la bascule —
+    pas de ``stop``/``up``, pas d'événement ``switch_started`` —, point de
+    restauration retiré, worktrees retirés et espace de travail purgé ; rien
+    de vivant n'a bougé."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    _docker_failing(runner, lambda cmd: "pg_dump" in cmd)
+    live_head = helpers.app_head(fx)
+    live_env = (fx.app_dir / ".env").read_bytes()
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "dump"
+    assert "app_db" in tx.job["verdict"]["detail"]
+    assert "dump.log" in (tx.job["verdict"]["remedy"] or "")
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert "switch_started" not in [e["type"] for e in jrn.read_events(fx.journal_root, tx.job["id"])]
+    assert not tx.work_dir.exists() and not (tx.job_dir / "restore").exists()
+    assert _no_worktree_left(tx, fx.app_dir, fx.socle_dir)
+    assert helpers.app_head(fx) == live_head and (fx.app_dir / ".env").read_bytes() == live_env
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+def test_app_previous_restore_point_purged_after_success(tmp_path):
+    """Rétention = 1 par SUJET — le slug de l'app, jamais son dossier : après
+    un succès, le point de restauration du job précédent du même sujet est
+    purgé (tags ``:rollback-*`` puis ``restore/``) ; ceux des autres sujets
+    restent, et celui du job courant devient « le précédent »."""
+    fx = helpers.make_app_parc(tmp_path, folder="dossier_app", slug="slug-app")
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    assert tx.job["subject"] == "slug-app"                  # le sujet est le slug
+
+    def prior_point(subject, state):
+        prior = jrn.create_job(fx.journal_root, kind="app", subject=subject,
+                               request={"mode": "update"})
+        jrn.set_state(fx.journal_root, prior["id"], state)
+        restore = jrn.job_dir(fx.journal_root, prior["id"]) / "restore"
+        restore.mkdir(parents=True)
+        jrn.write_json_atomic(restore / "manifest.json", {
+            "project": "dossier_app",
+            "images": [["api", "rollback-4.9.0"], ["frontend", "rollback-4.9.0"]],
+            "db": {"container": "slug-app-postgres", "user": "app_user",
+                   "name": "app_db"},
+            "versions": {"from": "4.9.0", "to": "4.10.0"},
+            "git": {"branch": "main", "sha": "0" * 40}})
+        return restore
+
+    same_subject = prior_point("slug-app", "rolled_back")    # même sujet : purgé
+    folder_name = prior_point("dossier_app", "failed")      # le dossier N'EST PAS le sujet
+    other_slug = prior_point("autre-app", "succeeded")
+    assert txmod.execute_app(tx) == 0
+    assert not same_subject.exists()
+    assert folder_name.exists() and other_slug.exists()
+    assert [c for c, _kw in runner.calls if c[:2] == ["docker", "rmi"]] == [
+        ["docker", "rmi", "dossier_app-api:rollback-4.9.0"],
+        ["docker", "rmi", "dossier_app-frontend:rollback-4.9.0"]]
+    assert (tx.job_dir / "restore" / "manifest.json").exists()
+
+
+def test_app_switch_uses_identity_project(tmp_path):
+    """Revue 1 : dossier ≠ slug — toute commande compose porte le projet
+    compose de l'identité (celui du dossier réel), jamais un projet
+    ``-p <slug>`` fantôme ; les tags de restauration suivent le projet."""
+    fx = helpers.make_app_parc(tmp_path, folder="dossier_app", slug="slug-app")
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    project = tx.identity["compose_project"]
+    assert (project, tx.project) == ("dossier_app", "dossier_app")
+    assert txmod.execute_app(tx) == 0
+    compose = [(c, kw) for c, kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert [c for c, _kw in compose] == [
+        ["docker", "compose", "-p", "dossier_app", "stop"],
+        ["docker", "compose", "-p", "dossier_app", "up", "-d"]]
+    assert all(kw["cwd"] == fx.app_dir for _c, kw in compose)      # le vrai dossier
+    assert not [c for c, _kw in runner.calls
+                if c[0] == "docker" and "slug-app" in " ".join(c)]
+    assert all(c[3].startswith("dossier_app-")
+               for c, _kw in runner.calls if c[:2] == ["docker", "tag"])
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.11.0"
+
+
+def test_app_failure_before_switch_ends_failed_and_cleans_workdir(tmp_path):
+    """Approuvé SANS les valeurs obligatoires : ``TxError("values")`` avant la
+    borne → ``failed`` ; rien de vivant n'a bougé, aucune commande docker,
+    worktrees retirés, espace de travail et ``restore/`` absents."""
+    fx = helpers.make_app_parc(tmp_path)
+    runner, tx = _app_ready_to_approve(tmp_path, fx, **_app_approve("BRAND_NEW"))
+    live_head = helpers.app_head(fx)
+    live_env = (fx.app_dir / ".env").read_bytes()
+    assert tx.job["state"] == "awaiting_approval"
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "values"
+    assert "BRAND_NEW" in tx.job["verdict"]["detail"]
+    assert not [c for c, _kw in runner.calls if c[0] == "docker"]
+    assert helpers.app_head(fx) == live_head and (fx.app_dir / ".env").read_bytes() == live_env
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+    assert not tx.work_dir.exists() and not (tx.job_dir / "restore").exists()
+    assert _no_worktree_left(tx, fx.app_dir, fx.socle_dir)
+
+
+def test_app_execute_waits_for_approval_then_auto_approve_runs_all(tmp_path):
+    """``execute_app`` pilote le job depuis ``queued`` (préparation) ; en
+    ``awaiting_approval`` sans approbation il rend la main (rien ne se
+    poursuit seul) ; ``auto_approve`` suffit à poursuivre jusqu'au verdict."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    identity = helpers.identity_request_of(fx)
+    job = jrn.create_job(fx.journal_root, kind="app", subject=identity["app_slug"],
+                         request={"mode": "update", "identity": identity, "values": {}})
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx_of(fx, runner, job["id"])
+    assert tx.job["state"] == "queued"
+    assert txmod.execute_app(tx) == 1                       # préparé, en attente
+    assert tx.job["state"] == "awaiting_approval"
+    played = len(runner.calls)
+    assert txmod.execute_app(tx) == 1                       # toujours pas approuvé
+    assert len(runner.calls) == played
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "tag"]]
+    jrn.set_state(fx.journal_root, job["id"], "awaiting_approval",
+                  request={**tx.job["request"], "auto_approve": True})
+    tx.job.clear()
+    tx.job.update(jrn.read_job(fx.journal_root, job["id"]))
+    assert txmod.execute_app(tx) == 0
+    assert tx.job["state"] == "succeeded" and tx.job["verdict"]["reason"] == "updated"
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.11.0"
+
+
+def _app_blocked_by_host_step(tmp_path):
+    """(fixture, job-id) d'un job app arrêté en ``blocked_host_step`` avant
+    toute mutation (une unité systemd a changé)."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    step = [{"id": "unit:hubctl-update.service", "detail": "gabarit modifié"}]
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = dataclasses.replace(
+        _app_tx(fx, runner), probe=_healthy("4.11.0"),
+        budgets=proc.Budgets(health=0.5), sleep=_instant)
+    tx.host_check = lambda *a, **k: step
+    txmod.execute_app(tx)
+    assert tx.job["state"] == "blocked_host_step"
+    return fx, tx.job["id"]
+
+
+def test_app_recheck_resumes_without_rebuilding(tmp_path):
+    """« Recontrôler » sur un job bloqué par une étape hôte : la détection
+    rejouée vide ramène le job en ``awaiting_approval`` sans rebuild (le work
+    space et le plan restent valables) ; toujours bloqué, la liste est mise
+    à jour."""
+    fx, job_id = _app_blocked_by_host_step(tmp_path)
+    request = jrn.read_job(fx.journal_root, job_id)["request"]
+
+    def resumed(host_steps):
+        runner = helpers.HybridRunner(script={"docker": _app_docker()})
+        tx = _app_tx_of(fx, runner, job_id)
+        tx.host_check = lambda *a, **k: host_steps
+        return runner, tx
+
+    other = [{"id": "compose:docker-compose", "detail": "compose trop ancien"}]
+    jrn.set_state(fx.journal_root, job_id, "blocked_host_step",
+                  request={**request, "recheck": True})
+    runner, tx = resumed(other)
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "blocked_host_step"
+    assert tx.job["plan"]["host_steps"] == other and tx.job["verdict"]["remedy"] == "sudo ./install.sh"
+    assert not [c for c, _kw in runner.calls if "build" in c]
+    jrn.set_state(fx.journal_root, job_id, "blocked_host_step",
+                  request={**request, "recheck": True})
+    runner, tx = resumed([])
+    assert txmod.execute_app(tx) == 1                       # ni approuvé ni auto-approuvé
+    assert tx.job["state"] == "awaiting_approval"
+    assert tx.job["plan"]["host_steps"] == []
+    assert not [c for c, _kw in runner.calls if "build" in c]
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "tag"]]
+    assert tx.work_dir.exists()                             # le work space reste valable
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+def test_app_resume_reruns_prepare_after_interruption(tmp_path):
+    """Coupure avant la bascule → ``interrupted`` ; la reprise refait la
+    préparation : nouveau plan, nouvelle approbation (l'identité de la
+    requête est conservée)."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    identity = helpers.identity_request_of(fx)
+    job = jrn.create_job(fx.journal_root, kind="app", subject=identity["app_slug"],
+                         request={"mode": "update", "identity": identity, "values": {}})
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = _app_tx_of(fx, runner, job["id"])                 # premier plan : 4.11.0
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "awaiting_approval"
+    old_sha, job_id = tx.job["plan"]["target_sha"], tx.job["id"]
+    # coupure avant la bascule → interrupted ; la cible bouge ; reprise demandée
+    jrn.set_state(fx.journal_root, job_id, "interrupted",
+                  request={**tx.job["request"], "resume": True})
+    new_sha = helpers.publish_app_release(fx, "4.12.0")
+    tx = dataclasses.replace(tx, job=jrn.read_job(fx.journal_root, job_id),
+                             probe=_healthy("4.12.0"))
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "awaiting_approval"          # nouveau plan, nouvelle approbation
+    assert tx.job["plan"]["target_sha"] == new_sha != old_sha
+    assert tx.job["plan"]["to_version"] == "4.12.0"
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "tag"]]
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+def test_app_diverged_live_app_ends_failed_without_mutation(tmp_path):
+    """L'app vivante a divergé de sa source : le job finit ``failed`` raison
+    ``source`` (règle 3), sans aucun ``stop``/``up``, sans événement de
+    bascule — nettoyage complet, le vivant intact."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    (fx.app_dir / "LOCAL.md").write_text("divergence locale\n", encoding="utf-8")
+    _git("add", "-A", cwd=fx.app_dir)
+    _git("commit", "-m", "commit local divergent", cwd=fx.app_dir)
+    diverged, live_env = helpers.app_head(fx), (fx.app_dir / ".env").read_bytes()
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "source"
+    assert "fast-forward" in tx.job["verdict"]["detail"] and tx.job["verdict"]["remedy"]
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert "switch_started" not in [e["type"] for e in jrn.read_events(fx.journal_root, tx.job["id"])]
+    assert not tx.work_dir.exists() and not (tx.job_dir / "restore").exists()
+    assert _no_worktree_left(tx, fx.app_dir, fx.socle_dir)
+    assert helpers.app_head(fx) == diverged and (fx.app_dir / ".env").read_bytes() == live_env
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+def test_app_switch_detached_live_repo_checks_out_target(tmp_path):
+    """Branche détachée entre la préparation et l'approbation : la bascule
+    pose la cible en détaché (``checkout --detach``), jamais de ``merge``."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_at_switch(tmp_path, fx)
+    target = tx.job["plan"]["target_sha"]
+    _git("checkout", "--detach", cwd=fx.app_dir)
+    txmod.switch_app(tx)
+    assert [c for c, _kw in runner.calls if c[:2] == ["git", "checkout"]] == [
+        ["git", "checkout", "--detach", target]]
+    assert not [c for c, _kw in runner.calls if c[:2] == ["git", "merge"]]
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=fx.app_dir) == "HEAD"
+    assert helpers.app_head(fx) == target
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.11.0"
+
+
+def test_app_switch_redacts_pat_on_every_command(tmp_path):
+    """Règle 6 : TOUTE commande git ou docker de la suite approuvée (point de
+    restauration, bascule, purge, libération) passe ``secrets=(pat,)`` ;
+    aucun fichier du job ne porte le PAT."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    _set_pat(fx, "ghpXYZ123")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    assert txmod.execute_app(tx) == 0
+    commands = [(c, kw) for c, kw in runner.calls if c[0] in ("git", "docker")]
+    assert {c[0] for c, _kw in commands} == {"git", "docker"}
+    assert [c[:2] for c, _kw in commands if c[0] == "git"][:2] == [["git", "rev-parse"], ["git", "rev-parse"]]
+    assert all(kw.get("secrets") == ("ghpXYZ123",) for _c, kw in commands), commands
+    assert all("ghpXYZ123" not in " ".join(c) for c, _kw in commands)
+    assert all("ghpXYZ123" not in str(v) for _c, kw in commands
+               for v in (kw.get("env") or {}).values())             # jamais en clair
+    for path in sorted(tx.job_dir.rglob("*")):
+        if path.is_file():
+            assert "ghpXYZ123" not in path.read_text(encoding="utf-8",
+                                                     errors="replace"), path
+
+
+def test_app_health_gate_without_target_version_checks_status_only(tmp_path, monkeypatch):
+    """VERSION absente de l'app cible : la porte de santé contrôle le seul
+    statut (``expected=None``) et le plan le signale par un avertissement."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    app_src = helpers._scratch(fx, "app")
+    _git("rm", "-q", "VERSION", cwd=app_src)
+    _git("commit", "-q", "-m", "release sans VERSION", cwd=app_src)
+    _git("push", "-q", "origin", "main", cwd=app_src)
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    assert tx.job["plan"]["to_version"] is None
+    assert any("VERSION" in warning for warning in tx.job["plan"]["warnings"])
+    seen = []
+    real_gate = proc.health_gate
+
+    def spy(url, *, expected_version=None, **kw):
+        seen.append(expected_version)
+        return real_gate(url, expected_version=expected_version, **kw)
+
+    monkeypatch.setattr(txmod.engine_proc, "health_gate", spy)
+    assert txmod.execute_app(tx) == 0
+    assert seen == [None]
+    assert tx.job["state"] == "succeeded" and tx.job["verdict"]["reason"] == "updated"

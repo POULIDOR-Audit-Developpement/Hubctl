@@ -34,6 +34,15 @@ ref fetché ; sa tête vivante sans pin, sans fetch réseau), ses images
 manquantes sont construites localement (jamais pullées), puis build, images
 en service et étapes hôte précèdent le plan.
 
+La suite d'un job app — ``execute_app`` — reprend le fil du Hub pour une
+cible d'app (livraison 2, tâches 7 et 8) : approbation, point de
+restauration (images EN SERVICE des services construits re-marquées, dump de
+la base PostgreSQL, ``.env`` vivant copié), bascule courte (contrôles AVANT la
+borne, ``.env`` final écrit tel quel, dépôt vivant avancé au SHA cible,
+``stop``/``up -d`` sous le projet compose de l'identité — jamais ``make`` ni
+``sync-env``), porte de santé sur le numéro de version, verdict ; un échec
+après la borne repasse par le retour arrière, base comprise.
+
 Aucun import différé dans les modules du moteur (spéc §7) : la bascule
 remplace les fichiers du parc sous les pieds du job.
 """
@@ -234,6 +243,37 @@ def image_name(project: str, service: str, tag: str = "latest") -> str:
     return f"{project}-{service}:{tag}"
 
 
+def non_postgres_data_warnings(compose_texts: list[str]) -> list[str]:
+    """Avertissements du plan d'app pour les données que le retour arrière ne
+    restaure PAS (livraison 2, ruling T12) : le point de restauration ne
+    couvre que la base PostgreSQL — un service doté d'un bloc ``volumes:``
+    dont l'image n'est pas ``postgres*`` (service construit compris) garde
+    ses données hors de tout dump. Un avertissement par service, dans l'ordre
+    du fichier et sans doublon ; ``[]`` sinon. Le moteur le produit, la CLI
+    l'affiche."""
+    order: list[str] = []
+    images: dict[str, str] = {}
+    with_volumes: set[str] = set()
+    for compose_text in compose_texts:
+        for service, indent, key in _service_lines(compose_text):
+            if indent == 2:
+                if service not in order:
+                    order.append(service)
+                continue
+            if indent != 4:
+                continue
+            name, _sep, value = key.partition(":")
+            if name.strip() == "image":
+                images[service] = value.strip().strip("\"'")
+            elif name.strip() == "volumes":
+                with_volumes.add(service)
+    return [f"retour arrière sans restauration de données pour le service "
+            f"{service}"
+            for service in order
+            if service in with_volumes
+            and not images.get(service, "").startswith("postgres")]
+
+
 def _service_lines(compose_text: str) -> Iterator[tuple[str, int, str]]:
     """Lignes utiles d'un compose, sans YAML : ``(service, indentation,
     clé)``, dans l'ordre du fichier — même lecture que :func:`build_services`
@@ -345,12 +385,13 @@ class AppTx(BaseTx):
             remedy="le docker-compose.yml de l'app doit porter la base dans "
                    "un service `image: postgres…`")
 
-    def db_target(self) -> tuple[str, str, str]:
+    def db_target(self, *, secrets: tuple[str, ...] = ()) -> tuple[str, str, str]:
         """(conteneur, utilisateur, base) de l'app : conteneur résolu par les
         labels compose (:func:`db_container`), ``POSTGRES_USER`` et
-        ``POSTGRES_DB`` du ``.env`` vivant."""
+        ``POSTGRES_DB`` du ``.env`` vivant. ``secrets`` : valeurs rédigées
+        des journaux de la lecture docker (PAT de l'hôte)."""
         values = self.env
-        return (db_container(self),
+        return (db_container(self, secrets=secrets),
                 values.get("POSTGRES_USER") or "",
                 values.get("POSTGRES_DB") or "")
 
@@ -367,17 +408,19 @@ class AppTx(BaseTx):
         return f"http://127.0.0.1:{port}/api/health"
 
 
-def db_container(tx: AppTx) -> str:
+def db_container(tx: AppTx, *, secrets: tuple[str, ...] = ()) -> str:
     """Nom du conteneur PostgreSQL de l'app, résolu par les labels compose
     (projet + service) : le template pose ``container_name:
     ${APP_SLUG}-postgres``, le nom réel ne se déduit donc PAS du projet.
-    ``TxError("db")`` si docker échoue ou si aucun conteneur ne répond."""
+    ``TxError("db")`` si docker échoue ou si aucun conteneur ne répond.
+    ``secrets`` : valeurs rédigées du journal de la commande."""
     result = tx.run(
         ["docker", "ps",
          "--filter", f"label=com.docker.compose.project={tx.project}",
          "--filter", f"label=com.docker.compose.service={tx.pg_service}",
          "--format", "{{.Names}}"],
-        log_path=tx.log("db"), capture=True, timeout=_DOCKER_READ_TIMEOUT)
+        log_path=tx.log("db"), capture=True, timeout=_DOCKER_READ_TIMEOUT,
+        secrets=secrets)
     if result.returncode != 0:
         raise TxError("db", f"docker ps a échoué (code {result.returncode})",
                       remedy="voir logs/db.log dans le dossier du job")
@@ -559,6 +602,13 @@ def _prepare_env(tx: HubTx, target_hub: Path) -> dict:
     return _write_final_env(tx, target_hub, tx.hub_dir / ".env")
 
 
+def _compose_texts(target_dir: Path) -> list[str]:
+    """Textes des composes d'une cible (``docker-compose*.yml``), par nom de
+    fichier — Hub et app, même lecture (variables obligatoires, avertissements)."""
+    return [_read_or_empty(path)
+            for path in sorted(Path(target_dir).glob("docker-compose*.yml"))]
+
+
 def _write_final_env(tx: BaseTx, target_dir: Path, live_env: Path) -> dict:
     """Corps commun de la fusion du ``.env`` (Hub et app) : fusion de
     l'``.env.example`` de la cible (``target_dir``) dans le ``.env`` vivant
@@ -567,9 +617,7 @@ def _write_final_env(tx: BaseTx, target_dir: Path, live_env: Path) -> dict:
     (``job["request"]["values"]``). Écrit le résultat 0600 dans l'espace de
     travail et retourne ``{"added", "removed", "missing_required"}``."""
     example_text = _read_or_empty(target_dir / ".env.example")
-    compose_texts = [_read_or_empty(path)
-                     for path in sorted(target_dir.glob("docker-compose*.yml"))]
-    required = engine_env.required_vars(*compose_texts)
+    required = engine_env.required_vars(*_compose_texts(target_dir))
     merge = engine_env.merge_env(example_text, _read_or_empty(live_env), required)
     values = dict((tx.job.get("request") or {}).get("values") or {})
     final_text = engine_env.apply_values(merge.text, values)
@@ -1001,6 +1049,8 @@ def _app_plan(tx: AppTx, **fields) -> dict:
         "already_up_to_date": True,
         "images_expected": {},
         "project": tx.project,
+        "warnings": [],
+        "build_images": [],
     }
     plan.update(fields)
     return plan
@@ -1072,6 +1122,12 @@ def prepare_app(tx: AppTx) -> dict | None:
                 tx, source_url, target_sha, from_version, pin)
         to_version = engine_git.target_version(run, tx.app_dir, target_sha,
                                                log_path=tx.log("fetch"))
+        warnings: list[str] = []
+        if to_version is None:
+            # sans numéro annoncé, la porte de santé ne contrôlera que le statut
+            warnings.append(
+                "la cible ne publie pas de fichier VERSION : la porte de "
+                "santé ne contrôlera que le statut du service")
 
         _save(tx, "preparing", step="socle")
         socle_sha = _app_socle_sha(tx, run, pin, pat)
@@ -1079,7 +1135,7 @@ def prepare_app(tx: AppTx) -> dict | None:
 
         _save(tx, "preparing", step="workspace")
         tx.work_dir.mkdir(parents=True, exist_ok=True)
-        work_app = tx.work_dir / engine_identity.APPS_DIRNAME / tx.app_dir.name
+        work_app = _work_app_dir(tx)
         work_socle = tx.work_dir / _SOCLE_DIRNAME
         worktree_items = [(tx.app_dir, target_sha, work_app),
                           (tx.socle_dir, socle_sha, work_socle)]
@@ -1096,8 +1152,10 @@ def prepare_app(tx: AppTx) -> dict | None:
 
         _save(tx, "preparing", step="images")
         # « la bascule ne build pas » est une garantie vérifiée (spéc §7) :
-        # les tags qu'attendra le ``up -d`` vivant doivent exister localement.
-        _verify_images(tx, _app_build_images(tx, work_app), secrets=secrets)
+        # les tags qu'attendra le ``up -d`` vivant doivent exister localement —
+        # ils sont figés dans le plan, la bascule les revérifie.
+        build_images = _app_build_images(tx, work_app)
+        _verify_images(tx, build_images, secrets=secrets)
         # images réellement en service dans le projet (lues depuis le compose
         # cible) : ce sont celles que le point de restauration marquera —
         # après le build, les anciennes ont perdu leur étiquette ``:latest``.
@@ -1119,7 +1177,11 @@ def prepare_app(tx: AppTx) -> dict | None:
             tx, from_version=from_version, to_version=to_version,
             target_sha=target_sha, source_url=source_url, env=env_info,
             socle=socle_info, host_steps=found_steps,
-            already_up_to_date=False, images_expected=images_expected)
+            already_up_to_date=False, images_expected=images_expected,
+            build_images=build_images,
+            # données que le retour arrière ne restaure pas (ruling T12) et
+            # cible sans numéro de version
+            warnings=warnings + non_postgres_data_warnings(_compose_texts(work_app)))
         if found_steps:
             # arrêt avant toute mutation du vivant ; le build a déjà eu lieu
             # (ordre du plan) : la reprise après « recontrôler » n'en relance aucun
@@ -1175,9 +1237,9 @@ def _git_env() -> dict[str, str]:
     return {**os.environ, **engine_git.GIT_ENV}
 
 
-def _pat_secrets(tx: HubTx) -> tuple[str, ...]:
+def _pat_secrets(tx: BaseTx) -> tuple[str, ...]:
     """Le PAT, s'il existe, en secrets de rédaction pour ``tx.run`` — jamais
-    en argv, jamais dans un journal."""
+    en argv, jamais dans un journal (Hub et app : même fichier hôte)."""
     pat = engine_git.load_source_config(tx.state_root).pat
     return (pat,) if pat else ()
 
@@ -1235,18 +1297,16 @@ def _worktree_items(tx: HubTx) -> list[tuple[Path, str, Path]]:
     return items
 
 
-def approve(tx: HubTx, values: dict[str, str]) -> None:
-    """Écrit les valeurs d'approbation dans le ``.env`` de l'espace de
-    travail et recalcule ``plan.env.missing_required``. Une variable
-    obligatoire encore vide → ``TxError("values")`` : jamais un démarrage
-    qui échoue (spéc §7-2)."""
+def _apply_approval(tx: BaseTx, target_dir: Path,
+                    values: dict[str, str]) -> None:
+    """Corps commun de l'approbation (Hub et app) : écrit les valeurs dans le
+    ``.env`` de l'espace de travail (``target_dir``) et recalcule
+    ``plan.env.missing_required``. Une variable obligatoire encore vide →
+    ``TxError("values")`` : jamais un démarrage qui échoue (spéc §7-2)."""
     plan = dict(tx.job.get("plan") or {})
-    target_hub = _target_hub_dir(tx, tx.log("approve"))
-    env_path = target_hub / ".env"
+    env_path = target_dir / ".env"
     final_text = engine_env.apply_values(_read_or_empty(env_path), dict(values))
-    compose_texts = [_read_or_empty(path)
-                     for path in sorted(target_hub.glob("docker-compose*.yml"))]
-    required = engine_env.required_vars(*compose_texts)
+    required = engine_env.required_vars(*_compose_texts(target_dir))
     missing = sorted(key for key in required
                      if not engine_env.parse_env(final_text).get(key, "").strip())
     if missing:
@@ -1260,6 +1320,14 @@ def approve(tx: HubTx, values: dict[str, str]) -> None:
     plan["env"] = env_info
     tx.job["plan"] = plan
     _write_plan(tx, plan)
+
+
+def approve(tx: HubTx, values: dict[str, str]) -> None:
+    """Écrit les valeurs d'approbation dans le ``.env`` de l'espace de
+    travail et recalcule ``plan.env.missing_required``. Une variable
+    obligatoire encore vide → ``TxError("values")`` : jamais un démarrage
+    qui échoue (spéc §7-2)."""
+    _apply_approval(tx, _target_hub_dir(tx, tx.log("approve")), values)
 
 
 def create_restore_point(tx: HubTx) -> dict:
@@ -1365,6 +1433,38 @@ def _reattach_submodules(tx: HubTx, git_info: dict, log_path: Path,
                           f"(code {result.returncode})")
 
 
+def _ancestor_code(tx: BaseTx, repo: Path, ref: str, target_sha: str, *,
+                   log: Path, secrets: tuple[str, ...]) -> int | None:
+    """Code de retour de ``git merge-base --is-ancestor <ref> <cible>`` dans
+    un dépôt vivant (Hub et app) : 0 quand ``ref`` — sa tête — est un ancêtre
+    de la cible, autre chose sinon (le ``merge --ff-only`` de la bascule est
+    alors impossible). Contrôle AVANT la borne de bascule (revue I2)."""
+    result = tx.run(["git", "merge-base", "--is-ancestor", ref, target_sha],
+                    cwd=repo, log_path=log, env=_git_env(),
+                    timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+    return result.returncode
+
+
+def _advance_repo(tx: BaseTx, repo: Path, target_sha: str, *, branch: str | None,
+                  log: Path, secrets: tuple[str, ...], subject: str) -> None:
+    """Fait avancer un dépôt vivant au SHA figé — plus de pull réseau pendant
+    la bascule (Hub et app, même règle) : ``merge --ff-only`` sur une branche
+    attachée, ``checkout --detach`` sinon. ``TxError("switch")`` sinon ;
+    ``subject`` nomme le dépôt dans le détail."""
+    if branch:
+        result = tx.run(["git", "merge", "--ff-only", target_sha],
+                        cwd=repo, log_path=log, env=_git_env(),
+                        timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+    else:
+        result = tx.run(["git", "checkout", "--detach", target_sha],
+                        cwd=repo, log_path=log, env=_git_env(),
+                        timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("switch",
+                      f"{subject} n'a pas pu avancer au SHA cible "
+                      f"(code {result.returncode})")
+
+
 def switch(tx: HubTx) -> None:
     """Bascule courte (spéc §7-4) : revérification des images attendues et
     contrôle d'ancestralité AVANT la borne (revue I2 : un échec propre —
@@ -1388,15 +1488,13 @@ def switch(tx: HubTx) -> None:
         ref = branch or (_read_manifest(tx) or {}).get("git", {}).get(
             "meta_sha") or "HEAD"
         # ``merge --ff-only`` suppose le méta vivant ancêtre de la cible
-        result = tx.run(["git", "merge-base", "--is-ancestor",
-                         str(ref), str(target_sha)],
-                        cwd=tx.meta_dir, log_path=log, env=_git_env(),
-                        timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
-        if result.returncode != 0:
+        code = _ancestor_code(tx, tx.meta_dir, str(ref), str(target_sha),
+                              log=log, secrets=secrets)
+        if code != 0:
             raise TxError("switch",
                           "la cible n'est pas atteignable en fast-forward "
                           "depuis le méta vivant (merge-base --is-ancestor "
-                          f"en échec, code {result.returncode})",
+                          f"en échec, code {code})",
                           remedy="le méta vivant a divergé de la source : "
                                  "constater l'état local puis relancer la "
                                  "mise à jour")
@@ -1410,18 +1508,9 @@ def switch(tx: HubTx) -> None:
     _copy_atomic(_target_hub_dir(tx, log) / ".env", env_live)
     os.chmod(env_live, 0o600)
     # le méta vivant avance au SHA figé — plus de pull réseau pendant la bascule
-    if branch:
-        result = tx.run(["git", "merge", "--ff-only", str(target_sha)],
-                        cwd=tx.meta_dir, log_path=log, env=_git_env(),
-                        timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
-    else:
-        result = tx.run(["git", "checkout", "--detach", str(target_sha)],
-                        cwd=tx.meta_dir, log_path=log, env=_git_env(),
-                        timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
-    if result.returncode != 0:
-        raise TxError("switch",
-                      f"le méta vivant n'a pas pu avancer au SHA cible "
-                      f"(code {result.returncode})")
+    if target_sha:
+        _advance_repo(tx, tx.meta_dir, str(target_sha), branch=branch, log=log,
+                      secrets=secrets, subject="le méta vivant")
     result = tx.run(["git", "submodule", "update", "--init", "--recursive"],
                     cwd=tx.meta_dir, log_path=log, env=_git_env(),
                     timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
@@ -1665,6 +1754,20 @@ def purge_previous_restore_points(journal_root: Path, subject: str,
     return purged
 
 
+def _purge_previous(tx: BaseTx, subject: str, *,
+                    run: Callable[..., engine_proc.CmdResult],
+                    worktree_items: list[tuple[Path, str, Path]]) -> None:
+    """Fin de job réussie, commune au Hub et aux apps : purge des points de
+    restauration ANTÉRIEURS du même sujet — le nouveau devient « le
+    précédent » (rétention = 1, spéc §13) —, libération des worktrees et
+    suppression du dossier de travail."""
+    purge_previous_restore_points(tx.journal_root, subject, str(tx.job["id"]),
+                                  run=run, log_path=tx.log("purge"))
+    engine_git.release_worktrees(run, worktree_items,
+                                 log_path=tx.log("workspace"))
+    shutil.rmtree(tx.work_dir, ignore_errors=True)
+
+
 def succeed(tx: HubTx, reason: str) -> None:
     """Verdict positif : état ``succeeded`` (verdict complet), purge des
     points de restauration ANTÉRIEURS — le nouveau devient « le précédent »
@@ -1678,15 +1781,11 @@ def succeed(tx: HubTx, reason: str) -> None:
     _save(tx, "succeeded",
           verdict=_verdict(reason, detail, from_version=from_version,
                            to_version=to_version, remedy=None))
-    purge_previous_restore_points(tx.journal_root, str(tx.job.get("subject")),
-                                  str(tx.job["id"]), run=tx.run,
-                                  log_path=tx.log("purge"))
-    engine_git.release_worktrees(tx.run, _worktree_items(tx),
-                                 log_path=tx.log("workspace"))
-    shutil.rmtree(tx.work_dir, ignore_errors=True)
+    _purge_previous(tx, str(tx.job.get("subject")), run=tx.run,
+                    worktree_items=_worktree_items(tx))
 
 
-def _switch_began(tx: HubTx) -> bool:
+def _switch_began(tx: BaseTx) -> bool:
     """Vrai si l'événement ``switch_started`` est au journal : la borne de
     reprise (les commandes de bascule ont pu toucher le vivant)."""
     return any(event.get("type") == "switch_started"
@@ -1748,17 +1847,21 @@ def _run_approved(tx: HubTx) -> int:
     return 0
 
 
-def execute(tx: HubTx) -> int:
-    """Pilote le job selon son état, en boucle jusqu'à un état qui ne se
-    poursuit pas seul. Retourne 0 si ``succeeded``, 3 si ``rolled_back``,
-    1 sinon."""
+def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
+           run_approved: Callable[..., int],
+           rollback: Callable[..., None]) -> int:
+    """Machine à états d'un job, commune au Hub et aux apps : pilote le job
+    selon son état, en boucle jusqu'à un état qui ne se poursuit pas seul.
+    ``prepare`` (depuis ``queued`` ou une reprise), ``run_approved`` (job
+    approuvé) et ``rollback`` (retour arrière repris) sont ceux du kind.
+    Retourne 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon."""
     while True:
         state = str(tx.job.get("state") or "")
         if state == "queued":
             prepare(tx)
             continue
         if state == "awaiting_approval":
-            return _run_approved(tx)
+            return run_approved(tx)
         if state == "blocked_host_step":
             request = dict(tx.job.get("request") or {})
             if not request.get("recheck"):
@@ -1801,6 +1904,14 @@ def execute(tx: HubTx) -> int:
         return 1
 
 
+def execute(tx: HubTx) -> int:
+    """Pilote le job selon son état, en boucle jusqu'à un état qui ne se
+    poursuit pas seul. Retourne 0 si ``succeeded``, 3 si ``rolled_back``,
+    1 sinon."""
+    return _drive(tx, prepare=prepare, run_approved=_run_approved,
+                  rollback=rollback)
+
+
 def decide_recovery(job: dict, events: list[dict]) -> str | None:
     """Décision de reprise pour un job d'un état actif dont l'exécutant
     n'est plus vivant (spéc §8) : bascule attestée dans le journal (événement
@@ -1815,3 +1926,342 @@ def decide_recovery(job: dict, events: list[dict]) -> str | None:
                                       for event in events):
         return "rollback"
     return "interrupted"
+
+
+# ── Transaction d'app, du verdict à la bascule (livraison 2, tâches 7 et 8) ──
+#
+# Même modèle que le Hub — approbation, point de restauration, bascule courte,
+# porte de santé, verdict, retour arrière — pour une cible d'app : le dossier
+# réel de l'app (jamais un clone parasite), le projet compose de l'identité
+# (jamais un ``-p <slug>`` fantôme), la base lue sur les labels. Les deux
+# marqueurs de bascule gardent leur sens : le DRAPEAU ``switch_started`` est
+# posé dès le point de restauration (poser des tags docker est déjà une
+# mutation) ; l'ÉVÉNEMENT ``switch_started`` reste la borne — avant lui un
+# échec termine en ``failed`` (rien de vivant modifié), après lui en retour
+# arrière.
+
+
+def _work_app_dir(tx: AppTx) -> Path:
+    """L'app de l'espace de travail : ``work/<job-id>/APPS/<dossier>``, la
+    forme du parc — le dossier réel, jamais le slug."""
+    return tx.work_dir / engine_identity.APPS_DIRNAME / tx.app_dir.name
+
+
+def _app_worktree_items(tx: AppTx) -> list[tuple[Path, str, Path]]:
+    """Worktrees du job app (l'app et le socle du work space), pour leur
+    libération en fin de job ; ``[]`` sans cible ni espace de travail."""
+    target_sha = (tx.job.get("plan") or {}).get("target_sha")
+    if not target_sha or not tx.work_dir.exists():
+        return []
+    return [(tx.app_dir, str(target_sha), _work_app_dir(tx)),
+            (tx.socle_dir, "", tx.work_dir / _SOCLE_DIRNAME)]
+
+
+def approve_app(tx: AppTx, values: dict[str, str]) -> None:
+    """Écrit les valeurs d'approbation dans le ``.env`` de l'espace de travail
+    et recalcule ``plan.env.missing_required`` — mêmes règles que
+    :func:`approve` (``TxError("values")`` sur une variable obligatoire
+    encore vide : jamais un démarrage qui échoue)."""
+    _apply_approval(tx, _work_app_dir(tx), values)
+
+
+def _image_without_tag(image: str) -> str:
+    """Référence à re-marquer pour le retour arrière : le nom d'une image sans
+    son étiquette (``repo:tag`` → ``repo``) ; un ID d'image (``sha256:…``,
+    l'ancienne image que le build vient de détaguer) est déjà sans étiquette
+    et se taggue tel quel — jamais un ``:latest`` deviné, qui désignerait
+    l'image NEUVE."""
+    if image.startswith("sha256:"):
+        return image
+    head, sep, tail = image.rpartition(":")
+    return head if sep and "/" not in tail else image
+
+
+def create_restore_point_app(tx: AppTx) -> dict:
+    """Pose le point de restauration d'une app (rétention = 1, spéc §13) :
+    chaque service CONSTRUIT a son image en service re-marquée
+    ``<projet>-<service>:rollback-<version courante>`` (postgres jamais : son
+    conteneur n'est pas reconstruit par la bascule), ``pg_dump`` de la base
+    vers ``restore/<base>.sql`` (sortie brute, budget ``dump``, la base reste
+    debout), ``.env`` vivant copié en ``restore/env.bak``, manifeste écrit en
+    dernier. Un ``pg_dump`` en échec → ``TxError("dump")`` : pas de bascule
+    sans point de restauration complet.
+
+    Les lectures et les garde-fous passent AVANT le premier tag (conteneur
+    de la base, image en service de chaque service construit, ``.env`` vivant,
+    état git) : un point de restauration incomplet n'est jamais commencé."""
+    plan = dict(tx.job.get("plan") or {})
+    tag = f"rollback-{plan.get('from_version')}"
+    # le drapeau est posé ici : les tags docker sont déjà une mutation ;
+    # l'événement ``switch_started`` (posé par ``switch_app``) reste la borne.
+    _save(tx, "running", step="restore_point", switch_started=True)
+    log = tx.log("restore_point")
+    secrets = _pat_secrets(tx)
+    # toutes les commandes du job rédigent le PAT, y compris celles que
+    # lancent ``engine_git`` (règle 6)
+    run = _with_secrets(tx.run, secrets)
+    restore = tx.job_dir / "restore"
+    restore.mkdir(parents=True, exist_ok=True)
+    project = tx.project
+    container, user, db = tx.db_target(secrets=secrets)
+    if not user or not db:
+        raise TxError(
+            "db",
+            f"POSTGRES_USER ou POSTGRES_DB absent du .env de {tx.app_dir} : "
+            "la base à sauvegarder est inconnue",
+            remedy="renseigner POSTGRES_USER et POSTGRES_DB dans le .env de "
+                   "l'app, puis relancer la mise à jour")
+    built = build_services(_read_or_empty(_work_app_dir(tx) / _APP_COMPOSE))
+    in_service = dict(plan.get("images_expected") or {})
+    missing = [service for service in built if not in_service.get(service)]
+    if missing:
+        raise TxError(
+            "restore_point",
+            "aucune image en service pour le ou les services construits : "
+            + ", ".join(missing),
+            remedy=f"vérifier que l'app est démarrée (docker compose -p "
+                   f"{project} ps), puis relancer la mise à jour — sans "
+                   "l'image en service, le retour arrière n'aurait rien à "
+                   "restaurer")
+    env_live = tx.app_dir / ".env"
+    if not env_live.is_file():
+        raise TxError("restore_point", ".env vivant introuvable")
+    pg_service = tx.pg_service
+    branch = engine_git.current_branch(run, tx.app_dir, log_path=log)
+    sha = engine_git.head_sha(run, tx.app_dir, log_path=log)
+    # à partir d'ici le point de restauration se pose (tags, dump, copie)
+    images: list[list[str]] = []
+    for service in built:
+        source = _image_without_tag(in_service[service])
+        result = tx.run(["docker", "tag", source, f"{project}-{service}:{tag}"],
+                        log_path=log, timeout=_IMAGE_INSPECT_TIMEOUT,
+                        secrets=secrets)
+        if result.returncode != 0:
+            raise TxError("restore_point",
+                          f"tag de restauration impossible pour {source} "
+                          f"(code {result.returncode})")
+        images.append([service, tag])
+    dump_path = restore / f"{db}.sql"
+    result = tx.run(["docker", "exec", container, "pg_dump", "-U", user, db],
+                    log_path=tx.log("dump"), stdout_path=dump_path,
+                    timeout=tx.budgets.dump, secrets=secrets)
+    if result.returncode != 0 or result.timed_out:
+        raise TxError("dump",
+                      f"pg_dump de la base {db} a échoué (code {result.returncode})",
+                      remedy="voir logs/dump.log dans le dossier du job — "
+                             "pas de bascule sans point de restauration complet")
+    if dump_path.exists():          # créé par run() (stdout_path) ; absent
+        os.chmod(dump_path, 0o600)  # seulement dans les faux des tests (revue I1)
+    env_bak = restore / "env.bak"
+    _copy_atomic(env_live, env_bak)
+    os.chmod(env_bak, 0o600)
+    manifest = {
+        "project": project,
+        "images": images,
+        "in_service": {service: in_service[service] for service, _tag in images},
+        "db": {"container": container, "user": user, "name": db,
+               "service": pg_service},
+        "services": [service for service, _tag in images],
+        "versions": {"from": plan.get("from_version"), "to": plan.get("to_version")},
+        "git": {"branch": branch, "sha": sha},
+    }
+    manifest_path = restore / "manifest.json"
+    engine_journal.write_json_atomic(manifest_path, manifest)
+    _save(tx, "running", step="restore_point", restore_point=str(manifest_path))
+    return manifest
+
+
+def switch_app(tx: AppTx) -> None:
+    """Bascule courte d'une app (spéc §7-4) : contrôles AVANT la borne (revue
+    I2) — la porte de santé du ``.env`` final doit être sondable, et l'app
+    vivante doit être ancêtre de la cible (``TxError("source")`` : le job
+    finit ``failed``, rien de vivant modifié) —, puis la borne — état
+    ``running``, étape ``switch``, événement ``switch_started`` —,
+    revérification des images que le ``up -d`` vivant attendra
+    (``TxError("image_missing")``, qui suit le chemin du retour arrière : la
+    bascule est annoncée), ``.env`` final écrit tel quel dans le vivant
+    (0600, jamais ``sync-env``), dépôt vivant avancé au SHA figé
+    (``merge --ff-only`` sur une branche, ``checkout --detach`` sinon — même
+    règle que le Hub), arrêt de TOUT le projet compose (postgres compris) puis
+    ``up -d`` depuis des images déjà construites — jamais ``make``."""
+    plan = dict(tx.job.get("plan") or {})
+    target_sha = plan.get("target_sha")
+    log = tx.log("switch")
+    secrets = _pat_secrets(tx)
+    run = _with_secrets(tx.run, secrets)
+    branch = engine_git.current_branch(run, tx.app_dir, log_path=log)
+    # Revérifications AVANT la borne : rien de vivant n'est encore modifié —
+    # un échec propre ici termine en ``failed`` (nettoyage).
+    final_env = engine_env.parse_env(_read_or_empty(_work_app_dir(tx) / ".env"))
+    if not final_env.get("API_PORT", "").strip():
+        raise TxError(
+            "identity",
+            "API_PORT absent du .env final de l'app : sa porte de santé ne "
+            "pourrait pas être sondée après la bascule",
+            remedy="renseigner API_PORT dans le .env de l'app, puis relancer "
+                   "la mise à jour")
+    if target_sha:
+        # la tête VIVANTE de l'app (son SHA, attachée ou détachée) doit être
+        # ancêtre de la cible : ``merge --ff-only`` ne peut rien faire d'autre
+        try:
+            live_sha = engine_git.head_sha(run, tx.app_dir, log_path=log)
+        except engine_git.SourceError as error:
+            raise TxError(
+                "source", f"la tête de l'app vivante est illisible : {error}",
+                remedy="vérifier le dépôt de l'app, puis relancer la mise à jour"
+            ) from error
+        code = _ancestor_code(tx, tx.app_dir, live_sha, str(target_sha),
+                              log=log, secrets=secrets)
+        if code != 0:
+            raise TxError(
+                "source",
+                "l'app vivante a divergé de sa source : la cible n'est pas "
+                "atteignable en fast-forward (merge-base --is-ancestor en "
+                f"échec, code {code})",
+                remedy="constatez les commits locaux du clone de l'app puis "
+                       "alignez-le sur sa source avant de relancer la mise à "
+                       "jour")
+    # la borne : à partir d'ici, les commandes de bascule touchent le vivant
+    _save(tx, "running", step="switch", switch_started=True)
+    engine_journal.append_event(tx.journal_root, str(tx.job["id"]),
+                                "switch_started", step="switch")
+    _verify_images(tx, plan.get("build_images") or [], secrets=secrets)
+    # le .env final, calculé une fois à la préparation, écrit tel quel —
+    # copie ATOMIQUE : un ENOSPC ici ne vide jamais le .env vivant (revue C)
+    env_live = tx.app_dir / ".env"
+    _copy_atomic(_work_app_dir(tx) / ".env", env_live)
+    os.chmod(env_live, 0o600)
+    # le dépôt vivant avance au SHA figé — plus de pull réseau pendant la bascule
+    if target_sha:
+        _advance_repo(tx, tx.app_dir, str(target_sha), branch=branch, log=log,
+                      secrets=secrets, subject="l'app vivante")
+    # arrêt de tout le projet (postgres compris), puis remontée depuis les
+    # images déjà construites — le compose est celui du vivant, à la cible
+    result = tx.run(["docker", "compose", "-p", tx.project, "stop"],
+                    cwd=tx.app_dir, log_path=tx.log("stop"),
+                    timeout=tx.budgets.up, secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("switch",
+                      f"docker compose -p {tx.project} stop a échoué "
+                      f"(code {result.returncode})",
+                      remedy="voir logs/stop.log dans le dossier du job")
+    result = tx.run(["docker", "compose", "-p", tx.project, "up", "-d"],
+                    cwd=tx.app_dir, log_path=tx.log("up"),
+                    timeout=tx.budgets.up, secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("switch",
+                      f"docker compose -p {tx.project} up -d a échoué "
+                      f"(code {result.returncode})",
+                      remedy="voir logs/up.log dans le dossier du job")
+
+
+def check_health_app(tx: AppTx, *, expected: str | None) -> engine_proc.HealthResult:
+    """Porte de santé de l'app (spéc §7-5) : ``/api/health`` sur le port API
+    du ``.env`` vivant (``health_url()``), status sain et numéro de version
+    attendu, plafond ``budgets.health`` — défauts de la livraison 1. Version
+    attendue inconnue (``None`` : VERSION absente de la cible, ou de
+    l'origine) : porte sur le seul statut."""
+    return engine_proc.health_gate(
+        tx.health_url(),
+        expected_version=str(expected) if expected else None,
+        max_wait=tx.budgets.health, probe=tx.probe, sleep=tx.sleep)
+
+
+def succeed_app(tx: AppTx, reason: str) -> None:
+    """Verdict positif d'un job app : état ``succeeded`` (verdict complet),
+    purge des points de restauration ANTÉRIEURS du même sujet — le slug de
+    l'app ; le nouveau devient « le précédent » (rétention = 1, spéc §13) —,
+    libération des worktrees des deux dépôts vivants et suppression du
+    dossier de travail."""
+    plan = dict(tx.job.get("plan") or {})
+    from_version = plan.get("from_version")
+    to_version = plan.get("to_version") or "version inconnue"
+    subject = tx.job.get("subject")
+    if reason == "dry_run":
+        detail = "simulation : aucun changement appliqué"
+    elif from_version:
+        detail = f"App {subject} mise à jour : {from_version} → {to_version}"
+    else:
+        detail = f"App {subject} installée : {to_version}"
+    _save(tx, "succeeded",
+          verdict=_verdict(reason, detail, from_version=from_version,
+                           to_version=plan.get("to_version"), remedy=None))
+    secrets = _pat_secrets(tx)
+    _purge_previous(tx, str(tx.job.get("subject")),
+                    run=_with_secrets(tx.run, secrets),
+                    worktree_items=_app_worktree_items(tx))
+
+
+def _fail_before_switch_app(tx: AppTx, plan: dict, error: TxError) -> None:
+    """Échec avant la bascule : rien de vivant n'a été modifié — ``failed``
+    avec la catégorie de l'erreur, worktrees retirés des deux dépôts vivants,
+    espace de travail purgé et ``restore/`` retiré."""
+    _fail(tx, error, from_version=plan.get("from_version"),
+          to_version=plan.get("to_version"))
+    secrets = _pat_secrets(tx)
+    engine_git.release_worktrees(_with_secrets(tx.run, secrets),
+                                 _app_worktree_items(tx),
+                                 log_path=tx.log("workspace"))
+    shutil.rmtree(tx.work_dir, ignore_errors=True)
+    shutil.rmtree(tx.job_dir / "restore", ignore_errors=True)
+
+
+def _after_switch_failure_app(tx: AppTx, cause: str) -> int:
+    """Échec après la borne de bascule (événement ``switch_started``) ou
+    porte de santé non passée : retour arrière automatique (tâche 8).
+    Retourne 3 si l'app est bien revenue, 1 sinon."""
+    rollback_app(tx, cause=cause)
+    return 3 if str(tx.job.get("state")) == "rolled_back" else 1
+
+
+def _run_approved_app(tx: AppTx) -> int:
+    """La suite d'un job approuvé : approbation des valeurs → point de
+    restauration → bascule → porte de santé sur la version cible → succès.
+    Une ``TxError`` avant la borne de bascule termine en ``failed``
+    (nettoyage complet) ; après, en retour arrière (tâche 8). Filet (revue
+    C) : toute exception non-``TxError`` APRÈS la borne — l'app vivante est
+    dans un état inconnu — déclenche aussi le retour arrière, jamais un
+    ``failed`` terminal ; avant la borne, rien de vivant n'a été modifié :
+    elle remonte (le moteur la convertit en ``failed``)."""
+    request = dict(tx.job.get("request") or {})
+    if not (request.get("approved") or request.get("auto_approve")):
+        return 1                       # attend l'approbation : ne se poursuit pas seul
+    plan = dict(tx.job.get("plan") or {})
+    try:
+        approve_app(tx, dict(request.get("values") or {}))
+        create_restore_point_app(tx)
+        switch_app(tx)
+        health = check_health_app(tx, expected=plan.get("to_version"))
+    except TxError as error:
+        if _switch_began(tx):
+            return _after_switch_failure_app(tx, error.detail or error.reason)
+        _fail_before_switch_app(tx, plan, error)
+        return 1
+    except Exception as error:  # filet revue C : verdict explicite, jamais un crash muet
+        if _switch_began(tx):
+            return _after_switch_failure_app(tx, str(error))
+        raise                       # avant la borne : ``failed`` reste possible
+    if not health.ok:
+        return _after_switch_failure_app(
+            tx, f"porte de santé non passée : {health.detail}")
+    succeed_app(tx, "updated")
+    return 0
+
+
+def _rollback_app(tx: AppTx, *, cause: str) -> None:
+    """Adaptateur de la machine à états au retour arrière d'une app : le nom
+    :func:`rollback_app` n'est résolu qu'au retour arrière lui-même."""
+    rollback_app(tx, cause=cause)
+
+
+def execute_app(tx: AppTx) -> int:
+    """Pilote un job app selon son état, en boucle jusqu'à un état qui ne se
+    poursuit pas seul (même machine à états que le Hub) :
+    ``queued`` → :func:`prepare_app` ; ``awaiting_approval`` approuvé →
+    approbation, point de restauration, bascule, porte de santé, verdict ;
+    ``blocked_host_step`` + « recontrôler » → nouvelle passe d'étapes hôte,
+    vide → ``awaiting_approval`` sans rebuild ; ``interrupted`` + reprise →
+    nouvelle préparation ; ``rolling_back`` → retour arrière (tâche 8).
+    Retourne 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon."""
+    return _drive(tx, prepare=prepare_app, run_approved=_run_approved_app,
+                  rollback=_rollback_app)
