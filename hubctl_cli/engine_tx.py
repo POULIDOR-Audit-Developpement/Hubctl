@@ -1964,15 +1964,18 @@ def _reset_approval_if_target_moved(tx: BaseTx, approved_plan: dict) -> None:
     : l'admin a approuvé un plan, pas un autre (spéc §7-2 — « la
     confirmation de l'admin qui lance la suite »). Appelée APRÈS la nouvelle
     préparation d'un job repris (``interrupted`` + ``resume``) avec le plan
-    qui était approuvé : si le job est en ``awaiting_approval`` sur une
-    cible différente et que sa demande porte encore ``approved``, le drapeau
-    revient à faux — persisté, le job attend une nouvelle confirmation — et
-    l'événement ``approval_reset`` journalise l'ancienne et la nouvelle
-    cible. ``auto_approve`` n'est pas retiré : consentement explicite à
-    exécuter sans confirmation. Cible inchangée, ou préparation finie
-    autrement qu'en attente (``failed``, ``blocked_host_step``, déjà à
-    jour) : rien ne bouge."""
-    if str(tx.job.get("state") or "") != "awaiting_approval":
+    qui était approuvé : si la préparation propose un plan dont la cible
+    diffère — état ``awaiting_approval`` ou ``blocked_host_step`` — et que
+    la demande porte encore ``approved``, le drapeau revient à faux
+    (persisté, l'état ne change pas) et l'événement ``approval_reset``
+    journalise l'ancienne et la nouvelle cible. Derrière une étape hôte,
+    l'approbation est donc déjà retirée quand « recontrôler » (détection
+    vide) ramène le job en ``awaiting_approval`` : il attend un clic au lieu
+    de s'exécuter. ``auto_approve`` n'est pas retiré : consentement explicite
+    à exécuter sans confirmation. Cible inchangée, ou préparation finie sans
+    plan à approuver (``failed``, déjà à jour) : rien ne bouge."""
+    state = str(tx.job.get("state") or "")
+    if state not in ("awaiting_approval", "blocked_host_step"):
         return
     plan = dict(tx.job.get("plan") or {})
     target_sha = plan.get("target_sha")
@@ -1982,12 +1985,25 @@ def _reset_approval_if_target_moved(tx: BaseTx, approved_plan: dict) -> None:
     if not request.get("approved"):
         return
     request["approved"] = False
-    _save(tx, "awaiting_approval", request=request)
+    _save(tx, state, request=request)
     engine_journal.append_event(
         tx.journal_root, str(tx.job["id"]), "approval_reset",
         previous_target_sha=approved_plan.get("target_sha"),
         previous_version=approved_plan.get("to_version"),
         target_sha=target_sha, version=plan.get("to_version"))
+
+
+def _consume_flag(tx: BaseTx, flag: str) -> None:
+    """Consomme un drapeau de reprise de la demande — ``resume`` ou
+    ``recheck``, posé par un clic de l'admin : remis à faux et persisté, l'état
+    inchangé, AVANT que le job ne poursuive. Un clic n'autorise QU'UNE
+    reprise : un job coupé de nouveau attend un nouveau clic au lieu de
+    repartir seul à chaque balayage du démon (fetch et build relancés), un
+    job toujours bloqué ne repasse pas seul le contrôle d'étapes hôte. Un
+    nouveau clic (``POST /jobs/<id>/resume`` ou ``/recheck``) le repose."""
+    request = dict(tx.job.get("request") or {})
+    request[flag] = False
+    _save(tx, str(tx.job.get("state") or ""), request=request)
 
 
 def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
@@ -1999,7 +2015,9 @@ def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
     approuvé) et ``rollback`` (retour arrière repris) sont ceux du kind.
     Une reprise (``interrupted`` + ``resume``) refait la préparation — la
     cible a pu changer : l'approbation alors ne vaut plus
-    (:func:`_reset_approval_if_target_moved`).
+    (:func:`_reset_approval_if_target_moved`). Les drapeaux ``resume`` et
+    ``recheck`` sont consommés UNE seule fois (:func:`_consume_flag`) : posés
+    par un clic, ils sont persistés à faux avant que le job ne poursuive.
     Retourne 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon."""
     while True:
         state = str(tx.job.get("state") or "")
@@ -2012,6 +2030,7 @@ def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
             request = dict(tx.job.get("request") or {})
             if not request.get("recheck"):
                 return 1               # attend le « recontrôler » de l'admin
+            _consume_flag(tx, "recheck")   # un clic n'autorise qu'UN contrôle
             plan = dict(tx.job.get("plan") or {})
             found = list(tx.host_check(tx.run, tx.parc_root,
                                        log_path=tx.log("host_steps"),
@@ -2038,6 +2057,7 @@ def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
             request = dict(tx.job.get("request") or {})
             if not request.get("resume"):
                 return 1               # attend la reprise d'un clic
+            _consume_flag(tx, "resume")    # un clic n'autorise qu'UNE reprise
             approved_plan = dict(tx.job.get("plan") or {})
             prepare(tx)                # cible éventuellement changée : nouveau plan
             _reset_approval_if_target_moved(tx, approved_plan)
