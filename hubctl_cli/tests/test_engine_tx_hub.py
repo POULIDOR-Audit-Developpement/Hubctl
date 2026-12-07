@@ -18,6 +18,7 @@ Les helpers de ce fichier (``_tx``, ``_ready_to_approve``, ``_unhealthy``,
 tâches 9 à 11.
 """
 import dataclasses
+import errno
 import json
 import os
 import subprocess
@@ -497,6 +498,54 @@ def test_health_timeout_rolls_back_with_db_restore(tmp_path):
     assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
     values = env.parse_env((fx.hub_dir / ".env").read_text(encoding="utf-8"))
     assert values == env.parse_env(helpers.DEFAULT_LIVE_ENV)         # .env restauré
+
+
+def test_enospc_at_switch_env_copy_rolls_back_not_failed(tmp_path, monkeypatch):
+    """Revue C : une exception non-TxError survenue APRÈS la borne de
+    bascule — ici ``OSError(ENOSPC)`` au moment de la copie du ``.env``
+    final vers le vivant — déclenche le retour arrière (état
+    ``rolled_back``), JAMAIS un ``failed`` terminal ; le ``.env`` vivant
+    reste intact."""
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    real_copyfile = txmod.shutil.copyfile
+    copies = {"n": 0}
+
+    def enospc_at_switch(src, dst, **kw):
+        copies["n"] += 1
+        if copies["n"] == 2:  # copie n°2 : le .env final → vivant (bascule)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copyfile(src, dst)
+
+    monkeypatch.setattr(txmod.shutil, "copyfile", enospc_at_switch)
+    assert txmod.execute(tx) == 3
+    assert tx.job["state"] == "rolled_back"        # retour arrière tenté
+    assert tx.job["state"] != "failed"             # jamais terminal ``failed``
+    assert (fx.hub_dir / ".env").read_text(encoding="utf-8") \
+        == helpers.DEFAULT_LIVE_ENV                # .env vivant intact
+
+
+def test_switch_env_copy_never_truncates_live_env(tmp_path, monkeypatch):
+    """Revue C : la copie du ``.env`` est atomique — un ENOSPC pendant la
+    bascule (la copie tronque sa destination avant d'échouer, comme le vrai
+    ``copyfile``) ne laisse JAMAIS le ``.env`` vivant tronqué : le retour
+    arrière remet le contenu d'origine et le job finit ``rolled_back``."""
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    real_copyfile = txmod.shutil.copyfile
+    copies = {"n": 0}
+
+    def enospc_truncating(src, dst, **kw):
+        copies["n"] += 1
+        if copies["n"] == 2:  # copie n°2 : le .env final → vivant (bascule)
+            Path(dst).write_text("", encoding="utf-8")   # tronque sa cible
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copyfile(src, dst)
+
+    monkeypatch.setattr(txmod.shutil, "copyfile", enospc_truncating)
+    assert txmod.execute(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    # le .env vivant n'est jamais laissé tronqué : contenu d'origine
+    assert (fx.hub_dir / ".env").read_text(encoding="utf-8") \
+        == helpers.DEFAULT_LIVE_ENV
 
 
 def test_rollback_failure_keeps_restore_point_and_ends_rollback_failed(tmp_path):

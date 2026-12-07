@@ -140,6 +140,23 @@ def _read_or_empty(path: Path) -> str:
         return ""
 
 
+def _copy_atomic(src: Path, dst: Path) -> None:
+    """Copie atomique d'un ``.env`` (temporaire dans le même dossier +
+    ``os.replace``, à la manière de ``write_json_atomic``) : un ENOSPC ou
+    toute erreur pendant la copie laisse la destination INTACTE — jamais un
+    ``.env`` vivant tronqué, le Hub reste pilotable (revue C). Le mode du
+    source est reporté sur le temporaire avant le remplacement."""
+    dst = Path(dst)
+    tmp = dst.with_name(dst.name + ".tmp")
+    try:
+        shutil.copyfile(src, tmp)
+        shutil.copymode(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
 def _live_version(tx: HubTx) -> str | None:
     return _read_or_empty(tx.hub_dir / "VERSION").strip() or None
 
@@ -601,7 +618,7 @@ def create_restore_point(tx: HubTx) -> dict:
     if not env_live.is_file():
         raise TxError("restore_point", ".env vivant introuvable")
     env_bak = restore / "env.bak"
-    shutil.copyfile(env_live, env_bak)
+    _copy_atomic(env_live, env_bak)
     os.chmod(env_bak, 0o600)
     git_info: dict = {"meta_branch": None, "meta_sha": None,
                       "submodules": {}, "submodules_branch": {}}
@@ -675,9 +692,10 @@ def switch(tx: HubTx) -> None:
     log = tx.log("switch")
     secrets = _pat_secrets(tx)
     _verify_images(tx, plan.get("images_expected") or [])
-    # le .env final, calculé une fois à la préparation, écrit tel quel
+    # le .env final, calculé une fois à la préparation, écrit tel quel —
+    # copie ATOMIQUE : un ENOSPC ici ne vide jamais le .env vivant (revue C)
     env_live = tx.hub_dir / ".env"
-    shutil.copyfile(_target_hub_dir(tx, log) / ".env", env_live)
+    _copy_atomic(_target_hub_dir(tx, log) / ".env", env_live)
     os.chmod(env_live, 0o600)
     # le méta vivant avance au SHA figé — plus de pull réseau pendant la bascule
     branch = engine_git.current_branch(tx.run, tx.meta_dir, log_path=log)
@@ -826,12 +844,13 @@ def _rollback_mechanics(tx: HubTx, manifest: dict) -> None:
         raise TxError("rollback",
                       f"le replay du dump a échoué (code {result.returncode}) — "
                       "la base n'est pas en état")
-    # .env restauré depuis la copie du point de restauration
+    # .env restauré depuis la copie du point de restauration (atomique,
+    # revue C : jamais un .env vivant vidé par une copie en échec)
     env_bak = tx.job_dir / "restore" / "env.bak"
     if not env_bak.is_file():
         raise TxError("rollback", "env.bak absent du point de restauration")
     env_live = tx.hub_dir / ".env"
-    shutil.copyfile(env_bak, env_live)
+    _copy_atomic(env_bak, env_live)
     os.chmod(env_live, 0o600)
     # méta vivant remis à son état d'origine
     git_info = dict(manifest.get("git") or {})
@@ -983,7 +1002,11 @@ def _run_approved(tx: HubTx) -> int:
     """La suite d'un job approuvé : approbation des valeurs → point de
     restauration → bascule → porte de santé → succès. Une ``TxError`` avant
     la borne de bascule termine en ``failed`` (nettoyage complet) ; après,
-    en retour arrière (tâche 10)."""
+    en retour arrière (tâche 10). Filet (revue C) : toute exception
+    non-``TxError`` APRÈS la borne — le vivant est dans un état inconnu —
+    déclenche aussi le retour arrière, jamais un ``failed`` terminal ;
+    avant la borne, rien de vivant n'a été modifié : elle remonte (le
+    moteur la convertit en ``failed``)."""
     request = dict(tx.job.get("request") or {})
     if not (request.get("approved") or request.get("auto_approve")):
         return 1                       # attend l'approbation : ne se poursuit pas seul
@@ -992,12 +1015,16 @@ def _run_approved(tx: HubTx) -> int:
         approve(tx, dict(request.get("values") or {}))
         create_restore_point(tx)
         switch(tx)
+        health = check_health(tx, expected=str(plan.get("to_version") or ""))
     except TxError as error:
         if _switch_began(tx):
             return _after_switch_failure(tx, error.detail or error.reason)
         _fail_before_switch(tx, plan, error)
         return 1
-    health = check_health(tx, expected=str(plan.get("to_version") or ""))
+    except Exception as error:  # filet revue C : verdict explicite, jamais un crash muet
+        if _switch_began(tx):
+            return _after_switch_failure(tx, str(error))
+        raise                       # avant la borne : ``failed`` reste possible
     if not health.ok:
         return _after_switch_failure(
             tx, f"porte de santé non passée : {health.detail}")
