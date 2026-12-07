@@ -1041,10 +1041,32 @@ def test_repair_second_cycle_accepted_while_first_worker_finishes_its_log(
         assert code == 200 and state.get("cycle_state") == "success"
 
 
+def _join_repair_worker(timeout: float = 30.0) -> None:
+    """Attend, délai borné, que le worker de réparation du démon ait fini
+    les cycles qu'un test lui a soumis (échec explicite sinon).
+
+    Les cycles tournent sur le worker unique ``update_serve._EXECUTOR`` —
+    un thread qui ne meurt jamais de lui-même : il attend du travail. On ne
+    le rejoint donc pas par ``Thread.join`` (qui attendrait sa mort), mais
+    par une sentinelle soumise DERRIÈRE les cycles déjà en file : elle ne
+    passe qu'une fois le worker revenu de ``_run_repair_job``. Sans cette
+    attente, les threads relâchés par un ``finally`` débordaient sur le
+    fichier de tests suivant et croisaient son mock global de
+    ``subprocess.Popen`` (faux échecs de ``test_utils`` et ``test_actions``
+    en suite complète)."""
+    try:
+        update_serve._EXECUTOR.submit(lambda: None).result(timeout=timeout)
+    except TimeoutError as error:
+        raise AssertionError(
+            f"le worker de réparation n'a pas fini ses cycles en {timeout:.0f} s") \
+            from error
+
+
 def test_repair_guard_is_per_state_dir(tmp_path, monkeypatch):
     """Un cycle engagé sur un dossier d'état n'occupe pas les autres (deux
     serveurs dans un même processus — cas des suites de tests ; en production
-    il n'y a qu'un dossier)."""
+    il n'y a qu'un dossier). Les threads des deux cycles sont ATTENDUS avant
+    de rendre la main : aucun ne déborde sur le test suivant."""
     blocked = threading.Event()
     release = threading.Event()
     real_run = repair_engine.run_repair
@@ -1066,3 +1088,7 @@ def test_repair_guard_is_per_state_dir(tmp_path, monkeypatch):
         assert code == 202, payload
     finally:
         release.set()
+        # les threads du cycle sont ATTENDUS (délai borné) avant de rendre la
+        # main : relâchés sans attendre, ils débordaient sur le fichier de
+        # tests suivant et croisaient son mock global de ``subprocess.Popen``
+        _join_repair_worker()
