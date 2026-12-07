@@ -45,26 +45,29 @@ Shape (contrat) :
   retard : le retard reste MESURÉ dans ``commits_behind``, mais ne se
   traduit plus en faux « à mettre à jour » permanent (retour VM 26/11).
 
-Job (contrat, spec §5.2) :
-- l'état du job ne vit QUE dans ``update_state.json`` (écriture JSON
-  atomique ``.tmp`` + ``os.replace``) : le verdict du dernier job
-  survit aux redémarrages du service comme du Hub ;
-  :func:`read_job_state` ne lève JAMAIS — fichier absent ou JSON
-  corrompu → ``{"state": "idle"}`` ;
-- le job exécute exactement ``<parc>/hubctl update hub`` (``--dry-run``
-  si demandé), subprocess cwd=parc_root, stdout+stderr → log horodaté,
-  timeout ``_JOB_TIMEOUT`` (3600 s) — zéro duplication de la logique
-  CLI : pré-checks et rollback viennent du point d'entrée réel ;
-- ``_JOB_RUNNING`` (bool mémoire sous ``_JOB_LOCK``, worker unique
-  ``_EXECUTOR`` — recette atelier_serve vault/backup) sert UNIQUEMENT
-  au refus concurrent immédiat : :func:`start_update` →
-  ``(202, {"job": {"state": "running", "started_at", "log_path"}})``
-  ou ``(409, {"detail": "update deja en cours", "job": <état disque>})``
-  sans soumettre de second processus ;
-- état final ``{"state": "success"|"failed", "started_at",
-  "finished_at", "exit_code", "log_path", "tail"}`` — ``tail`` = les
-  ``_TAIL_LINES`` (50) dernières lignes du log ; timeout ou log
-  inouvrable → ``failed`` avec ``exit_code`` ``None``.
+File de jobs du moteur (tâche 13, spec §6/§8 — détail dans engine_journal
+et engine_tx) :
+- l'état des jobs vit SUR DISQUE, dans ``~/.config/hubctl/journal/<id>/``
+  (``job.json`` atomique + ``events.jsonl`` append-only) — la source de
+  vérité survit aux redémarrages du service comme du Hub ; le démon ne
+  pilote JAMAIS l'état d'un job : chaque job tourne dans un
+  SOUS-PROCESSUS neuf (``<parc>/hubctl engine run <id>``, lancé par
+  ``engine_spawn``, retour sans timeout global — les budgets vivent dans
+  le job) qui écrit son verdict au journal ;
+- :func:`create_job` (POST /jobs) : file série globale — 409 tant qu'un
+  exécutant vit, demandes d'attente dépassées du même sujet annulées ;
+- :func:`recover_jobs` : reprise après coupure au démarrage et à chaque
+  balayage (60 s) — bascule attestée → retour arrière, sinon
+  ``interrupted`` ; attentes expirées (24 h) → ``cancelled`` ;
+- :func:`start_workers` : balayage + ouvrier unique (le plus ancien job
+  exécutable, lancé puis attendu, jamais de timeout global).
+
+Interface legacy (tâche 14) : POST /update/run et GET /update/job
+gardent forme et codes pour HUB_base — :func:`legacy_run` crée un job
+auto-approuvé (``(202, {"job": ...})`` ou ``(409, {"detail": "update
+deja en cours", ...})``), :func:`legacy_job_view` traduit le dernier job
+``hub`` du journal en ``success``/``failed``/``running``/``idle`` avec
+``started_at``/``finished_at``/``exit_code``/``log_path``/``tail``.
 
 Serveur HTTP (contrat, spec §4.1) :
 - mêmes mécaniques que ``atelier_serve`` (ThreadingHTTPServer stdlib,
@@ -121,19 +124,6 @@ _STATUS_TTL: float = 60.0
 _STATUS_CACHE: dict | None = None
 _STATUS_TS: float = 0.0
 
-# Timeout (s) du subprocess ``hubctl update hub`` : un update parc complet
-# (pull + build + up-prod + rollback) reste largement sous une heure ; au
-# délai dépassé le subprocess est tué et l'état passe ``failed`` (spec §5.2).
-_JOB_TIMEOUT: float = 3600.0
-
-# Garde d'obsolescence (revue finale D2) : un état ``running`` vieux de plus
-# de ``_JOB_TIMEOUT + 300`` s ne peut plus être un vrai job (le subprocess
-# serait déjà mort de timeout depuis 5 min) — c'est le service hôte qui a
-# été tué pendant le job (restart/OOM/reboot), laissant l'état bloqué.
-# :func:`read_job_state` transforme alors l'état en ``failed`` : le front
-# (bouton de mise à jour) ne reste pas désactivé indéfiniment.
-_JOB_STALE_AFTER: float = _JOB_TIMEOUT + 300.0
-
 # Dernières lignes du log embarquées dans l'état final : le front affiche
 # le verdict sans re-télécharger tout le log (spec §5.2).
 _TAIL_LINES: int = 50
@@ -167,12 +157,13 @@ RUNNABLE_STATES = frozenset(
     {"queued", "awaiting_approval", "blocked_host_step", "interrupted",
      "rolling_back"})
 
-# Recette atelier_serve (vault/backup) : worker UNIQUE + verrou. Le bool
-# mémoire sert uniquement au refus 409 concurrent du cycle repair — la
-# source de vérité de l'état est le fichier sur disque.
+# Recette atelier_serve (vault/backup) : worker UNIQUE + verrou du CYCLE
+# REPAIR (les jobs de mise à jour relèvent de la file du moteur, tâche 13).
+# Le bool mémoire sert uniquement au refus 409 concurrent du cycle repair
+# — la source de vérité de l'état est le fichier sur disque.
 _EXECUTOR = ThreadPoolExecutor(max_workers=1)
-_JOB_LOCK = threading.Lock()
-_JOB_RUNNING: bool = False
+_REPAIR_LOCK = threading.Lock()
+_REPAIR_RUNNING: bool = False
 
 
 def _read_version(repo: Path, ref: str = "HEAD") -> str | None:
@@ -370,7 +361,11 @@ def collect_update_status(parc_root: Path, *, force: bool = False) -> dict:
     return status
 
 
-# ── Job de mise à jour (état persistant + exécution, spec §5.2) ─────────────
+# ── Interface legacy (adaptateurs du moteur, tâche 14) ──────────────────────
+# ``update_state.json`` n'est plus écrit : l'état des jobs vit dans le
+# journal du moteur (``~/.config/hubctl/journal/<id>/``). La lecture et
+# les routes /update/* traduisent le dernier job ``hub`` du journal dans
+# la forme historique — forme et codes inchangés pour HUB_base.
 
 
 def _now_iso() -> str:
@@ -391,59 +386,20 @@ def _write_state(state_file: Path, payload: dict) -> None:
     os.replace(tmp, state_file)
 
 
-def _parse_started_at(raw) -> datetime | None:
-    """ISO8601 → datetime aware (tz locale assumée si absente). Toute
-    valeur absente/illisible → ``None`` : la garde d'obsolescence de
-    :func:`read_job_state` est alors désactivée (comportement lecture
-    pure inchangé) — parse tolérant, jamais d'exception."""
-    try:
-        dt = datetime.fromisoformat(str(raw))
-    except (TypeError, ValueError):
-        return None
-    return dt.astimezone() if dt.tzinfo is None else dt
-
-
 def read_job_state(state_file: Path) -> dict:
-    """Contenu courant/dernier de ``update_state.json`` (contrat
-    GET /update/job, proxifié tel quel par le Hub).
+    """Contenu brut de ``update_state.json`` (lecture legacy, consommée
+    par ``repair_engine`` pour sa détection passive).
 
-    Source de vérité = le fichier, jamais la mémoire : un service
-    « redémarré » relit le verdict du dernier job (spec §4.1). Jamais
-    d'exception : fichier absent ou JSON corrompu/illisible →
-    ``{"state": "idle"}`` — le front affiche alors un état neutre.
-
-    Garde d'obsolescence (revue finale D2) : un état ``running`` dont
-    ``started_at`` date de plus de ``_JOB_STALE_AFTER`` ne peut plus être
-    un job vivant (service hôte tué pendant le job) → l'état est
-    transformé en ``{"state": "failed", ...mêmes champs..., "exit_code":
-    None, "detail": "job obsolet (service hote redemarre pendant le job ?)"}``
-    ET réécrit sur disque (écriture atomique ``_write_state``) pour que la
-    correction persiste — choix documenté du contrat : tous les lecteurs
-    (poll front, proxy Hub, payload 409) voient ensuite ``failed`` au
-    lieu d'un ``running`` fantôme. Échec d'écriture (OSError, ex. état
-    en lecture seule) → la transformation est quand même retournée
-    (lecture pure en secours). ``started_at`` illisible → aucun
-    traitement : comportement lecture pure inchangé.
-    """
+    La garde d'obsolescence de l'ancien cycle est RETIRÉE (tâche 14) :
+    la reprise du moteur (``recover_jobs``, démarrage + balayage 60 s)
+    remplace le déchiffrement d'un ``running`` fantôme — plus aucun
+    ``running`` n'est écrit dans ce fichier. Jamais d'exception :
+    fichier absent ou JSON corrompu → ``{"state": "idle"}``."""
     try:
         data = json.loads(Path(state_file).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {"state": "idle"}
-    if not isinstance(data, dict):
-        return {"state": "idle"}
-    if data.get("state") == "running":
-        started = _parse_started_at(data.get("started_at"))
-        if started is not None:
-            age = (datetime.now().astimezone() - started).total_seconds()
-            if age > _JOB_STALE_AFTER:
-                data = {**data, "state": "failed", "exit_code": None,
-                        "detail": "job obsolet (service hote redemarre "
-                                  "pendant le job ?)"}
-                try:
-                    _write_state(state_file, data)
-                except OSError:
-                    pass  # lecture pure en secours : transformation retournée
-    return data
+    return data if isinstance(data, dict) else {"state": "idle"}
 
 
 def _log_tail(log_path: Path, lines: int = _TAIL_LINES) -> list[str]:
@@ -457,90 +413,88 @@ def _log_tail(log_path: Path, lines: int = _TAIL_LINES) -> list[str]:
     return raw.splitlines()[-lines:]
 
 
-def _run_update_job(parc_root: Path, state_file: Path, log_path: Path,
-                    dry_run: bool) -> None:
-    """Thread worker (:func:`start_update`) : exécute le point d'entrée
-    CLI réel ``<parc>/hubctl update hub`` (``--dry-run`` inséré AVANT le
-    subcommand — option globale du parser) et finalise l'état sur disque.
-
-    stdout+stderr confondus → ``log_path``, cwd=parc_root, timeout
-    ``_JOB_TIMEOUT``. ``exit_code`` 0 → ``success``, sinon ``failed`` ;
-    timeout (subprocess tué) ou log/exec impossible (OSError) →
-    ``failed`` avec ``exit_code`` ``None``. Toute sortie de job — même
-    en erreur — relâche ``_JOB_RUNNING`` : le refus 409 ne survit jamais
-    au worker (pas de 409 fantôme après un crash).
-    """
-    global _JOB_RUNNING
-    # --dry-run est une option GLOBALE du parser (hubctl_cli/__main__.py,
-    # build_parser) : elle doit PRÉCÉDER le subcommand « update », sinon
-    # argparse répond « unrecognized arguments » (SystemExit 2) — cf. test
-    # test_dry_run_global_option_contract (revue finale D1).
-    cmd = [str(Path(parc_root) / "hubctl")]
-    if dry_run:
-        cmd.append("--dry-run")
-    cmd += ["update", "hub"]
-    try:
-        exit_code: int | None
-        try:
-            with Path(log_path).open("w", encoding="utf-8") as log:
-                try:
-                    proc = subprocess.run(cmd, stdout=log,
-                                          stderr=subprocess.STDOUT,
-                                          cwd=parc_root, timeout=_JOB_TIMEOUT)
-                    exit_code = proc.returncode
-                except subprocess.TimeoutExpired:
-                    exit_code = None
-        except OSError:
-            exit_code = None
-        # started_at du state ``running`` conservé (état final = même job) ;
-        # absent (fichier effacé en cours de route) → horodatage de secours.
-        previous = read_job_state(state_file)
-        _write_state(state_file, {
-            "state": "success" if exit_code == 0 else "failed",
-            "started_at": previous.get("started_at") or _now_iso(),
-            "finished_at": _now_iso(),
-            "exit_code": exit_code,
-            "log_path": str(log_path),
-            "tail": _log_tail(log_path),
-        })
-    finally:
-        with _JOB_LOCK:
-            _JOB_RUNNING = False
+# États du moteur vus ``running`` par l'interface legacy : en file, en
+# préparation, en course ou en retour arrière — une mise à jour est
+# « en cours » tant que le job n'est pas terminal.
+_LEGACY_RUNNING_STATES = frozenset(
+    {"queued", "preparing", "running", "rolling_back"})
 
 
-def start_update(*, parc_root: Path, state_file: Path, log_dir: Path,
-                 dry_run: bool = False) -> tuple[int, dict]:
-    """POST /update/run → ``(code, payload)`` (contrat Task 3, spec §5.2).
+def _last_hub_job(journal_root: Path) -> dict | None:
+    """Le dernier job ``hub`` du journal (le plus récent d'abord) — les
+    jobs d'autres ``kind`` (livraisons suivantes) sont ignorés."""
+    for job in engine_journal.list_jobs(Path(journal_root), limit=200):
+        if job.get("kind") == "hub":
+            return job
+    return None
 
-    Job en cours (``_JOB_RUNNING``, recette atelier vault/backup) →
-    ``(409, {"detail": "update deja en cours", "job": <état disque>})``
-    sans toucher au worker. Sinon : état ``running`` écrit SUR DISQUE
-    avant tout, log horodaté créé dans ``log_dir`` (créé si absent), job
-    soumis au worker unique, retour immédiat ``(202, {"job": {...}})`` —
-    l'appelant HTTP n'attend jamais la fin du subprocess (suivi par
-    GET /update/job). Un échec d'amorçage (log_dir inexistant et non
-    créable…) relâche le flag et remonte : pas de 409 permanent.
-    """
-    global _JOB_RUNNING
-    with _JOB_LOCK:
-        if _JOB_RUNNING:
-            return 409, {"detail": "update deja en cours",
-                         "job": read_job_state(state_file)}
-        _JOB_RUNNING = True
-    try:
-        log_dir = Path(log_dir)
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / f"update-{datetime.now():%Y%m%d-%H%M%S}.log"
-        job = {"state": "running", "started_at": _now_iso(),
-               "log_path": str(log_path)}
-        _write_state(state_file, job)
-    except Exception:
-        with _JOB_LOCK:
-            _JOB_RUNNING = False
-        raise
-    _EXECUTOR.submit(_run_update_job, Path(parc_root), Path(state_file),
-                     log_path, dry_run)
-    return 202, {"job": job}
+
+def legacy_job_view(journal_root: Path) -> dict:
+    """Traduction du dernier job ``hub`` du journal dans la forme legacy
+    (contrat GET /update/job, spec §5.2) :
+    ``{"state": "idle"|"running"|"success"|"failed", "started_at",
+    "finished_at", "exit_code", "log_path", "tail"}``.
+
+    ``queued``/``preparing``/``running``/``rolling_back`` → ``running`` ;
+    ``succeeded`` → ``success`` (``exit_code`` 0) ; tout autre état —
+    y compris ``blocked_host_step``, ``interrupted``, ``awaiting_approval``,
+    ``rolled_back`` — → ``failed`` (``exit_code`` 1) avec dans ``tail``
+    la cause et la consigne (l'admin sait quoi faire sans ouvrir le job).
+    Aucun job → ``{"state": "idle"}``. ``started_at``/``finished_at``
+    viennent de ``created_at``/``updated_at`` du job ; ``log_path`` pointe
+    le journal de l'étape courante (à défaut ``runner.log``)."""
+    root = Path(journal_root)
+    job = _last_hub_job(root)
+    if job is None:
+        return {"state": "idle"}
+    state = str(job.get("state") or "")
+    step = str(job.get("step") or "") or "runner"
+    log_path = (engine_journal.job_dir(root, str(job.get("id"))) / "logs"
+                / f"{step}.log")
+    verdict = job.get("verdict") or {}
+    tail = _log_tail(log_path)
+    if state == "succeeded":
+        legacy_state, exit_code = "success", 0
+    elif state in _LEGACY_RUNNING_STATES:
+        legacy_state, exit_code = "running", None
+    else:
+        legacy_state, exit_code = "failed", 1
+        cause = verdict.get("detail") or job.get("error") or state
+        remedy = (engine_host.HOST_STEP_REMEDY if state == "blocked_host_step"
+                  else verdict.get("remedy"))
+        tail = tail + [f"cause : {cause}"]
+        if remedy:
+            tail = tail + [f"remède : {remedy}"]
+    return {"state": legacy_state, "started_at": job.get("created_at"),
+            "finished_at": job.get("updated_at"), "exit_code": exit_code,
+            "log_path": str(log_path), "tail": tail}
+
+
+def legacy_run(journal_root: Path, *,
+               dry_run: bool = False) -> tuple[int, dict]:
+    """POST /update/run → ``(code, payload)`` — adaptateur du moteur
+    (tâche 14), forme et codes INCHANGÉS pour HUB_base.
+
+    Crée un job ``hub`` AUTO-APPROUVÉ (``auto_approve=True`` — le
+    ``confirm()`` du navigateur tient lieu d'approbation, limite assumée
+    de cette livraison) que l'ouvrier du démon lance dans un
+    sous-processus neuf. ``(202, {"job": legacy_job_view(...)})`` ; tant
+    qu'un job ``hub`` n'est PAS terminal — en file, en course, en attente
+    d'un clic — ``(409, {"detail": "update deja en cours", "job":
+    legacy_job_view(...)})`` sans rien soumettre. L'appelant HTTP
+    n'attend jamais la course (suivi par GET /update/job)."""
+    root = Path(journal_root)
+    last = _last_hub_job(root)
+    if last is not None and not engine_journal.is_terminal(
+            str(last.get("state") or "")):
+        return (409, {"detail": "update deja en cours",
+                      "job": legacy_job_view(root)})
+    code, _payload = create_job(root, kind="hub", subject="hub",
+                                dry_run=dry_run, auto_approve=True)
+    if code != 202:  # un exécutant vient de surgir entre-temps (ouvrier)
+        return (409, {"detail": "update deja en cours",
+                      "job": legacy_job_view(root)})
+    return 202, {"job": legacy_job_view(root)}
 
 
 # ── File de jobs du moteur (tâche 13, spec §6 et §8) ────────────────────────
@@ -890,9 +844,9 @@ def _run_repair_job(parc_root: Path, repair_state_dir: Path,
     continue de refléter SON cycle.
     stdout+stderr du cycle → ``log_path`` (en-tête + verdict posés par le
     worker). Toute sortie de job — même en erreur — relâche
-    ``_JOB_RUNNING`` : pas de 409 fantôme après un crash.
+    ``_REPAIR_RUNNING`` : pas de 409 fantôme après un crash.
     """
-    global _JOB_RUNNING
+    global _REPAIR_RUNNING
     engine = _repair_engine()
     try:
         try:
@@ -915,12 +869,11 @@ def _run_repair_job(parc_root: Path, repair_state_dir: Path,
             pass  # log inexorable : l'état écrit par le moteur reste la
                   # source de vérité (le cycle a tourné avant toute écriture)
     finally:
-        with _JOB_LOCK:
-            _JOB_RUNNING = False
+        with _REPAIR_LOCK:
+            _REPAIR_RUNNING = False
 
 
 def start_repair(*, parc_root: Path, repair_state_dir: Path,
-                 update_state_file: Path,
                  log_dir: Path,
                  journal_root: Path | None = None) -> tuple[int, dict]:
     """POST /repair/run → ``(code, payload)`` (plan Task 4, spec
@@ -928,16 +881,13 @@ def start_repair(*, parc_root: Path, repair_state_dir: Path,
 
     Refus ``(409, {...})`` SANS soumettre de second cycle :
     - un job du MOTEUR avec exécutant vivant (``journal_root``, file de
-      jobs du moteur — tâche 13) : un cycle n'est JAMAIS parallèle à un
-      job de mise à jour ;
-    - job update legacy en cours (``update_state.json`` ``running`` frais
-      — la garde d'obsolescence vit dans :func:`read_job_state`, ou le
-      flag du worker) ;
+      jobs du moteur — tâche 13/14) : un cycle n'est JAMAIS parallèle à
+      une mise à jour ;
     - cycle repair déjà en cours (``cycle_state`` ``running`` frais —
       garde d'obsolescence dans ``read_repair_state``) : ex. le one-shot
       du timer est en train de tourner ;
-    - worker occupé sans état disque explicite (fenêtre de course) :
-      refus générique.
+    - worker repair occupé sans état disque explicite (fenêtre de
+      course) : refus générique.
 
     Sinon : job soumis au worker unique ``_EXECUTOR`` (le lock fichier du
     moteur reste l'arbitre inter-processus), retour immédiat
@@ -945,25 +895,21 @@ def start_repair(*, parc_root: Path, repair_state_dir: Path,
     l'appelant HTTP n'attend jamais le cycle (suivi par GET
     /repair/status, état écrit par le moteur).
     """
-    global _JOB_RUNNING
+    global _REPAIR_RUNNING
     engine = _repair_engine()
-    with _JOB_LOCK:
+    with _REPAIR_LOCK:
         if journal_root is not None:
             busy = _active_runner_job(Path(journal_root))
             if busy is not None:
                 return (409, {"detail": "un job est déjà en cours",
                               "job": job_view(busy, journal_root=journal_root)})
-        update_state = read_job_state(update_state_file)
         repair_state = engine.read_repair_state(repair_state_dir)
-        if update_state.get("state") == "running":
-            return 409, {"detail": "update deja en cours",
-                         "job": update_state}
         if repair_state.get("cycle_state") == "running":
             return 409, {"detail": "cycle de reparation deja en cours",
                          "repair": repair_state}
-        if _JOB_RUNNING:
+        if _REPAIR_RUNNING:
             return 409, {"detail": "un job update ou repair est deja en cours"}
-        _JOB_RUNNING = True
+        _REPAIR_RUNNING = True
     try:
         log_dir = Path(log_dir)
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -971,8 +917,8 @@ def start_repair(*, parc_root: Path, repair_state_dir: Path,
         job = {"state": "running", "started_at": _now_iso(),
                "log_path": str(log_path)}
     except Exception:
-        with _JOB_LOCK:
-            _JOB_RUNNING = False
+        with _REPAIR_LOCK:
+            _REPAIR_RUNNING = False
         raise
     _EXECUTOR.submit(_run_repair_job, Path(parc_root),
                      Path(repair_state_dir), log_path)
@@ -1282,8 +1228,10 @@ class UpdateHandler(BaseHTTPRequestHandler):
                                                force=self._refresh())
                 return self._send_json(200, status)
             if route == "/update/job":
-                return self._send_json(200,
-                                       read_job_state(self.server.state_file))
+                # Interface legacy (tâche 14) : traduction du dernier job
+                # ``hub`` du journal — idle sans job (contrat §5.2).
+                return self._send_json(
+                    200, legacy_job_view(self.server.journal_root))
             if route == "/jobs" or route.startswith("/jobs/"):
                 return self._jobs_get(route)
             if route == "/repair/status":
@@ -1322,16 +1270,15 @@ class UpdateHandler(BaseHTTPRequestHandler):
                     return self._send_json(
                         400, {"erreur": "body JSON invalide : "
                                         "objet {\"dry_run\": bool} attendu"})
-                code, payload = start_update(
-                    parc_root=self.server.parc_root,
-                    state_file=self.server.state_file,
-                    log_dir=self.server.log_dir, dry_run=dry_run)
+                # Adaptateur du moteur (tâche 14) : job auto-approuvé dans
+                # la file — forme et codes inchangés pour HUB_base.
+                code, payload = legacy_run(self.server.journal_root,
+                                           dry_run=dry_run)
                 return self._send_json(code, payload)
             if route == "/repair/run":
                 code, payload = start_repair(
                     parc_root=self.server.parc_root,
                     repair_state_dir=self.server.repair_state_dir,
-                    update_state_file=self.server.state_file,
                     log_dir=self.server.log_dir,
                     journal_root=self.server.journal_root)
                 return self._send_json(code, payload)
@@ -1370,8 +1317,14 @@ def serve(port: int = 8778, token_file: Path | None = None,
 
     Défauts déduits (spec §4.1) : parc = ``PARC_ROOT`` (détection
     manifest.json de ``hub_state``, même lecture que le reste du CLI),
-    état ``~/.config/hubctl/update_state.json``, logs
-    ``~/.config/hubctl/update_logs/``, token ``~/.config/hubctl/atelier_token``.
+    logs ``~/.config/hubctl/update_logs/``, token
+    ``~/.config/hubctl/atelier_token``. État du moteur de jobs :
+    ``journal.state_root()`` (``HUBCTL_STATE_DIR`` ou ``~/.config/hubctl``,
+    journal ``<racine>/journal``, espaces de travail ``<racine>/work``).
+    Au démarrage : reprise des jobs coupés (``recover_jobs``) puis les
+    threads moteur (balayage 60 s + ouvrier unique) ; ``update_state.json``
+    n'est plus écrit (interface legacy : lecture du journal).
+
     État repair : le state_dir canonique du moteur
     (``repair_engine._state_dir(None)`` — ``HUBCTL_STATE_DIR`` ou
     ``~/.config/hubctl``), réutilisé, jamais recopié.

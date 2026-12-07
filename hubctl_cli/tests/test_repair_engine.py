@@ -298,9 +298,13 @@ def test_lock_refuses_second_run(tmp_path):
 
 
 def test_update_job_running_defers_cycle(tmp_path):
-    """Job update en cours (``update_state.json`` running FRAIS) → tout
-    auto_safe différé (« update en cours »), jamais parallèle. La garde
-    d'obsolescence s'applique : un running STALE n'est plus « en cours »."""
+    """Job update « en cours » selon l'interface legacy (``update_state.json``
+    ``running`` — fichier résiduel d'un ancien démon) → tout auto_safe
+    différé (« update en cours »), jamais parallèle. Sans état legacy →
+    le cycle s'exécute : l'état des jobs vit dans le journal du moteur
+    (tâche 14, garde d'obsolescence retirée — la reprise ``recover_jobs``
+    la remplace ; côté démon, ``start_repair`` consulte l'activité réelle
+    du moteur)."""
     parc = _make_parc(tmp_path)
     app, origin = _add_app(parc, tmp_path)
     _commit(origin, "release.txt", "v2")  # app en retard → auto_safe
@@ -321,12 +325,9 @@ def test_update_job_running_defers_cycle(tmp_path):
     state = repair_engine.read_repair_state(sd)
     assert state["cycle_state"] == "success"
 
-    # garde obsolescence : running STALE → plus « en cours » → le cycle s'exécute
-    stale = (datetime.now().astimezone()
-             - timedelta(seconds=repair_engine._CYCLE_STALE_AFTER + 600)
-             ).isoformat(timespec="seconds")
-    (sd / "update_state.json").write_text(
-        json.dumps({"state": "running", "started_at": stale}), encoding="utf-8")
+    # interface legacy idle (aucun job legacy) → le cycle s'exécute
+    (sd / "update_state.json").write_text(json.dumps({"state": "idle"}),
+                                          encoding="utf-8")
     result2 = repair_engine.run_repair(parc, state_dir=sd)
     assert result2["counters"]["applied"] == 1
     assert _rev_parse(app, "HEAD") == _rev_parse(origin, "main")
@@ -552,13 +553,13 @@ def test_categorize_app_branch_not_main_is_needs_approval(tmp_path):
     assert action["app"] == "monapp"
 
 
-def test_cycle_stale_constant_imported():
-    """R3 : la garde d'obsolescence d'un cycle ``running`` importe la
-    constante de update_serve (une seule source de vérité, jamais deux
-    valeurs qui divergent silencieusement)."""
-    from hubctl_cli import update_serve
-
-    assert repair_engine._CYCLE_STALE_AFTER is update_serve._JOB_STALE_AFTER
+def test_cycle_stale_constant_documented_value():
+    """Garde d'obsolescence d'un cycle ``running`` : la constante est
+    désormais LOCALE au moteur repair (l'ancien couplage avec
+    ``update_serve._JOB_STALE_AFTER`` a disparu avec le cycle legacy de
+    mise à jour — tâche 14) et garde la même valeur (3900 s) : le
+    comportement des cycles ne change pas."""
+    assert repair_engine._CYCLE_STALE_AFTER == 3900.0
 
 
 def test_history_rotates_when_large(tmp_path):

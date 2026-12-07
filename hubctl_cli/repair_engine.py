@@ -48,7 +48,7 @@ from hubctl_cli.park_checks import (
     _dirty_tracked,
     list_merged_local_branches,
 )
-from hubctl_cli.update_serve import _JOB_STALE_AFTER, read_job_state
+from hubctl_cli.update_serve import read_job_state
 
 # Les SEULES actions que le moteur sait exécuter — whitelist fermée : toute
 # autre valeur de ``kind`` est refusée (apply_finding_action inclus).
@@ -59,12 +59,13 @@ AUTO_SAFE_KINDS = (
     "checkout_main_meta",
 )
 
-# Garde d'obsolescence d'un état ``running`` : importée de
-# ``update_serve._JOB_STALE_AFTER`` (= timeout job + marge) — R3 : UNE seule
-# constante partagée, les deux gardes vieillissent ensemble, jamais deux
-# valeurs qui divergent silencieusement. (Aucun cycle d'import :
-# update_serve n'importe repair_engine qu'en tardif, ``_repair_engine()``.)
-_CYCLE_STALE_AFTER: float = _JOB_STALE_AFTER
+# Garde d'obsolescence d'un état ``running`` de cycle : 3900 s (l'ancien
+# timeout job + marge). Le couplage avec ``update_serve._JOB_STALE_AFTER``
+# a disparu avec le cycle legacy de mise à jour (tâche 14 — les jobs
+# relèvent désormais du moteur et de sa reprise ``recover_jobs``) ; la
+# valeur reste inchangée pour les cycles repair (one-shot du timer et
+# cycles du daemon écrivent le même état).
+_CYCLE_STALE_AFTER: float = 3900.0
 
 # Rotation du journal (R5) : au-delà de cette taille, ``history.jsonl`` est
 # renommé ``history.jsonl.1`` avant le prochain append — le journal repart
