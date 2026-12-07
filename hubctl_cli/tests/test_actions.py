@@ -755,6 +755,28 @@ def test_legacy_parallel_path_is_gone():
         from hubctl_cli.actions import _up_target_for  # noqa: F401
 
 
+def test_legacy_install_helpers_are_gone():
+    """Le déploiement d'une app passe par le moteur (livraison 2, tâche 13) :
+    les helpers d'installation restés sans appelant n'existent plus — ni la
+    garantie des images du socle ni le lien de contexte de build ``socle``
+    (le moteur a ses propres ``_ensure_socle_images`` et son work space
+    résout ``../../HUBsocle`` naturellement), ni leur sonde ``docker image
+    inspect`` et leur budget, ni le validateur de nom de l'ancienne
+    détection de configuration."""
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _ensure_socle_image  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _ensure_socle_context  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _docker_image_exists  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import INSTALL_SOCLE_TIMEOUT  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import valid_app_name  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import APP_NAME_RE  # noqa: F401
+
+
 def test_update_multi_targets_runs_sequential_jobs(tmp_path, monkeypatch):
     """Deux slugs → deux jobs ``app``, soumis L'UN APRÈS L'AUTRE (le moteur
     est sériel : le second n'est soumis qu'après le verdict du premier),

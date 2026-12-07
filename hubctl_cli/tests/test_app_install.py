@@ -48,7 +48,6 @@ GOOD_PW = "admin-test"        # mot de passe admin courant du faux Hub
 STALE_PW = "admin-perime"     # celui du .env du Hub, périmé (changé à la 1ʳᵉ connexion)
 WRONG_PW = "admin-faux"       # valeur d'environnement erronée
 TOKEN = "jeton-admin-test"
-SOCLE_VERSION = "2.40.2"
 # Ce que le moteur exige d'une source installable (engine_tx._INSTALL_REQUIRED_FILES).
 TEMPLATE_FILES = ("docker-compose.yml", "Makefile", ".env.example", "VERSION")
 
@@ -141,16 +140,12 @@ class _Pki:
 # ── Dépôts simulés ───────────────────────────────────────────────────────────
 
 
-def _compose(env_lines=(), services=("api", "frontend"), socle_context=None):
+def _compose(env_lines=(), services=("api", "frontend")):
     parts = ["services:\n"]
     for svc in services:
         parts.append(f"  {svc}:\n    image: ${{APP_SLUG:-x}}-{svc}\n")
         if svc == "api" and env_lines:
             parts.append("    environment:\n" + "".join(f"      {line}\n" for line in env_lines))
-        if svc == "frontend" and socle_context is not None:
-            # Gabarit : `socle: ../../HUBsocle` ; app héritée (lien dev gitignored) : `socle: socle`
-            parts.append("    build:\n      context: ./frontend\n      additional_contexts:\n"
-                         f"        socle: {socle_context}\n")
     return "".join(parts)
 
 
@@ -187,9 +182,8 @@ class _Repo:
     def __init__(self, url, *, name="Mon application", depends=(), depends_raw=None,
                  env_lines=(), env_example=None, makefile=MAKEFILE_FULL,
                  services=("api", "frontend"), https=True, cert_sync_ok=True,
-                 clone_fails=False, files=TEMPLATE_FILES, socle_context=None):
+                 clone_fails=False, files=TEMPLATE_FILES):
         self.url = url
-        self.socle_context = socle_context    # contexte de build `socle` du frontend
         self.depends = list(depends)          # [(slug, note)]
         self.depends_raw = depends_raw        # contenu brut (YAML cassé)
         self.env_lines = list(env_lines)
@@ -206,8 +200,7 @@ class _Repo:
         for name in self.files:
             (dest / name).write_text("")
         if "docker-compose.yml" in self.files:
-            (dest / "docker-compose.yml").write_text(
-                _compose(self.env_lines, self.services, self.socle_context))
+            (dest / "docker-compose.yml").write_text(_compose(self.env_lines, self.services))
         if "Makefile" in self.files:
             (dest / "Makefile").write_text(self.makefile)
         if ".env.example" in self.files:
@@ -468,15 +461,11 @@ class _Bench:
         self.events: list[str] = []
         self.apps_dir = tmp_path / "APPS"
         self.hub_dir = tmp_path / "HUB_base"
-        self.socle_dir = tmp_path / "HUBsocle"
-        for d in (self.apps_dir, self.hub_dir, self.socle_dir):
+        for d in (self.apps_dir, self.hub_dir):
             d.mkdir()
-        (self.socle_dir / "VERSION").write_text(SOCLE_VERSION + "\n")
         self.set_hub_env()
         self.docker_ok = True
         self.apps_writable = True
-        self.images = {f"poulidor/socle-api:{SOCLE_VERSION}", f"poulidor/socle-web:{SOCLE_VERSION}"}
-        self.socle_rc = 0
         self.health_calls: list[tuple[str, object]] = []
         self.coffre: list[str] = []
         self.allocates: list[tuple[str, str, str, str]] = []   # (hôte Hub, port, slug, IP hôte)
@@ -511,9 +500,7 @@ class _Bench:
         monkeypatch.setattr(actions, "_hub_api", self.hub)
         monkeypatch.setattr(actions.utils, "run_shell", self.shell)
         monkeypatch.setattr(actions, "_health_check", self._health)
-        monkeypatch.setattr(actions, "_docker_image_exists", lambda tag: tag in self.images)
-        monkeypatch.setattr(socle, "find_socle_dir", lambda: self.socle_dir)
-        self.socle_build = mock.Mock(side_effect=self._socle_build)
+        self.socle_build = mock.Mock()        # jamais appelé par `app install` : le socle est au moteur
         monkeypatch.setattr(socle, "socle_build", self.socle_build)
         monkeypatch.setattr(actions, "_wait_hub_signed_cert",
                             lambda cert, ca_pem, timeout=60: actions._cert_signed_by_hub(
@@ -534,12 +521,6 @@ class _Bench:
 
     def health_result(self, target):
         return True
-
-    def _socle_build(self, *a, **kw):
-        self.events.append("socle-build")
-        if self.socle_rc == 0:      # le build construit réellement les images
-            self.images |= {f"poulidor/socle-api:{SOCLE_VERSION}", f"poulidor/socle-web:{SOCLE_VERSION}"}
-        return self.socle_rc
 
     @staticmethod
     def _free_port(start, end, used=None):
@@ -838,10 +819,9 @@ def test_install_ne_lance_ni_build_ni_up_ni_socle_cote_cli(b, admin_pw):
     ni `make build/up/sync-env`, ni `docker compose up`, ni build du socle,
     et n'écrit pas le `.env` (il naît dans le job). Côté CLI, il n'y a que
     l'aperçu de la source et, après le verdict, la relance du certificat."""
-    b.images.clear()                         # le socle manquerait : la CLI ne le construit pas
     b.shell.add("app-exemple")
     assert b.install(_u("app-exemple")) == 0
-    assert b.socle_build.assert_not_called() is None
+    assert b.socle_build.assert_not_called() is None   # le socle est garanti par le moteur
     assert [target for _s, target, _b in b.shell.make] == ["restart-api", "restart-frontend"]
     assert b.shell.compose == []
     (peek,) = b.shell.clones
@@ -1064,96 +1044,10 @@ def test_is_placeholder_secret_non(name, default):
     assert actions._is_placeholder_secret(name, default) is False
 
 
-# ══ (d) Socle garanti ════════════════════════════════════════════════════════
-#
-# Deux prérequis « socle » pour qu'une app socle se construise sur un parc neuf :
-# les IMAGES locales poulidor/socle-{api,web}:<V> et le CONTEXTE de build `socle`
-# du frontend. Le déploiement passant par le moteur, le flux `app install` ne les
-# garantit plus côté CLI (les images le sont par le moteur,
-# `engine_tx._ensure_socle_images`) : ces fonctions sont conservées sans
-# appelant dans le flux — leurs tests unitaires restent.
-
-
-def test_ensure_socle_context_lien_existant_inchangé(b):
-    """Un lien (même pendataire) ou un fichier `socle` déjà en place n'est
-    jamais remplacé — sauf pendataire ET utilisé par le compose : il est refait."""
-    d = b.app_dir("x")
-    d.mkdir()
-    (d / "docker-compose.yml").write_text(_compose(socle_context="socle"))
-    (d / "socle").write_text("pas un lien")            # fichier : respecté
-    assert actions._ensure_socle_context(b.con, d) is True
-    assert (d / "socle").read_text() == "pas un lien"
-    (d / "socle").unlink()
-    (d / "socle").symlink_to("../../HUBsocle")          # lien valide : respecté
-    assert actions._ensure_socle_context(b.con, d) is True
-    assert os.readlink(d / "socle") == "../../HUBsocle"
-    (d / "socle").unlink()
-    (d / "socle").symlink_to("/ailleurs/HUBsocle")     # pendataire : refait
-    assert actions._ensure_socle_context(b.con, d) is True
-    assert (d / "socle").resolve() == b.socle_dir.resolve()
-
-
-def test_ensure_socle_context_sans_hubsocle_avertit(b, monkeypatch):
-    """HUBsocle absent du parc : on ne peut rien créer — remède manuel affiché."""
-    d = b.app_dir("x")
-    d.mkdir()
-    (d / "docker-compose.yml").write_text(_compose(socle_context="socle"))
-    monkeypatch.setattr(socle, "find_socle_dir", mock.Mock(side_effect=FileNotFoundError("absent")))
-    assert actions._ensure_socle_context(b.con, d) is False
-    assert "Contexte de build `socle` introuvable (socle)" in b.out() and "HUBsocle" in b.out()
-    assert not (d / "socle").exists()
-
-
-def test_ensure_socle_context_lien_impossible_donne_le_remede(b, monkeypatch):
-    d = b.app_dir("x")
-    d.mkdir()
-    (d / "docker-compose.yml").write_text(_compose(socle_context="socle"))
-
-    def lecture_seule(self, *a, **k):
-        raise OSError("système de fichiers en lecture seule")
-    monkeypatch.setattr(Path, "symlink_to", lecture_seule)
-    assert actions._ensure_socle_context(b.con, d) is False
-    assert "ln -s ../../HUBsocle socle" in b.out()
-
-
-def test_ensure_socle_context_compose_illisible_n_est_pas_une_erreur(b):
-    d = b.app_dir("x")
-    d.mkdir()
-    assert actions._ensure_socle_context(b.con, d) is True
-    (d / "docker-compose.yml").write_text("services: [unclosed")
-    assert actions._ensure_socle_context(b.con, d) is True
-
-
-def test_ensure_socle_image_passe_console_et_budget(b):
-    b.images.clear()
-    assert actions._ensure_socle_image(b.con) is True
-    b.socle_build.assert_called_once_with(console=b.con, timeout=1800)
-
-
-def test_ensure_socle_image_dry_run_ne_probe_rien(b, monkeypatch):
-    """Dry-run : aucune commande docker, même en lecture seule."""
-    monkeypatch.setattr(actions, "_docker_image_exists",
-                        lambda tag: pytest.fail("dry-run : pas de docker image inspect"))
-    assert actions._ensure_socle_image(b.con, dry_run=True) is True
-    b.socle_build.assert_not_called()
-    out = b.out()
-    assert "(dry-run)" in out and "socle build" in out
-
-
-def test_ensure_socle_image_echec_build_retourne_faux(b):
-    b.images.clear()
-    b.socle_rc = 1
-    assert actions._ensure_socle_image(b.con) is False
-
-
-def test_ensure_socle_image_sans_hubsocle_ne_bloque_pas(b, monkeypatch):
-    monkeypatch.setattr(socle, "find_socle_dir", mock.Mock(side_effect=FileNotFoundError("absent")))
-    assert actions._ensure_socle_image(b.con) is True
-    b.socle_build.assert_not_called()
-    assert "HUBsocle" in b.out()
-
-
-# ══ (e) Pré-création approuvée ══════════════════════════════════════════════
+# ══ (d) Pré-création approuvée ═════════════════════════════════════════════
+# Le socle (images de base, contexte de build) est garanti par le moteur dans
+# son work space : rien de tout cela côté CLI (cf. test_actions,
+# test_legacy_install_helpers_are_gone).
 
 
 def test_precreation_login_puis_post_apps_payload_exact(b):

@@ -24,7 +24,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from hubctl_cli import hub_state, utils, env_manager, socle
+from hubctl_cli import hub_state, utils, env_manager
 from hubctl_cli import dependencies, ws_groups
 from hubctl_cli import repair_engine
 from hubctl_cli import app_secrets
@@ -957,13 +957,8 @@ def action_bootstrap(console, *, force: bool = False, dry_run: bool = False) -> 
     return 0
 
 
-APP_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _console = Console()
-
-
-def valid_app_name(name: str) -> bool:
-    return bool(APP_NAME_RE.match(name))
 
 
 def repo_name_from_url(url: str) -> str | None:
@@ -1381,7 +1376,7 @@ def _hub_precheck(con) -> bool:
 # Contrat de sortie : 0 si toutes les apps demandées sont en service, 1 si un
 # échec (job ou Hub), 2 sur un refus de confirmation, 4 moteur injoignable.
 
-INSTALL_SOCLE_TIMEOUT = 1800       # build des images de base (api + web)
+
 INSTALL_RESTART_TIMEOUT = 120      # relance api / frontend (certificat)
 INSTALL_RESTART_HEALTH_TIMEOUT = 120
 INSTALL_CERT_WAIT_TIMEOUT = 60     # cert_sync au démarrage de l'api
@@ -1920,126 +1915,6 @@ def _neutralize_default_secrets(con, dest: Path) -> list[str]:
         con.print("[green]✓ Secrets par défaut neutralisés dans le .env : "
                   + escape(", ".join(updates)) + "[/green]")
     return list(updates)
-
-
-# ── Socle garanti ────────────────────────────────────────────────────────────
-
-
-def _docker_image_exists(tag: str) -> bool:
-    try:
-        r = subprocess.run(["docker", "image", "inspect", tag],
-                           capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return r.returncode == 0
-
-
-def _ensure_socle_image(console=None, *, dry_run: bool = False) -> bool:
-    """Garantit les images LOCALES du socle (poulidor/socle-api et socle-web, à
-    la version de HUBsocle/VERSION) : `make sync-env` d'une app socle refuse de
-    s'exécuter sans elles. Présentes → no-op silencieux ; absentes →
-    `socle build` (budget INSTALL_SOCLE_TIMEOUT). Appelé avant `make sync-env`.
-
-    Retourne False si le build échoue — sans bloquer : hubctl ne sait pas si
-    l'app dépend du socle, et l'app qui en dépend le dira à son sync-env.
-    """
-    con = console or _console
-    try:
-        version = socle.socle_version(socle.find_socle_dir())
-    except (FileNotFoundError, OSError):
-        con.print("[yellow]⚠ HUBsocle introuvable (méta-repo/HUBsocle) — images du socle non "
-                  "vérifiées ; une app qui en dépend le signalera à son `make sync-env`.[/yellow]")
-        return True
-    if not version:
-        con.print("[yellow]⚠ HUBsocle/VERSION illisible — images du socle non vérifiées.[/yellow]")
-        return True
-    tags = [f"{image}:{version}" for image in socle.PACKAGES.values()]
-    if dry_run:
-        # Contrôle pur : pas même un `docker image inspect` en dry-run.
-        con.print(f"[dim](dry-run) images du socle {', '.join(tags)} — `./hubctl socle build` "
-                  "si l'une manque[/dim]")
-        return True
-    if all(_docker_image_exists(tag) for tag in tags):
-        return True
-    con.print(f"[cyan]🧱 Socle {version} : image(s) locale(s) absente(s) — construction "
-              f"(budget {INSTALL_SOCLE_TIMEOUT} s, sortie ci-dessous)…[/cyan]")
-    rc = socle.socle_build(console=con, timeout=INSTALL_SOCLE_TIMEOUT)
-    if rc != 0:
-        con.print(f"[yellow]⚠ Build du socle {version} échoué (rc {rc}) — voir ci-dessus, "
-                  "ou lance `./hubctl socle build` puis `./hubctl update <slug>`.[/yellow]")
-        return False
-    return True
-
-
-def _ensure_socle_context(con, dest: Path) -> bool:
-    """Garantit le contexte de build `socle` du frontend (compose : additional_contexts).
-
-    Le gabarit pointe ce contexte directement vers `../../HUBsocle`, le socle
-    du parc. Une app héritée peut passer par un lien `socle` LOCAL — lien de
-    développement, gitignored, donc ABSENT d'un clone neuf : `make build`
-    échoue alors (« unable to prepare context »). Si la cible déclarée manque
-    (ou est un lien pendataire) et s'appelle `socle`, hubctl crée le lien,
-    relatif et calculé — relocalisable — vers le HUBsocle du parc.
-
-    Retourne False si le contexte manque toujours (avertissement affiché) :
-    le build de l'app le confirmera.
-    """
-    import yaml
-    try:
-        compose = yaml.safe_load((dest / "docker-compose.yml").read_text(errors="replace")) or {}
-    except (yaml.YAMLError, OSError, UnicodeError):
-        return True                      # compose illisible : le build le dira
-    services = compose.get("services") if isinstance(compose, dict) else None
-    if not isinstance(services, dict):
-        return True
-    manquants: list[str] = []
-    for service in services.values():
-        build = service.get("build") if isinstance(service, dict) else None
-        contexts = build.get("additional_contexts") if isinstance(build, dict) else None
-        if isinstance(contexts, dict):
-            items = list(contexts.items())
-        elif isinstance(contexts, list):
-            items = [tuple(str(c).replace(":", "=", 1).split("=", 1))
-                     if "=" in str(c) else (str(c), str(c)) for c in contexts]
-        else:
-            items = []
-        for name, value in items:
-            # Valeur interpolée (${HUBSOCLE_DIR:-…}) ou URL : hors de portée.
-            if (name == "socle" and isinstance(value, str)
-                    and "${" not in value and "://" not in value
-                    and not (dest / value).exists()):
-                manquants.append(value)
-    if not manquants:
-        return True
-    try:
-        socle_dir: Path | None = socle.find_socle_dir()
-    except (FileNotFoundError, OSError):
-        socle_dir = None
-    ok = True
-    for value in dict.fromkeys(manquants):
-        target = dest / value
-        lien = target.name == "socle" and socle_dir is not None
-        if lien and target.is_symlink():
-            target.unlink()                  # lien pendataire : on le refait
-        if lien:
-            try:
-                target.symlink_to(os.path.relpath(socle_dir, target.parent),
-                                  target_is_directory=True)
-            except OSError as e:
-                lien = False
-                con.print(f"[yellow]⚠ Impossible de créer le lien `socle` ({escape(str(e))}) — "
-                          "le build du frontend échouera ; à la main : "
-                          f"ln -s ../../HUBsocle {escape(value)}[/yellow]")
-                ok = False
-                continue
-            con.print(f"[green]✓ Lien « {escape(value)} » créé vers HUBsocle du parc — contexte "
-                      "de build du frontend (lien de développement, gitignored)[/green]")
-        else:
-            con.print(f"[yellow]⚠ Contexte de build `socle` introuvable ({escape(value)}) — le "
-                      "build du frontend échouera ; vérifie la présence de HUBsocle à la racine "
-                      "du parc.[/yellow]")
-            ok = False
-    return ok
 
 
 # ── Makefile / compose de l'app ──────────────────────────────────────────────
