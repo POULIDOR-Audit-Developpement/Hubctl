@@ -1244,7 +1244,7 @@ def _pat_secrets(tx: BaseTx) -> tuple[str, ...]:
     return (pat,) if pat else ()
 
 
-def _read_manifest(tx: HubTx) -> dict | None:
+def _read_manifest(tx: BaseTx) -> dict | None:
     """Manifeste du point de restauration du job, ``None`` s'il est absent."""
     try:
         return json.loads(
@@ -1586,10 +1586,14 @@ def rollback(tx: HubTx, *, cause: str) -> None:
     shutil.rmtree(tx.work_dir, ignore_errors=True)
 
 
-def _rollback_failed(tx: HubTx, cause: str, detail: str) -> None:
+def _rollback_failed(tx: BaseTx, cause: str, detail: str, *,
+                     up_command: str = "docker compose up -d",
+                     repo_step: str = "") -> None:
     """Retour arrière en échec : le point de restauration est conservé et le
     remède décrit la procédure manuelle — jamais de « ✓ Rollback terminé »
-    mensonger (spéc §13)."""
+    mensonger (spéc §13). ``up_command`` : la remontée du composant dans
+    cette procédure ; ``repo_step`` : l'étape de remise en état de son dépôt
+    (vide pour le Hub, dont la procédure est inchangée) — Hub et app."""
     plan = dict(tx.job.get("plan") or {})
     _save(tx, "rollback_failed",
           verdict=_verdict(
@@ -1601,7 +1605,7 @@ def _rollback_failed(tx: HubTx, cause: str, detail: str) -> None:
                      f"sous {tx.job_dir / 'restore'} — replay du dump via psql "
                      "(terminaison des connexions, DROP/CREATE, ON_ERROR_STOP=1), "
                      "repos de env.bak, re-marquage des images :rollback-* sur "
-                     ":latest, puis docker compose up -d"),
+                     f":latest{repo_step}, puis {up_command}"),
           error=detail or cause)
 
 
@@ -1688,14 +1692,8 @@ def _rollback_mechanics(tx: HubTx, manifest: dict) -> None:
                       f"(code {result.returncode})")
     _reattach_submodules(tx, git_info, log, "rollback")
     # images précédentes re-marquées puis remontées
-    for service, tag in manifest.get("images") or []:
-        base = f"{project}-{service}"
-        result = tx.run(["docker", "tag", f"{base}:{tag}", f"{base}:latest"],
-                        log_path=log, timeout=_IMAGE_INSPECT_TIMEOUT,
-                        secrets=secrets)
-        if result.returncode != 0:
-            raise TxError("rollback", f"re-marquage de {base} impossible "
-                          f"(code {result.returncode})")
+    _retag_previous_images(tx, project, manifest.get("images") or [],
+                           log=log, secrets=secrets)
     result = tx.run(["docker", "compose", "-p", project, "up", "-d"],
                     cwd=tx.hub_dir, log_path=log, timeout=tx.budgets.up,
                     secrets=secrets)
@@ -1704,14 +1702,32 @@ def _rollback_mechanics(tx: HubTx, manifest: dict) -> None:
                       f"(code {result.returncode})")
 
 
-def _discard_restore_point(tx: HubTx, manifest: dict) -> None:
+def _retag_previous_images(tx: BaseTx, project: str, images: list, *,
+                           log: Path, secrets: tuple[str, ...]) -> None:
+    """Re-marque ``:latest`` sur les images précédentes d'un composant (Hub
+    et app) : ``docker tag <projet>-<service>:<étiquette>
+    <projet>-<service>:latest`` pour chaque ``[service, étiquette]`` du
+    manifeste ; ``TxError("rollback")`` sinon."""
+    for service, tag in images or []:
+        base = f"{project}-{service}"
+        result = tx.run(["docker", "tag", f"{base}:{tag}", f"{base}:latest"],
+                        log_path=log, timeout=_IMAGE_INSPECT_TIMEOUT,
+                        secrets=secrets)
+        if result.returncode != 0:
+            raise TxError("rollback", f"re-marquage de {base} impossible "
+                          f"(code {result.returncode})")
+
+
+def _discard_restore_point(tx: BaseTx, manifest: dict, *,
+                           secrets: tuple[str, ...] = ()) -> None:
     """Un retour arrière réussi consomme son point de restauration
     (rétention = 1, spéc §13) : tags ``:rollback-*`` retirés puis
     ``restore/`` supprimé — best effort."""
     project = manifest.get("project") or tx.project
     for service, tag in manifest.get("images") or []:
         tx.run(["docker", "rmi", f"{project}-{service}:{tag}"],
-               log_path=tx.log("rollback"), timeout=_IMAGE_INSPECT_TIMEOUT)
+               log_path=tx.log("rollback"), timeout=_IMAGE_INSPECT_TIMEOUT,
+               secrets=secrets)
     shutil.rmtree(tx.job_dir / "restore", ignore_errors=True)
 
 
@@ -2248,12 +2264,6 @@ def _run_approved_app(tx: AppTx) -> int:
     return 0
 
 
-def _rollback_app(tx: AppTx, *, cause: str) -> None:
-    """Adaptateur de la machine à états au retour arrière d'une app : le nom
-    :func:`rollback_app` n'est résolu qu'au retour arrière lui-même."""
-    rollback_app(tx, cause=cause)
-
-
 def execute_app(tx: AppTx) -> int:
     """Pilote un job app selon son état, en boucle jusqu'à un état qui ne se
     poursuit pas seul (même machine à états que le Hub) :
@@ -2261,7 +2271,176 @@ def execute_app(tx: AppTx) -> int:
     approbation, point de restauration, bascule, porte de santé, verdict ;
     ``blocked_host_step`` + « recontrôler » → nouvelle passe d'étapes hôte,
     vide → ``awaiting_approval`` sans rebuild ; ``interrupted`` + reprise →
-    nouvelle préparation ; ``rolling_back`` → retour arrière (tâche 8).
+    nouvelle préparation ; ``rolling_back`` → :func:`rollback_app`.
     Retourne 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon."""
     return _drive(tx, prepare=prepare_app, run_approved=_run_approved_app,
-                  rollback=_rollback_app)
+                  rollback=rollback_app)
+
+
+def rollback_app(tx: AppTx, *, cause: str) -> None:
+    """Retour arrière automatique d'une app (tâche 8, spéc §13) : arrêt du
+    projet, base seule relancée puis restaurée proprement — connexions
+    résiduelles terminées, ``DROP``/``CREATE`` et replay du dump avec code de
+    retour vérifié (jamais de replay à vif) —, ``.env`` restauré, dépôt vivant
+    remis à son état d'origine (``checkout <branche>`` puis ``reset --hard``
+    — retour arrière seul), images précédentes re-marquées, ``up -d``, porte
+    de santé rejouée sur la version d'origine.
+
+    Issues : ``rolled_back`` (la restauration mécanique a réussi ; le point
+    de restauration, consommé, est purgé — rétention = 1) ou
+    ``rollback_failed`` (mécanique en échec — ``TxError("rollback")`` et
+    assimilés — ou manifeste absent ; le point de restauration est conservé,
+    procédure manuelle au remède). La porte de santé rejouée ne retourne pas
+    ``rollback_failed`` : son constat est porté au détail du verdict — le
+    retour arrière lui-même a réussi."""
+    _save(tx, "rolling_back", step="rollback")
+    try:
+        manifest = _read_manifest(tx)
+        if manifest is None:
+            raise TxError("rollback",
+                          "aucun point de restauration (restore/manifest.json "
+                          "absent)")
+        _rollback_app_mechanics(tx, manifest)
+    except TxError as error:
+        _rollback_failed_app(tx, cause, error.detail or error.reason)
+        return
+    plan = dict(tx.job.get("plan") or {})
+    versions = manifest.get("versions") or {}
+    from_version = versions.get("from") or plan.get("from_version")
+    to_version = versions.get("to") or plan.get("to_version")
+    try:
+        health = check_health_app(
+            tx, expected=str(from_version) if from_version else None)
+    except TxError as error:
+        # porte de santé illisible (.env sans port) : le constat va au détail
+        health = engine_proc.HealthResult(ok=False, detail=error.detail or error.reason)
+    detail = cause if health.ok else \
+        f"{cause} — la porte de santé n'est pas repassée sur {from_version} : {health.detail}"
+    _save(tx, "rolled_back",
+          verdict=_verdict("rolled_back", detail, from_version=from_version,
+                           to_version=to_version, remedy=None),
+          error=cause)
+    secrets = _pat_secrets(tx)
+    _discard_restore_point(tx, manifest, secrets=secrets)
+    # même libération que ``succeed_app`` (revue I3) : worktrees retirés des
+    # dépôts vivants et dossier de travail supprimé — APRÈS l'état final
+    engine_git.release_worktrees(_with_secrets(tx.run, secrets),
+                                 _app_worktree_items(tx),
+                                 log_path=tx.log("workspace"))
+    shutil.rmtree(tx.work_dir, ignore_errors=True)
+
+
+def _rollback_app_mechanics(tx: AppTx, manifest: dict) -> None:
+    """La mécanique du retour arrière d'app ; toute ``TxError`` levée ici
+    conduit à ``rollback_failed`` (point de restauration conservé). Chaque
+    code de retour est vérifié — jamais de « ✓ Rollback terminé » mensonger.
+    Le point de restauration est contrôlé AVANT la première mutation : un
+    constat détectable d'avance n'arrête jamais l'app pour rien."""
+    project = manifest.get("project") or tx.project
+    log = tx.log("rollback")
+    secrets = _pat_secrets(tx)
+    db = dict(manifest.get("db") or {})
+    user = str(db.get("user") or "")
+    name = str(db.get("name") or "")
+    if not user or not name:
+        raise TxError("rollback",
+                      "utilisateur ou base inconnus du point de restauration")
+    pg_service = str(db.get("service") or "") or tx.pg_service
+    dump = tx.job_dir / "restore" / f"{name}.sql"
+    env_bak = tx.job_dir / "restore" / "env.bak"
+    if not dump.is_file():
+        raise TxError("rollback", f"dump absent du point de restauration : {dump}")
+    if not env_bak.is_file():
+        raise TxError("rollback", "env.bak absent du point de restauration")
+    # arrêt de tout le projet : plus aucune connexion de la nouvelle version
+    result = tx.run(["docker", "compose", "-p", project, "stop"],
+                    cwd=tx.app_dir, log_path=log, timeout=tx.budgets.up,
+                    secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("rollback", f"arrêt du projet {project} impossible "
+                      f"(code {result.returncode})")
+    # la base seule relance (son service est celui du point de restauration)
+    result = tx.run(["docker", "compose", "-p", project, "up", "-d", pg_service],
+                    cwd=tx.app_dir, log_path=log, timeout=tx.budgets.up,
+                    secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("rollback", f"relance du service {pg_service} impossible "
+                      f"(code {result.returncode})")
+    # le conteneur est résolu par les labels : la relance a pu le recréer
+    container = db_container(tx, secrets=secrets)
+
+    def psql(*args: str):
+        return tx.run(["docker", "exec", container, "psql", "-U", user, *args],
+                      log_path=log, timeout=tx.budgets.dump, secrets=secrets)
+
+    # la base est restaurée proprement : connexions terminées, DROP/CREATE
+    result = psql("-d", "postgres", "-c",
+                  "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                  f"WHERE datname = '{name}' AND pid <> pg_backend_pid()")
+    if result.returncode != 0:
+        raise TxError("rollback",
+                      f"terminaison des connexions à {name} impossible "
+                      f"(code {result.returncode})")
+    result = psql("-d", "postgres", "-c", f'DROP DATABASE IF EXISTS "{name}"')
+    if result.returncode != 0:
+        raise TxError("rollback", f"DROP DATABASE impossible (code {result.returncode})")
+    result = psql("-d", "postgres", "-c",
+                  f'CREATE DATABASE "{name}" OWNER "{user}"')
+    if result.returncode != 0:
+        raise TxError("rollback", f"CREATE DATABASE impossible (code {result.returncode})")
+    # replay du dump entier, code de retour vérifié
+    result = tx.run(["docker", "exec", container, "psql", "-U", user, "-d", name,
+                     "-v", "ON_ERROR_STOP=1"],
+                    log_path=log, stdin_path=dump,
+                    timeout=tx.budgets.dump, secrets=secrets)
+    if result.returncode != 0 or result.timed_out:
+        raise TxError("rollback",
+                      f"le replay du dump a échoué (code {result.returncode}) — "
+                      "la base n'est pas en état")
+    # .env restauré depuis la copie du point de restauration (atomique,
+    # revue C : jamais un .env vivant vidé par une copie en échec)
+    env_live = tx.app_dir / ".env"
+    _copy_atomic(env_bak, env_live)
+    os.chmod(env_live, 0o600)
+    # dépôt vivant remis à son état d'origine — retour arrière seul
+    git_info = dict(manifest.get("git") or {})
+    branch = git_info.get("branch")
+    sha = git_info.get("sha")
+    if sha:
+        if branch:
+            result = tx.run(["git", "checkout", str(branch)], cwd=tx.app_dir,
+                            log_path=log, env=_git_env(),
+                            timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+            if result.returncode != 0:
+                raise TxError("rollback", f"checkout de {branch} impossible "
+                              f"(code {result.returncode})")
+            result = tx.run(["git", "reset", "--hard", str(sha)], cwd=tx.app_dir,
+                            log_path=log, env=_git_env(),
+                            timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+        else:
+            result = tx.run(["git", "checkout", "--detach", str(sha)],
+                            cwd=tx.app_dir, log_path=log, env=_git_env(),
+                            timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+        if result.returncode != 0:
+            raise TxError("rollback", "l'app vivante n'a pas pu revenir à son "
+                          f"SHA d'origine (code {result.returncode})")
+    # images précédentes re-marquées puis projet remonté (compose d'origine)
+    _retag_previous_images(tx, project, manifest.get("images") or [],
+                           log=log, secrets=secrets)
+    result = tx.run(["docker", "compose", "-p", project, "up", "-d"],
+                    cwd=tx.app_dir, log_path=log, timeout=tx.budgets.up,
+                    secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("rollback", f"docker compose -p {project} up -d a échoué "
+                      f"(code {result.returncode})")
+
+
+def _rollback_failed_app(tx: AppTx, cause: str, detail: str) -> None:
+    """Retour arrière d'app en échec : point de restauration conservé,
+    procédure manuelle sous le projet compose de l'app — dépôt vivant remis
+    à son SHA d'origine compris (il peut en être resté à la cible)."""
+    _rollback_failed(
+        tx, cause, detail,
+        up_command=f"docker compose -p {tx.project} up -d",
+        repo_step=", remise du dépôt de l'app à son SHA d'origine "
+                  "(git.branch et git.sha du manifeste)")

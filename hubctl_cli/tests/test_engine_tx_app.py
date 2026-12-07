@@ -47,6 +47,7 @@ Les helpers de ce fichier (``_app_tx``, ``_unhealthy``, ``_track``,
 les tâches 7 à 9.
 """
 import dataclasses
+import errno
 import json
 import os
 import shutil
@@ -1467,7 +1468,7 @@ def _app_ready_to_approve(tmp_path, fx, *, version="4.11.0", docker=None,
     runner = helpers.HybridRunner(script={"docker": docker or _app_docker()})
     tx = dataclasses.replace(
         _app_tx(fx, runner, job_id=job["id"]), probe=_healthy(version),
-        budgets=proc.Budgets(health=0.5), sleep=_instant)
+        budgets=proc.Budgets(health=0.2), sleep=_instant)
     plan = txmod.prepare_app(tx)
     assert plan is not None, tx.job.get("verdict")
     assert tx.job["state"] == "awaiting_approval"
@@ -1862,7 +1863,7 @@ def _app_tx_of(fx, runner, job_id, *, version="4.11.0"):
     santé courte, veille instantanée (reprise d'un job du journal)."""
     return dataclasses.replace(
         _app_tx(fx, runner, job_id=job_id), probe=_healthy(version),
-        budgets=proc.Budgets(health=0.5), sleep=_instant)
+        budgets=proc.Budgets(health=0.2), sleep=_instant)
 
 
 def test_app_restore_point_dump_failure_prevents_switch(tmp_path):
@@ -2002,7 +2003,7 @@ def _app_blocked_by_host_step(tmp_path):
     runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = dataclasses.replace(
         _app_tx(fx, runner), probe=_healthy("4.11.0"),
-        budgets=proc.Budgets(health=0.5), sleep=_instant)
+        budgets=proc.Budgets(health=0.2), sleep=_instant)
     tx.host_check = lambda *a, **k: step
     txmod.execute_app(tx)
     assert tx.job["state"] == "blocked_host_step"
@@ -2155,3 +2156,415 @@ def test_app_health_gate_without_target_version_checks_status_only(tmp_path, mon
     assert txmod.execute_app(tx) == 0
     assert seen == [None]
     assert tx.job["state"] == "succeeded" and tx.job["verdict"]["reason"] == "updated"
+
+
+# ── Tâche 8 : échecs après la bascule et retour arrière, base comprise ──────
+
+
+def test_app_rollback_without_restore_point_ends_rollback_failed(tmp_path):
+    """Aucun point de restauration : le retour arrière échoue fermé —
+    ``rollback_failed`` avec la procédure manuelle en remède, aucune commande
+    docker tentée."""
+    fx = helpers.make_app_parc(tmp_path)
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    txmod.rollback_app(tx, cause="essai sans filet")
+    assert tx.job["state"] == "rollback_failed"
+    assert tx.job["verdict"]["reason"] == "rollback_failed"
+    assert "essai sans filet" in tx.job["verdict"]["detail"]
+    assert tx.job["verdict"]["remedy"]                 # procédure manuelle
+    assert not [c for c, _kw in runner.calls if c[0] == "docker"]   # rien tenté
+
+
+def test_app_health_timeout_rolls_back_with_db_restore(tmp_path):
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy
+    assert txmod.execute_app(tx) == 3
+    cmds = [" ".join(c) for c, _ in runner.calls]
+    assert any("pg_terminate_backend" in c for c in cmds)
+    assert any("DROP DATABASE" in c for c in cmds)
+    replay = next(k for c, k in runner.calls if "ON_ERROR_STOP=1" in c)
+    assert replay["stdin_path"].name == "app_db.sql"
+    assert tx.job["state"] == "rolled_back" and helpers.app_head(fx) != tx.job["plan"]["target_sha"]
+
+
+def _calls_after_switch_up(runner) -> list:
+    """Commandes enregistrées APRÈS le ``up -d`` de la bascule : celles du
+    retour arrière (et de la fin de job)."""
+    up = next(i for i, (c, _kw) in enumerate(runner.calls)
+              if c[:2] == ["docker", "compose"] and "up" in c)
+    return runner.calls[up + 1:]
+
+
+def _unhealthy_new_only(fx, new="4.11.0"):
+    """Sonde réaliste : la NOUVELLE version ne redevient jamais saine ;
+    l'ancienne, revenue en service, est saine à son numéro."""
+    def probe(url, *, timeout=0.0):
+        live = (fx.app_dir / "VERSION").read_text().strip()
+        return ({"status": "starting", "version": live} if live == new
+                else {"status": "healthy", "version": live})
+    return probe
+
+
+def test_app_rollback_restores_db_env_repo_and_images(tmp_path):
+    """Revue 5 : retour arrière complet — projet arrêté, base relancée puis
+    restaurée proprement (connexions terminées, ``DROP``/``CREATE``, replay du
+    dump avec code vérifié), ``.env`` restauré, dépôt vivant remis à son SHA
+    d'origine sur sa branche, images précédentes re-marquées ``:latest``,
+    ``up -d``, porte de santé rejouée sur la version d'origine ; le point de
+    restauration consommé est purgé et l'espace de travail libéré."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    live_head = helpers.app_head(fx)
+    live_env = (fx.app_dir / ".env").read_bytes()
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)                   # la nouvelle, jamais saine
+    assert txmod.execute_app(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    assert tx.job["verdict"]["reason"] == "rolled_back"
+    assert tx.job["verdict"]["detail"] == tx.job["error"]           # detail = cause
+    assert tx.job["verdict"]["detail"].startswith("porte de santé non passée")
+    assert (tx.job["verdict"]["from_version"], tx.job["verdict"]["to_version"]) == ("4.10.0", "4.11.0")
+    assert tx.job["verdict"]["remedy"] is None           # rien à faire à la main
+    # le vivant est revenu : version, .env (contenu et mode), dépôt sur main au SHA d'origine
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+    assert (fx.app_dir / ".env").read_bytes() == live_env
+    assert os.stat(fx.app_dir / ".env").st_mode & 0o777 == 0o600
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=fx.app_dir) == "main"
+    assert helpers.app_head(fx) == live_head
+    assert _git("status", "--porcelain", cwd=fx.app_dir) == ""
+    # la mécanique, dans l'ordre
+    tail = _calls_after_switch_up(runner)
+    docker = [(c, kw) for c, kw in tail if c[0] == "docker"]
+    assert [c for c, _kw in docker] == [
+        ["docker", "compose", "-p", "monapp", "stop"],
+        ["docker", "compose", "-p", "monapp", "up", "-d", "postgres"],
+        ["docker", "ps",
+         "--filter", "label=com.docker.compose.project=monapp",
+         "--filter", "label=com.docker.compose.service=postgres",
+         "--format", "{{.Names}}"],
+        ["docker", "exec", "monapp-postgres", "psql", "-U", "app_user",
+         "-d", "postgres", "-c",
+         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+         "WHERE datname = 'app_db' AND pid <> pg_backend_pid()"],
+        ["docker", "exec", "monapp-postgres", "psql", "-U", "app_user",
+         "-d", "postgres", "-c", 'DROP DATABASE IF EXISTS "app_db"'],
+        ["docker", "exec", "monapp-postgres", "psql", "-U", "app_user",
+         "-d", "postgres", "-c", 'CREATE DATABASE "app_db" OWNER "app_user"'],
+        ["docker", "exec", "monapp-postgres", "psql", "-U", "app_user",
+         "-d", "app_db", "-v", "ON_ERROR_STOP=1"],
+        ["docker", "tag", "monapp-api:rollback-4.10.0", "monapp-api:latest"],
+        ["docker", "tag", "monapp-frontend:rollback-4.10.0", "monapp-frontend:latest"],
+        ["docker", "compose", "-p", "monapp", "up", "-d"],
+        ["docker", "rmi", "monapp-api:rollback-4.10.0"],
+        ["docker", "rmi", "monapp-frontend:rollback-4.10.0"]]
+    replay_kw = docker[6][1]
+    assert replay_kw["stdin_path"] == tx.job_dir / "restore" / "app_db.sql"
+    assert replay_kw["timeout"] == proc.Budgets().dump           # budget dump
+    compose = [kw for c, kw in docker if c[:2] == ["docker", "compose"]]
+    assert all(kw["cwd"] == fx.app_dir and kw["timeout"] == proc.Budgets().up for kw in compose)
+    assert [c for c, _kw in tail if c[0] == "git" and "worktree" not in c] == [
+        ["git", "checkout", "main"],
+        ["git", "reset", "--hard", live_head]]       # retour arrière seul
+    # fin de job : point de restauration consommé purgé, espace de travail libéré
+    assert not (tx.job_dir / "restore").exists()
+    assert not tx.work_dir.exists()
+    assert _no_worktree_left(tx, fx.app_dir, fx.socle_dir)
+
+
+def test_app_rollback_failure_keeps_restore_point(tmp_path):
+    """Le replay du dump échoue : ``rollback_failed`` — jamais « ✓ Rollback
+    terminé » —, la procédure manuelle en remède et le point de restauration
+    CONSERVÉ (dump, ``.env``, manifeste), espace de travail compris."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)
+    _docker_failing(runner, lambda cmd: "ON_ERROR_STOP=1" in cmd)   # le replay rend 1
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "rollback_failed"
+    assert tx.job["verdict"]["reason"] == "rollback_failed"
+    assert "porte de santé non passée" in tx.job["verdict"]["detail"]
+    assert "replay du dump a échoué" in tx.job["verdict"]["detail"]
+    remedy = tx.job["verdict"]["remedy"]
+    assert remedy and "procédure manuelle" in remedy
+    assert "docker compose -p monapp up -d" in remedy        # sous le projet de l'app
+    # le dépôt vivant en est encore à la cible : la procédure manuelle le dit
+    assert "SHA d'origine" in remedy and "manifeste" in remedy
+    restore = tx.job_dir / "restore"
+    assert (restore / "manifest.json").exists()
+    assert (restore / "app_db.sql").exists() and (restore / "env.bak").exists()
+    assert tx.work_dir.exists()                              # conservé pour la reprise
+    assert (restore / "env.bak").stat().st_mode & 0o777 == 0o600
+    # le retour arrière s'est arrêté là : ni dépôt ni images remis, jamais re-tagué
+    assert not [c for c, _kw in _calls_after_switch_up(runner) if c[1] in ("tag", "rmi")]
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.11.0"
+
+
+@pytest.mark.parametrize("match, nth, expected", [
+    (lambda cmd: cmd[:2] == ["docker", "compose"] and "stop" in cmd, 2, "arrêt du projet"),
+    (lambda cmd: cmd[:2] == ["docker", "compose"] and "up" in cmd and "postgres" in cmd,
+     1, "relance du service postgres"),
+    (lambda cmd: "pg_terminate_backend" in " ".join(cmd), 1, "terminaison des connexions"),
+    (lambda cmd: "DROP DATABASE" in " ".join(cmd), 1, "DROP DATABASE"),
+    (lambda cmd: "CREATE DATABASE" in " ".join(cmd), 1, "CREATE DATABASE"),
+    (lambda cmd: "ON_ERROR_STOP=1" in cmd, 1, "replay du dump"),
+    (lambda cmd: cmd[1] == "tag" and cmd[3].endswith(":latest"), 1, "re-marquage"),
+    (lambda cmd: cmd[:2] == ["docker", "compose"] and cmd[-2:] == ["up", "-d"], 2,
+     "up -d a échoué"),
+], ids=["stop", "up-postgres", "terminate", "drop", "create", "replay", "retag", "up"])
+def test_app_rollback_checks_every_return_code(tmp_path, match, nth, expected):
+    """Chaque étape de la mécanique vérifie son code de retour : l'échec de la
+    moindre d'entre elles finit en ``rollback_failed`` (jamais ``rolled_back``),
+    point de restauration conservé, avec l'étape en cause au détail."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)
+    _docker_failing(runner, match, nth=nth)
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "rollback_failed"
+    assert tx.job["verdict"]["reason"] == "rollback_failed"
+    assert expected in tx.job["verdict"]["detail"], tx.job["verdict"]["detail"]
+    assert (tx.job_dir / "restore" / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("missing", ["app_db.sql", "env.bak"])
+def test_app_rollback_without_dump_or_env_backup_fails_closed(tmp_path, missing):
+    """Point de restauration incomplet (dump ou copie du ``.env`` absente) :
+    ``rollback_failed`` AVANT toute commande — jamais un ``DROP`` sans dump à
+    rejouer, jamais une app laissée arrêtée pour un constat détectable
+    d'avance ; le ``.env`` vivant est intact."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    live_env = (fx.app_dir / ".env").read_bytes()
+    txmod.create_restore_point_app(tx)
+    (tx.job_dir / "restore" / missing).unlink()
+    runner.calls.clear()
+    txmod.rollback_app(tx, cause="essai")
+    assert tx.job["state"] == "rollback_failed"
+    assert missing in tx.job["verdict"]["detail"]
+    assert not [c for c, _kw in runner.calls if c[0] == "docker"]
+    assert (tx.app_dir / ".env").read_bytes() == live_env
+    assert (tx.job_dir / "restore" / "manifest.json").exists()
+
+
+class _PowerLoss(BaseException):
+    """Coupure brutale de l'exécutant — pas une ``Exception`` : le filet du
+    job ne l'attrape pas, comme un SIGKILL du sous-processus."""
+
+
+def _crash_on(runner, match):
+    """Coupe l'exécutant (une fois) à la première commande docker vérifiant
+    ``match`` ; les autres gardent le comportement programmé."""
+    base = runner.script["docker"]
+    fired = {"n": 0}
+
+    def docker(cmd, kw):
+        if match(cmd) and not fired["n"]:
+            fired["n"] += 1
+            raise _PowerLoss("coupure")
+        return base(cmd, kw)
+
+    runner.script["docker"] = docker
+
+
+def test_app_recovery_decision_rolls_back_after_switch_started(tmp_path):
+    """``decide_recovery`` sur un job APP : bascule attestée par le journal
+    (événement ``switch_started``) → ``rollback`` ; coupure avant la borne,
+    pendant le point de restauration (drapeau posé, événement absent) →
+    ``interrupted``."""
+    fx = helpers.make_app_parc(tmp_path / "apres-la-borne")
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path / "apres-la-borne", fx)
+    _crash_on(runner, lambda cmd: cmd[:2] == ["docker", "compose"] and "up" in cmd)
+    with pytest.raises(_PowerLoss):
+        txmod.execute_app(tx)
+    job = jrn.read_job(fx.journal_root, tx.job["id"])
+    assert (job["state"], job["step"], job["switch_started"]) == ("running", "switch", True)
+    assert txmod.decide_recovery(job, jrn.read_events(fx.journal_root, tx.job["id"])) == "rollback"
+    fx = helpers.make_app_parc(tmp_path / "avant-la-borne")
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path / "avant-la-borne", fx)
+    _crash_on(runner, lambda cmd: "pg_dump" in cmd)
+    with pytest.raises(_PowerLoss):
+        txmod.execute_app(tx)
+    job = jrn.read_job(fx.journal_root, tx.job["id"])
+    assert (job["state"], job["switch_started"]) == ("running", True)   # le drapeau…
+    assert txmod.decide_recovery(job, jrn.read_events(fx.journal_root, tx.job["id"])) == "interrupted"
+
+
+def test_app_rolling_back_job_resumes_its_rollback(tmp_path):
+    """Coupure pendant la bascule, puis reprise par le démon : le job
+    ``rolling_back`` reprend son retour arrière et finit ``rolled_back``
+    (retour 3) ; la cause notée par le démon est celle du verdict."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    live_head = helpers.app_head(fx)
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    _crash_on(runner, lambda cmd: cmd[:2] == ["docker", "compose"] and "up" in cmd)
+    with pytest.raises(_PowerLoss):
+        txmod.execute_app(tx)
+    job_id = tx.job["id"]
+    assert txmod.decide_recovery(
+        jrn.read_job(fx.journal_root, job_id),
+        jrn.read_events(fx.journal_root, job_id)) == "rollback"
+    cause = ("reprise après coupure : la bascule avait commencé (attestée "
+             "par le journal) — retour arrière")
+    jrn.set_state(fx.journal_root, job_id, "rolling_back", error=cause)   # comme le démon
+    tx = _app_tx_of(fx, runner, job_id)
+    tx.probe = _unhealthy_new_only(fx)
+    assert txmod.execute_app(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    assert tx.job["verdict"]["detail"] == cause
+    assert helpers.app_head(fx) == live_head
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+    assert not (tx.job_dir / "restore").exists() and not tx.work_dir.exists()
+    assert _no_worktree_left(tx, fx.app_dir, fx.socle_dir)
+
+
+def test_app_switch_image_missing_after_boundary_rolls_back(tmp_path):
+    """Règle 3 : une image attendue par le ``up -d`` a disparu depuis la
+    préparation — la bascule est annoncée : ``TxError("image_missing")`` suit
+    le chemin du retour arrière (retour 3), le vivant est revenu."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    live_head = helpers.app_head(fx)
+    live_env = (fx.app_dir / ".env").read_bytes()
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    _docker_failing(runner, lambda cmd: cmd[1:4] == ["image", "inspect", "monapp-api:latest"])
+    tx.probe = _unhealthy_new_only(fx)
+    assert txmod.execute_app(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    assert "monapp-api:latest" in tx.job["verdict"]["detail"]
+    assert "introuvables" in tx.job["verdict"]["detail"]
+    # la bascule s'est arrêtée avant son stop : les seules commandes compose
+    # sont celles du retour arrière
+    assert [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]] == [
+        ["docker", "compose", "-p", "monapp", "stop"],
+        ["docker", "compose", "-p", "monapp", "up", "-d", "postgres"],
+        ["docker", "compose", "-p", "monapp", "up", "-d"]]
+    assert helpers.app_head(fx) == live_head and (fx.app_dir / ".env").read_bytes() == live_env
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+def test_app_switch_up_failure_rolls_back(tmp_path):
+    """Le ``up -d`` de la bascule échoue : ``TxError("switch")`` après la borne
+    → retour arrière complet → ``rolled_back`` (retour 3)."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    _docker_failing(runner, lambda cmd: cmd[:2] == ["docker", "compose"]
+                    and cmd[-2:] == ["up", "-d"], nth=1)
+    tx.probe = _unhealthy_new_only(fx)
+    assert txmod.execute_app(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    assert "up -d a échoué" in tx.job["verdict"]["detail"]
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+    assert not (tx.job_dir / "restore").exists()
+
+
+def test_app_enospc_at_switch_env_copy_rolls_back_not_failed(tmp_path, monkeypatch):
+    """Revue C : une exception non-``TxError`` survenue APRÈS la borne — ici
+    ``OSError(ENOSPC)`` à la copie du ``.env`` final vers le vivant — déclenche
+    le retour arrière (``rolled_back``), JAMAIS un ``failed`` terminal ; le
+    ``.env`` vivant finit intact."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    live_env = (fx.app_dir / ".env").read_bytes()
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    real_copyfile = txmod.shutil.copyfile
+    copies = {"n": 0}
+
+    def enospc_at_switch(src, dst, **kw):
+        copies["n"] += 1
+        if copies["n"] == 2:          # copie n°2 : le .env final → vivant (bascule)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copyfile(src, dst)
+
+    monkeypatch.setattr(txmod.shutil, "copyfile", enospc_at_switch)
+    tx.probe = _unhealthy_new_only(fx)
+    assert txmod.execute_app(tx) == 3
+    assert tx.job["state"] == "rolled_back"            # retour arrière, pas ``failed``
+    assert (fx.app_dir / ".env").read_bytes() == live_env
+
+
+def test_app_rollback_redacts_pat_on_every_command(tmp_path):
+    """Règle 6 vécue jusqu'au retour arrière : TOUTE commande git ou docker
+    (dump, replay psql, reset git, rmi) passe ``secrets=(pat,)`` ; aucun
+    fichier du job ne porte le PAT."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    _set_pat(fx, "ghpXYZ123")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)
+    assert txmod.execute_app(tx) == 3
+    commands = [(c, kw) for c, kw in runner.calls if c[0] in ("git", "docker")]
+    assert any("reset" in c for c, _kw in commands) and any("rmi" in c for c, _kw in commands)
+    assert all(kw.get("secrets") == ("ghpXYZ123",) for _c, kw in commands), commands
+    assert all("ghpXYZ123" not in " ".join(c) for c, _kw in commands)
+    for path in sorted(tx.job_dir.rglob("*")):
+        if path.is_file():
+            assert "ghpXYZ123" not in path.read_text(encoding="utf-8",
+                                                     errors="replace"), path
+
+
+def test_app_health_gate_expects_from_version_after_rollback(tmp_path, monkeypatch):
+    """Première porte : la version cible ; porte rejouée après le retour
+    arrière : la version d'ORIGINE, à son numéro."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy
+    seen = []
+
+    def spy(tx_, *, expected):
+        seen.append(expected)
+        if len(seen) == 1:
+            return proc.HealthResult(ok=False, detail="nouvelle version jamais saine")
+        return proc.HealthResult(ok=True, detail="ancienne version saine", version=expected)
+
+    monkeypatch.setattr(txmod, "check_health_app", spy)
+    assert txmod.execute_app(tx) == 3
+    assert seen == ["4.11.0", "4.10.0"]
+    assert tx.job["state"] == "rolled_back"
+
+
+def test_app_rollback_detached_live_repo_returns_to_sha(tmp_path):
+    """Dépôt vivant détaché au moment du point de restauration (le manifeste
+    ne porte pas de branche) : il revient à son SHA d'origine par
+    ``checkout --detach``, jamais par ``reset``."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    live_head = helpers.app_head(fx)
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    _git("checkout", "--detach", cwd=fx.app_dir)       # entre approbation et exécution
+    tx.probe = _unhealthy_new_only(fx)
+    assert txmod.execute_app(tx) == 3
+    git_commands = [c for c, _kw in _calls_after_switch_up(runner)
+                    if c[0] == "git" and "worktree" not in c]
+    assert git_commands == [["git", "checkout", "--detach", live_head]]
+    assert helpers.app_head(fx) == live_head
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=fx.app_dir) == "HEAD"
+
+
+def test_app_rollback_old_version_unhealthy_reports_it(tmp_path):
+    """L'ancienne version non plus ne redevient pas saine : la mécanique a
+    réussi — ``rolled_back`` (retour 3), point de restauration consommé — et
+    le verdict le dit : le constat de la porte de santé rejouée suit la
+    cause (sémantique du Hub, jamais un ``rollback_failed`` pour un retour
+    arrière qui a eu lieu)."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy
+    assert txmod.execute_app(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    detail = tx.job["verdict"]["detail"]
+    assert detail.startswith("porte de santé non passée : ")
+    assert "— la porte de santé n'est pas repassée sur 4.10.0 : " in detail
+    assert tx.job["error"] == "porte de santé non passée : porte de santé non passée après 0 s : status='starting'"
+    assert not (tx.job_dir / "restore").exists()
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
