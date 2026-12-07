@@ -21,11 +21,13 @@ import dataclasses
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from hubctl_cli import engine_env as env
 from hubctl_cli import engine_journal as jrn
 from hubctl_cli import engine_proc as proc
 from hubctl_cli import engine_tx as txmod
@@ -63,30 +65,44 @@ def _healthy(version):
     return probe
 
 
-def _tx(fx, runner, *, host_check=None, job_id=None, request=None) -> txmod.HubTx:
-    """HubTx de test sur la fixture (job existant ou neuf)."""
+def _instant(_seconds: float) -> None:
+    """Veille de test : la porte de santé sonde sans attendre."""
+    return None
+
+
+def _tx(fx, runner, *, host_check=None, job_id=None, request=None,
+        probe=None, budgets=None, sleep=None) -> txmod.HubTx:
+    """HubTx de test sur la fixture (job existant ou neuf). Sonde, budgets
+    et veille sont injectables : les tests de bascule passent une sonde
+    saine, un budget de santé court et une veille instantanée."""
     if job_id is not None:
         job = jrn.read_job(fx.journal_root, job_id)
     else:
         job = helpers.new_hub_job(fx, request=request)
     return txmod.HubTx(
         parc_root=fx.parc, state_root=fx.state_root, job=job, run=runner,
-        probe=_unhealthy,
+        probe=probe if probe is not None else _unhealthy,
         host_check=host_check if host_check is not None else (lambda *a, **k: []),
-        budgets=proc.Budgets(),
+        budgets=budgets if budgets is not None else proc.Budgets(),
+        sleep=sleep if sleep is not None else time.sleep,
     )
 
 
 def _ready_to_approve(tmp_path, version="3.101.0"):
     """(fixture, exécuteur, transaction) prêts pour l'approbation : release
-    publiée, prepare déjà joué, job en awaiting_approval et approuvé."""
+    publiée, prepare déjà joué, job en awaiting_approval et approuvé. La
+    sonde répond saine avec la version visée (la porte de santé passera),
+    et les commandes de la préparation sont purgées : les tests ne jugent
+    que la suite (approbation → point de restauration → bascule)."""
     fx = helpers.make_hub_parc(tmp_path)
     helpers.publish_release(fx, version)
     runner = helpers.HybridRunner()
-    tx = _tx(fx, runner, request={"approved": True})
+    tx = _tx(fx, runner, request={"approved": True}, probe=_healthy(version),
+             budgets=proc.Budgets(health=0.5), sleep=_instant)
     plan = txmod.prepare(tx)
     assert plan is not None, tx.job.get("verdict")
     assert tx.job["state"] == "awaiting_approval"
+    runner.calls.clear()
     return fx, runner, tx
 
 
@@ -309,3 +325,155 @@ def test_prepare_never_passes_pat_in_argv(tmp_path):
     fetch_envs = [kw.get("env") or {} for cmd, kw in runner.calls
                   if cmd[0] == "git" and "fetch" in cmd]
     assert any(e.get("GIT_CONFIG_KEY_0") == "http.extraheader" for e in fetch_envs)
+
+
+# ── Tâche 9 : approbation, point de restauration, bascule, santé, succès ─────
+
+
+def _mark(cmd):  # empreinte courte d'une commande docker
+    if cmd[1] == "tag":      return "tag:" + cmd[3].split(":")[0].removeprefix("hub_base-")
+    if cmd[1] == "exec":     return "dump" if "pg_dump" in cmd else "psql"
+    if cmd[1] == "compose":  return cmd[cmd.index("-p") + 2] if "build" not in cmd else "build"
+    return cmd[1]
+
+
+def _git_out(*args: str, cwd) -> str:
+    """Sortie dépouillée d'une commande git de test (échec = exception)."""
+    result = subprocess.run(["git", *args], cwd=cwd, check=True,
+                            capture_output=True, text=True)
+    return result.stdout.strip()
+
+
+def test_full_success_path_command_order(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")   # prepare() déjà joué
+    assert txmod.execute(tx) == 0
+    # Ruling (tâche 9) : la bascule RE-VÉRIFIE les images attendues avant de
+    # toucher le vivant (spéc §7 : « la bascule ne build pas » est une
+    # garantie vérifiée) — d'où les deux marqueurs « image ».
+    assert [_mark(c) for c, _ in runner.calls if c[0] == "docker"] == [
+        "tag:hub-api", "tag:hub-frontend", "dump", "image", "image", "up"]
+    assert tx.job["state"] == "succeeded" and tx.job["verdict"]["reason"] == "updated"
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.101.0"
+    assert not tx.work_dir.exists()          # espace de travail purgé en fin de job
+
+
+def test_switch_marks_switch_started_before_first_mutation(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    seen = []
+    runner.before_call = lambda cmd, kw: seen.append(
+        jrn.read_job(fx.journal_root, tx.job["id"])["switch_started"]) if cmd[0] == "docker" else None
+    txmod.execute(tx)
+    assert seen and all(seen)          # le drapeau est posé avant la première commande docker
+    # l'événement switch_started (borne de reprise, spéc §8) est au journal
+    events = [e["type"] for e in jrn.read_events(fx.journal_root, tx.job["id"])]
+    assert "switch_started" in events
+
+
+def test_switch_on_attached_branch_fast_forwards(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    helpers.attach_branch(fx)          # poste de dev : méta et sous-module sur main
+    assert txmod.execute(tx) == 0
+    target_sha = tx.job["plan"]["target_sha"]
+    # le méta vivant reste sur main, avancé au SHA cible (fast-forward)
+    assert _git_out("rev-parse", "--abbrev-ref", "HEAD", cwd=fx.parc) == "main"
+    assert _git_out("rev-parse", "HEAD", cwd=fx.parc) == target_sha
+    # le sous-module est rattaché à main, au SHA figé par le méta
+    assert _git_out("rev-parse", "--abbrev-ref", "HEAD", cwd=fx.hub_dir) == "main"
+    gitlink = _git_out("ls-tree", "HEAD", "HUB_base", cwd=fx.parc).split()[2]
+    assert _git_out("rev-parse", "HEAD", cwd=fx.hub_dir) == gitlink
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.101.0"
+    status = _git_out("status", "--porcelain", cwd=fx.parc)
+    assert not [line for line in status.splitlines() if not line.startswith("??")]
+
+
+def test_submodule_left_detached_when_its_branch_tip_differs(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    helpers.attach_branch(fx)
+    # la branche locale du sous-module porte des commits au-delà du gitlink
+    subprocess.run(["git", "commit", "--allow-empty", "-m", "commit local"],
+                   cwd=fx.hub_dir, check=True, capture_output=True)
+    local_tip = _git_out("rev-parse", "main", cwd=fx.hub_dir)
+    assert txmod.execute(tx) == 0
+    # pas de fast-forward possible → sous-module détaché au gitlink, branche
+    # locale intacte, jamais de méta sale
+    assert helpers._is_detached(fx.hub_dir)
+    gitlink = _git_out("ls-tree", "HEAD", "HUB_base", cwd=fx.parc).split()[2]
+    assert _git_out("rev-parse", "HEAD", cwd=fx.hub_dir) == gitlink
+    assert _git_out("rev-parse", "main", cwd=fx.hub_dir) == local_tip
+    status = _git_out("status", "--porcelain", cwd=fx.parc)
+    assert not [line for line in status.splitlines() if not line.startswith("??")]
+
+
+def test_restore_point_dump_failure_prevents_switch(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    runner.script["docker"] = lambda cmd, kw: (
+        proc.CmdResult(returncode=1) if "pg_dump" in cmd else proc.CmdResult(returncode=0))
+    assert txmod.execute(tx) == 1
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "dump"
+    # pas de bascule sans point de restauration complet
+    assert not [c for c, _ in runner.calls if c[:2] == ["docker", "compose"]]
+    events = [e["type"] for e in jrn.read_events(fx.journal_root, tx.job["id"])]
+    assert "switch_started" not in events
+    assert not tx.work_dir.exists() and not (tx.job_dir / "restore").exists()
+
+
+def _write_restore_manifest(job_dir: Path) -> Path:
+    """Point de restauration minimal d'un job précédent (pour la rétention)."""
+    restore = job_dir / "restore"
+    restore.mkdir(parents=True, exist_ok=True)
+    jrn.write_json_atomic(restore / "manifest.json", {
+        "project": "hub_base",
+        "images": [["hub-api", "rollback-3.100.0"]],
+        "db": {"container": "hub-db", "user": "hubadmin", "name": "hub_auth"},
+        "services": ["hub-api"],
+        "versions": {"from": "3.100.0", "to": "3.101.0"},
+        "git": {"meta_branch": "main", "meta_sha": "0" * 40,
+                "submodules": {"HUB_base": "1" * 40},
+                "submodules_branch": {"HUB_base": None}},
+    })
+    return restore
+
+
+def test_previous_restore_point_is_purged_after_success(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    prior = helpers.new_hub_job(fx)
+    jrn.set_state(fx.journal_root, prior["id"], "succeeded")
+    prior_restore = _write_restore_manifest(jrn.job_dir(fx.journal_root, prior["id"]))
+    assert txmod.execute(tx) == 0
+    assert not prior_restore.exists()          # le précédent est purgé (rétention = 1)
+    assert [c for c, _ in runner.calls if c[:2] == ["docker", "rmi"]] == [
+        ["docker", "rmi", "hub_base-hub-api:rollback-3.100.0"]]
+    # celui du job courant devient « le précédent » : il reste en place
+    assert (tx.job_dir / "restore" / "manifest.json").exists()
+
+
+def test_approval_values_reach_the_live_env(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    job_id = tx.job["id"]
+    jrn.set_state(fx.journal_root, job_id, "awaiting_approval",
+                  request={"approved": True, "values": {"HUB_API_PORT": "8001"}})
+    tx.job.clear()
+    tx.job.update(jrn.read_job(fx.journal_root, job_id))
+    assert txmod.execute(tx) == 0
+    values = env.parse_env((fx.hub_dir / ".env").read_text(encoding="utf-8"))
+    assert values["HUB_API_PORT"] == "8001" and values["POSTGRES_PASSWORD"] == "secret"
+    assert os.stat(fx.hub_dir / ".env").st_mode & 0o777 == 0o600
+
+
+ENV_EXAMPLE_WITH_BRAND_NEW = ("POSTGRES_PASSWORD=change\nAPPS_HOST_PATH=\n"
+                              "HUB_API_PORT=8000\nBRAND_NEW=\n")
+
+
+def test_failure_before_switch_ends_failed_and_cleans_workdir(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0", env_example=ENV_EXAMPLE_WITH_BRAND_NEW,
+                            compose=COMPOSE_WITH_REQUIRED_BRAND_NEW)
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner, request={"approved": True})   # approuvé SANS les valeurs
+    assert txmod.prepare(tx) is not None
+    assert tx.job["state"] == "awaiting_approval"
+    assert txmod.execute(tx) == 1
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "values"
+    # rien de vivant n'a bougé ; espace de travail et restore/ sont retirés
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
+    assert not tx.work_dir.exists() and not (tx.job_dir / "restore").exists()

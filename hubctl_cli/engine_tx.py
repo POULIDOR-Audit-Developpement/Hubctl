@@ -29,6 +29,7 @@ Aucun import différé dans les modules du moteur (spéc §7) : la bascule
 remplace les fichiers du parc sous les pieds du job.
 """
 
+import json
 import os
 import shutil
 import time
@@ -447,3 +448,405 @@ def prepare(tx: HubTx) -> dict | None:
               from_version=from_version, to_version=to_version)
         _release_workspace(tx, worktree_items)
         return None
+
+
+# ── Approbation, point de restauration, bascule, santé, succès (tâche 9) ─────
+#
+# Sémantique des deux marqueurs de bascule :
+# - le DRAPEAU ``switch_started`` (job.json) est posé dès le début du point
+#   de restauration : poser des tags docker est déjà une mutation ;
+# - l'ÉVÉNEMENT ``switch_started`` (events.jsonl, posé par ``switch``) est
+#   la borne de reprise (spéc §8, tâche 11) : une TxError survenue avant lui
+#   termine en ``failed`` (rien de vivant modifié), après lui en retour
+#   arrière (tâche 10).
+
+_GIT_SWITCH_TIMEOUT = 120.0
+
+
+def _git_env() -> dict[str, str]:
+    """Environnement d'une commande git directe du moteur (jamais interactif)."""
+    return {**os.environ, **engine_git.GIT_ENV}
+
+
+def _pat_secrets(tx: HubTx) -> tuple[str, ...]:
+    """Le PAT, s'il existe, en secrets de rédaction pour ``tx.run`` — jamais
+    en argv, jamais dans un journal."""
+    pat = engine_git.load_source_config(tx.state_root).pat
+    return (pat,) if pat else ()
+
+
+def _read_manifest(tx: HubTx) -> dict | None:
+    """Manifeste du point de restauration du job, ``None`` s'il est absent."""
+    try:
+        return json.loads(
+            (tx.job_dir / "restore" / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _target_hub_dir(tx: HubTx, log_path: Path) -> Path:
+    """Le HUB_base de l'espace de travail : le chemin du sous-module cible
+    (``HUB_base`` par défaut, comme :attr:`HubTx.hub_dir` côté vivant)."""
+    sha = (tx.job.get("plan") or {}).get("target_sha")
+    if sha:
+        modules = engine_git.gitmodules_at(tx.run, tx.meta_dir, sha,
+                                           log_path=log_path)
+        for name, info in modules.items():
+            if name == "HUB_base":
+                return tx.work_dir / (info.get("path") or name)
+    return tx.work_dir / "HUB_base"
+
+
+def _submodule_paths(tx: HubTx, plan: dict, log_path: Path) -> list[str]:
+    """Chemins des sous-modules du méta cible (d'après le ``.gitmodules``
+    figé), dans l'ordre du fichier."""
+    sha = plan.get("target_sha")
+    if not sha:
+        return []
+    modules = engine_git.gitmodules_at(tx.run, tx.meta_dir, str(sha),
+                                       log_path=log_path)
+    return [info.get("path") or name for name, info in modules.items()]
+
+
+def _worktree_items(tx: HubTx) -> list[tuple[Path, str, Path]]:
+    """Reconstitue les worktrees du job (méta + sous-modules), d'après le
+    manifeste (SHA figés) ou le ``.gitmodules`` cible — pour la libération
+    en fin de job."""
+    target_sha = (tx.job.get("plan") or {}).get("target_sha")
+    if not target_sha or not tx.work_dir.exists():
+        return []
+    items = [(tx.meta_dir, str(target_sha), tx.work_dir)]
+    manifest = _read_manifest(tx)
+    submodules = (manifest or {}).get("git", {}).get("submodules")
+    if submodules:
+        for path, sha in submodules.items():
+            items.append((tx.parc_root / str(path), str(sha), tx.work_dir / str(path)))
+    else:
+        for path in _submodule_paths(tx, tx.job.get("plan") or {},
+                                     tx.log("workspace")):
+            items.append((tx.parc_root / path, str(target_sha), tx.work_dir / path))
+    return items
+
+
+def approve(tx: HubTx, values: dict[str, str]) -> None:
+    """Écrit les valeurs d'approbation dans le ``.env`` de l'espace de
+    travail et recalcule ``plan.env.missing_required``. Une variable
+    obligatoire encore vide → ``TxError("values")`` : jamais un démarrage
+    qui échoue (spéc §7-2)."""
+    plan = dict(tx.job.get("plan") or {})
+    target_hub = _target_hub_dir(tx, tx.log("approve"))
+    env_path = target_hub / ".env"
+    final_text = engine_env.apply_values(_read_or_empty(env_path), dict(values))
+    compose_texts = [_read_or_empty(path)
+                     for path in sorted(target_hub.glob("docker-compose*.yml"))]
+    required = engine_env.required_vars(*compose_texts)
+    missing = sorted(key for key in required
+                     if not engine_env.parse_env(final_text).get(key, "").strip())
+    if missing:
+        raise TxError("values",
+                      "variables obligatoires sans valeur : " + ", ".join(missing),
+                      remedy="répondre aux variables demandées sur le job en attente")
+    env_path.write_text(final_text, encoding="utf-8")
+    os.chmod(env_path, 0o600)
+    env_info = dict(plan.get("env") or {})
+    env_info["missing_required"] = missing
+    plan["env"] = env_info
+    tx.job["plan"] = plan
+    _write_plan(tx, plan)
+
+
+def create_restore_point(tx: HubTx) -> dict:
+    """Pose le point de restauration (rétention = 1, spéc §13) : chaque
+    image attendue re-marquée ``:rollback-<version courante>``, ``pg_dump``
+    de la base vers ``restore/<base>.sql`` (sortie brute, budget ``dump``,
+    la base reste debout), ``.env`` vivant copié en ``restore/env.bak``,
+    manifeste écrit en dernier. Un ``pg_dump`` en échec → ``TxError("dump")`` :
+    pas de bascule sans point de restauration complet."""
+    plan = dict(tx.job.get("plan") or {})
+    tag = f"rollback-{plan.get('from_version')}"
+    # le drapeau est posé ici : les tags docker sont déjà une mutation ;
+    # l'événement ``switch_started`` (posé par ``switch``) reste la borne.
+    _save(tx, "running", step="restore_point", switch_started=True)
+    log = tx.log("restore_point")
+    secrets = _pat_secrets(tx)
+    restore = tx.job_dir / "restore"
+    restore.mkdir(parents=True, exist_ok=True)
+    project = tx.project
+    images: list[list[str]] = []
+    for name in plan.get("images_expected") or []:
+        service = name.split(":", 1)[0].removeprefix(f"{project}-")
+        images.append([service, tag])
+        result = tx.run(["docker", "tag", name, f"{project}-{service}:{tag}"],
+                        log_path=log, timeout=_IMAGE_INSPECT_TIMEOUT,
+                        secrets=secrets)
+        if result.returncode != 0:
+            raise TxError("restore_point",
+                          f"tag de restauration impossible pour {name} "
+                          f"(code {result.returncode})")
+    container, user, db = db_target(tx)
+    dump_path = restore / f"{db}.sql"
+    result = tx.run(["docker", "exec", container, "pg_dump", "-U", user, db],
+                    log_path=tx.log("dump"), stdout_path=dump_path,
+                    timeout=tx.budgets.dump, secrets=secrets)
+    if result.returncode != 0 or result.timed_out:
+        raise TxError("dump",
+                      f"pg_dump de la base {db} a échoué (code {result.returncode})",
+                      remedy="voir logs/dump.log dans le dossier du job — "
+                             "pas de bascule sans point de restauration complet")
+    env_live = tx.hub_dir / ".env"
+    if not env_live.is_file():
+        raise TxError("restore_point", ".env vivant introuvable")
+    env_bak = restore / "env.bak"
+    shutil.copyfile(env_live, env_bak)
+    os.chmod(env_bak, 0o600)
+    git_info: dict = {"meta_branch": None, "meta_sha": None,
+                      "submodules": {}, "submodules_branch": {}}
+    git_info["meta_branch"] = engine_git.current_branch(tx.run, tx.meta_dir,
+                                                        log_path=log)
+    git_info["meta_sha"] = engine_git.head_sha(tx.run, tx.meta_dir, log_path=log)
+    for path in _submodule_paths(tx, plan, log):
+        repo = tx.parc_root / path
+        git_info["submodules"][path] = engine_git.head_sha(tx.run, repo,
+                                                           log_path=log)
+        git_info["submodules_branch"][path] = engine_git.current_branch(
+            tx.run, repo, log_path=log)
+    manifest = {
+        "project": project,
+        "images": images,
+        "db": {"container": container, "user": user, "name": db},
+        "services": [service for service, _tag in images],
+        "versions": {"from": plan.get("from_version"), "to": plan.get("to_version")},
+        "git": git_info,
+    }
+    manifest_path = restore / "manifest.json"
+    engine_journal.write_json_atomic(manifest_path, manifest)
+    _save(tx, "running", step="restore_point", restore_point=str(manifest_path))
+    return manifest
+
+
+def _reattach_submodules(tx: HubTx, git_info: dict, log_path: Path,
+                         step: str) -> None:
+    """Rattache chaque sous-module qui était sur une branche avant la
+    bascule : au SHA où l'alignement vient de le poser (le gitlink), et
+    seulement si sa branche peut y avancer en fast-forward (aucune perte de
+    commit local) — sinon il reste détaché : jamais de méta sale."""
+    branches = git_info.get("submodules_branch") or {}
+    env = _git_env()
+    for path, branch in branches.items():
+        if not branch:
+            continue                                   # détaché : ne rien faire
+        repo = tx.parc_root / str(path)
+        target = engine_git.head_sha(tx.run, repo, log_path=log_path)
+        tip = tx.run(["git", "rev-parse", str(branch)], cwd=repo, log_path=log_path,
+                     env=env, capture=True, timeout=_GIT_SWITCH_TIMEOUT)
+        if tip.returncode != 0:
+            continue                                   # branche inconnue : détaché
+        head = tip.stdout.strip()
+        fast_forward = head == target or tx.run(
+            ["git", "merge-base", "--is-ancestor", head, target],
+            cwd=repo, log_path=log_path, env=env,
+            timeout=_GIT_SWITCH_TIMEOUT).returncode == 0
+        if not fast_forward:
+            continue
+        result = tx.run(["git", "checkout", "-B", str(branch), target],
+                        cwd=repo, log_path=log_path, env=env,
+                        timeout=_GIT_SWITCH_TIMEOUT, secrets=_pat_secrets(tx))
+        if result.returncode != 0:
+            raise TxError(step, f"rattachement du sous-module {path} impossible "
+                          f"(code {result.returncode})")
+
+
+def switch(tx: HubTx) -> None:
+    """Bascule courte (spéc §7-4) : l'événement ``switch_started`` d'abord
+    (borne de reprise), revérification des images attendues (la bascule ne
+    build pas), ``.env`` final écrit tel quel dans le vivant (0600, jamais
+    ``sync-env``), méta vivant avancé au SHA figé (``merge --ff-only`` sur
+    une branche, ``checkout --detach`` sinon), sous-modules alignés puis
+    rattachés, ``up -d`` depuis des images déjà construites."""
+    plan = dict(tx.job.get("plan") or {})
+    target_sha = plan.get("target_sha")
+    _save(tx, "running", step="switch", switch_started=True)
+    engine_journal.append_event(tx.journal_root, str(tx.job["id"]),
+                                "switch_started", step="switch")
+    log = tx.log("switch")
+    secrets = _pat_secrets(tx)
+    _verify_images(tx, plan.get("images_expected") or [])
+    # le .env final, calculé une fois à la préparation, écrit tel quel
+    env_live = tx.hub_dir / ".env"
+    shutil.copyfile(_target_hub_dir(tx, log) / ".env", env_live)
+    os.chmod(env_live, 0o600)
+    # le méta vivant avance au SHA figé — plus de pull réseau pendant la bascule
+    branch = engine_git.current_branch(tx.run, tx.meta_dir, log_path=log)
+    if branch:
+        result = tx.run(["git", "merge", "--ff-only", str(target_sha)],
+                        cwd=tx.meta_dir, log_path=log, env=_git_env(),
+                        timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+    else:
+        result = tx.run(["git", "checkout", "--detach", str(target_sha)],
+                        cwd=tx.meta_dir, log_path=log, env=_git_env(),
+                        timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("switch",
+                      f"le méta vivant n'a pas pu avancer au SHA cible "
+                      f"(code {result.returncode})")
+    result = tx.run(["git", "submodule", "update", "--init", "--recursive"],
+                    cwd=tx.meta_dir, log_path=log, env=_git_env(),
+                    timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("switch", f"alignement des sous-modules impossible "
+                      f"(code {result.returncode})")
+    _reattach_submodules(tx, (_read_manifest(tx) or {}).get("git") or {},
+                         log, "switch")
+    result = tx.run(["docker", "compose", "-p", tx.project, "up", "-d"],
+                    cwd=tx.hub_dir, log_path=tx.log("up"),
+                    timeout=tx.budgets.up, secrets=secrets)
+    if result.returncode != 0:
+        raise TxError("switch",
+                      f"docker compose -p {tx.project} up -d a échoué "
+                      f"(code {result.returncode})",
+                      remedy="voir logs/up.log dans le dossier du job")
+
+
+def check_health(tx: HubTx, *, expected: str) -> engine_proc.HealthResult:
+    """Porte de santé sur ``/api/health`` : status sain et numéro de version
+    attendu (spéc §7-5), plafond ``budgets.health``."""
+    port = env_manager.read_env(tx.hub_dir / ".env").get("HUB_API_PORT") or "8000"
+    return engine_proc.health_gate(
+        f"http://127.0.0.1:{port}/api/health",
+        expected_version=str(expected) if expected else None,
+        max_wait=tx.budgets.health, probe=tx.probe, sleep=tx.sleep)
+
+
+# Rétention = 1 (spéc §13) : ces états terminaux portent encore un point de
+# restauration purgable quand un job plus récent réussit.
+_RESTORE_KEEP_STATES = ("succeeded", "rolled_back", "failed")
+
+
+def purge_previous_restore_points(journal_root: Path, subject: str,
+                                  keep_job_id: str, *, run=None,
+                                  log_path: Path | None = None) -> list[str]:
+    """Pour les autres jobs ``succeeded``/``rolled_back``/``failed`` du même
+    sujet : retire leur ``restore/`` et leurs tags ``:rollback-*`` (les tags
+    sont lus dans leur manifeste). Retourne les identifiants purgés."""
+    purged: list[str] = []
+    keep = str(keep_job_id)
+    for job in engine_journal.list_jobs(journal_root, limit=500):
+        job_id = str(job.get("id"))
+        if job_id == keep or job.get("subject") != subject:
+            continue
+        if str(job.get("state")) not in _RESTORE_KEEP_STATES:
+            continue
+        restore = Path(journal_root) / job_id / "restore"
+        manifest = None
+        try:
+            manifest = json.loads(
+                (restore / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = None
+        if not manifest and not restore.exists():
+            continue
+        if run is not None and manifest and log_path is not None:
+            project = manifest.get("project")
+            for service, tag in manifest.get("images") or []:
+                if project:
+                    run(["docker", "rmi", f"{project}-{service}:{tag}"],
+                        log_path=log_path, timeout=_IMAGE_INSPECT_TIMEOUT)
+        shutil.rmtree(restore, ignore_errors=True)
+        purged.append(job_id)
+    return purged
+
+
+def succeed(tx: HubTx, reason: str) -> None:
+    """Verdict positif : état ``succeeded`` (verdict complet), purge des
+    points de restauration ANTÉRIEURS — le nouveau devient « le précédent »
+    (rétention = 1, spéc §13) —, libération des worktrees et suppression du
+    dossier de travail."""
+    plan = dict(tx.job.get("plan") or {})
+    from_version = plan.get("from_version")
+    to_version = plan.get("to_version")
+    detail = "simulation : aucun changement appliqué" if reason == "dry_run" \
+        else f"Hub mis à jour : {from_version} → {to_version}"
+    _save(tx, "succeeded",
+          verdict=_verdict(reason, detail, from_version=from_version,
+                           to_version=to_version, remedy=None))
+    purge_previous_restore_points(tx.journal_root, str(tx.job.get("subject")),
+                                  str(tx.job["id"]), run=tx.run,
+                                  log_path=tx.log("purge"))
+    engine_git.release_worktrees(tx.run, _worktree_items(tx),
+                                 log_path=tx.log("workspace"))
+    shutil.rmtree(tx.work_dir, ignore_errors=True)
+
+
+def _switch_began(tx: HubTx) -> bool:
+    """Vrai si l'événement ``switch_started`` est au journal : la borne de
+    reprise (les commandes de bascule ont pu toucher le vivant)."""
+    return any(event.get("type") == "switch_started"
+               for event in engine_journal.read_events(tx.journal_root,
+                                                       str(tx.job["id"])))
+
+
+def _fail_before_switch(tx: HubTx, plan: dict, error: TxError) -> None:
+    """Échec avant la bascule : rien de vivant n'a été modifié — ``failed``
+    avec la catégorie de l'erreur, espace de travail purgé et ``restore/``
+    retiré."""
+    _fail(tx, error, from_version=plan.get("from_version"),
+          to_version=plan.get("to_version"))
+    engine_git.release_worktrees(tx.run, _worktree_items(tx),
+                                 log_path=tx.log("workspace"))
+    shutil.rmtree(tx.work_dir, ignore_errors=True)
+    shutil.rmtree(tx.job_dir / "restore", ignore_errors=True)
+
+
+def _after_switch_failure(tx: HubTx, cause: str) -> int:
+    """Échec après la borne de bascule. La tâche 10 y branche le retour
+    arrière automatique ; en attendant, l'échec est journalisé tel quel et
+    le point de restauration reste en place."""
+    plan = dict(tx.job.get("plan") or {})
+    _save(tx, "failed",
+          verdict=_verdict("post_switch", cause,
+                           from_version=plan.get("from_version"),
+                           to_version=plan.get("to_version")),
+          error=cause)
+    return 1
+
+
+def _run_approved(tx: HubTx) -> int:
+    """La suite d'un job approuvé : approbation des valeurs → point de
+    restauration → bascule → porte de santé → succès. Une ``TxError`` avant
+    la borne de bascule termine en ``failed`` (nettoyage complet) ; après,
+    en retour arrière (tâche 10)."""
+    request = dict(tx.job.get("request") or {})
+    if not (request.get("approved") or request.get("auto_approve")):
+        return 1                       # attend l'approbation : ne se poursuit pas seul
+    plan = dict(tx.job.get("plan") or {})
+    try:
+        approve(tx, dict(request.get("values") or {}))
+        create_restore_point(tx)
+        switch(tx)
+    except TxError as error:
+        if _switch_began(tx):
+            return _after_switch_failure(tx, error.detail or error.reason)
+        _fail_before_switch(tx, plan, error)
+        return 1
+    health = check_health(tx, expected=str(plan.get("to_version") or ""))
+    if not health.ok:
+        return _after_switch_failure(
+            tx, f"porte de santé non passée : {health.detail}")
+    succeed(tx, "updated")
+    return 0
+
+
+def execute(tx: HubTx) -> int:
+    """Pilote le job selon son état, en boucle jusqu'à un état qui ne se
+    poursuit pas seul. Retourne 0 si ``succeeded``, 1 sinon (3 si
+    ``rolled_back``, à partir de la tâche 10)."""
+    while True:
+        state = str(tx.job.get("state") or "")
+        if state == "queued":
+            prepare(tx)
+            continue
+        if state == "awaiting_approval":
+            return _run_approved(tx)
+        if state == "succeeded":
+            return 0
+        return 1
