@@ -14,11 +14,33 @@ _console = Console()
 
 PACKAGES = {"api": "poulidor/socle-api", "web": "poulidor/socle-web"}
 
+# (contexte de build, Dockerfile) de chaque image, relatifs à la racine du
+# socle — dans l'ordre de PACKAGES : l'image api se bâtit de la racine, la
+# web depuis son dossier ``images/web``.
+_SOCLE_BUILDS = {"api": (".", "images/api/Dockerfile"),
+                 "web": ("images/web", "images/web/Dockerfile")}
+
 # Budget par défaut du build d'UNE image de base (secondes). Le build passe
 # par utils.run_shell (sortie streamée dans la console de l'appelant, donc
 # aussi dans le TUI) dont la limite par défaut est 120 s : elle tuerait le
 # build en cours — même écart que le premier boot du Hub (cf. hub_make).
 SOCLE_BUILD_TIMEOUT = 1800
+
+
+def socle_build_commands(version: str) -> list[list[str]]:
+    """Commandes de build local des images ``poulidor/socle-{api,web}:<version>``
+    — une par image, dans l'ordre de :data:`PACKAGES`, à lancer avec la
+    racine du socle en ``cwd`` (Dockerfile et contexte y sont relatifs).
+
+    Fonction pure (ni disque, ni docker) : ``socle_build`` (CLI) et le moteur
+    de jobs l'appellent tous les deux — mêmes tags, mêmes ``build-arg``, le
+    contexte passé par ``cwd`` ; aucune duplication des commandes."""
+    return [
+        ["docker", "build", "-f", _SOCLE_BUILDS[kind][1],
+         "--build-arg", f"SOCLE_VERSION={version}", "-t", f"{image}:{version}",
+         _SOCLE_BUILDS[kind][0]]
+        for kind, image in PACKAGES.items()
+    ]
 
 
 def find_socle_dir() -> Path:
@@ -80,18 +102,14 @@ def socle_build(force: bool = False, dry_run: bool = False, *,
     if not version:
         con.print("[red]VERSION HUBsocle introuvable[/red]")
         return 1
-    ctx_api = socle
-    ctx_web = socle / "images" / "web"
-    for kind, image in PACKAGES.items():
+    # les commandes viennent de socle_build_commands (racine du socle en cwd) :
+    # une par image de PACKAGES, dans le même ordre.
+    for (kind, image), cmd in zip(PACKAGES.items(), socle_build_commands(version)):
         tag = f"{image}:{version}"
-        ctx = ctx_api if kind == "api" else ctx_web
-        dockerfile = "images/api/Dockerfile" if kind == "api" else "Dockerfile"
         if _image_exists(tag) and not force:
             con.print(f"[green]✓ {tag} existe déjà (cache)[/green] — --force pour rebâtir")
             continue
-        cmd = ["docker", "build", "-f", str(ctx / dockerfile),
-               "--build-arg", f"SOCLE_VERSION={version}", "-t", tag, str(ctx)]
-        rc = utils.run_shell(cmd, dry_run=dry_run, console=con, timeout=budget)
+        rc = utils.run_shell(cmd, cwd=socle, dry_run=dry_run, console=con, timeout=budget)
         if rc == 124:
             con.print(f"[red]⏳ Timeout ({budget}s) sur le build de {tag} — relance `./hubctl socle build` (le cache Docker conserve l'avancement).[/red]")
             return rc
