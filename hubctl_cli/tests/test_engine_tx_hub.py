@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+"""Tests de engine_tx — préparation de la mise à jour du Hub (tâche 8 du
+plan « refonte du système de mise à jour », spéc §7-1).
+
+La préparation ne touche RIEN de vivant : fetch par HTTPS sur URL explicite
+(PAT jamais en argv), cible figée (SHA), espace de travail = méta complet
+avec sous-modules aux SHA figés, .env final calculé UNE fois (0600), build
+par ``docker compose -p <projet> build`` DANS l'espace de travail, images
+attendues vérifiées AVANT toute approbation, étapes hôte détectées. Sorties :
+``awaiting_approval``, ``blocked_host_step``, ``succeeded``
+(``already_up_to_date`` / ``dry_run``) ou ``failed``
+(prechecks/disk/source/build/image_missing).
+
+Les helpers de ce fichier (``_tx``, ``_ready_to_approve``, ``_unhealthy``,
+``_healthy``, ``COMPOSE_WITH_REQUIRED_BRAND_NEW``) sont réutilisés par les
+tâches 9 à 11.
+"""
+import dataclasses
+import json
+import os
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hubctl_cli import engine_journal as jrn
+from hubctl_cli import engine_proc as proc
+from hubctl_cli import engine_tx as txmod
+from hubctl_cli import hub_state
+from hubctl_cli.tests import engine_helpers as helpers
+
+
+COMPOSE_WITH_REQUIRED_BRAND_NEW = """services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      BRAND_NEW: ${BRAND_NEW:?réponse attendue à l'approbation}
+  hub-api:
+    build:
+      context: ./docker
+  hub-frontend:
+    build:
+      context: ./frontend
+"""
+
+
+# ── Helpers partagés (tâches 9 à 11) ─────────────────────────────────────────
+
+
+def _unhealthy(url, *, timeout=0.0):
+    """Sonde jamais saine : la porte de santé ne passe pas."""
+    return {"status": "starting", "version": "0.0.0"}
+
+
+def _healthy(version):
+    """Sonde toujours saine, avec le numéro de version donné."""
+    def probe(url, *, timeout=0.0):
+        return {"status": "healthy", "version": version}
+    return probe
+
+
+def _tx(fx, runner, *, host_check=None, job_id=None, request=None) -> txmod.HubTx:
+    """HubTx de test sur la fixture (job existant ou neuf)."""
+    if job_id is not None:
+        job = jrn.read_job(fx.journal_root, job_id)
+    else:
+        job = helpers.new_hub_job(fx, request=request)
+    return txmod.HubTx(
+        parc_root=fx.parc, state_root=fx.state_root, job=job, run=runner,
+        probe=_unhealthy,
+        host_check=host_check if host_check is not None else (lambda *a, **k: []),
+        budgets=proc.Budgets(),
+    )
+
+
+def _ready_to_approve(tmp_path, version="3.101.0"):
+    """(fixture, exécuteur, transaction) prêts pour l'approbation : release
+    publiée, prepare déjà joué, job en awaiting_approval et approuvé."""
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, version)
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner, request={"approved": True})
+    plan = txmod.prepare(tx)
+    assert plan is not None, tx.job.get("verdict")
+    assert tx.job["state"] == "awaiting_approval"
+    return fx, runner, tx
+
+
+# ── Le plan demandé des valeurs obligatoires AVANT toute bascule ─────────────
+
+
+def test_missing_required_env_is_asked_before_switch(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0",
+                            env_example="POSTGRES_PASSWORD=change\nAPPS_HOST_PATH=\nHUB_API_PORT=8000\nBRAND_NEW=\n",
+                            compose=COMPOSE_WITH_REQUIRED_BRAND_NEW)
+    runner = helpers.HybridRunner()
+    tx = txmod.HubTx(parc_root=fx.parc, state_root=fx.state_root,
+                     job=helpers.new_hub_job(fx), run=runner, probe=_unhealthy,
+                     host_check=lambda *a, **k: [], budgets=proc.Budgets())
+    plan = txmod.prepare(tx)
+    assert plan["env"]["missing_required"] == ["BRAND_NEW"] and plan["to_version"] == "3.101.0"
+    assert tx.job["state"] == "awaiting_approval"
+    assert not [c for c, _ in runner.calls if c[0] == "docker" and c[1] in ("tag", "exec")]
+    # le .env de travail existe en 0600, valeurs vivantes conservées
+    work_env = tx.work_dir / "HUB_base" / ".env"
+    text = work_env.read_text()
+    assert "POSTGRES_PASSWORD=secret" in text and "BRAND_NEW=" in text
+    assert os.stat(work_env).st_mode & 0o777 == 0o600
+
+
+# ── La préparation ne touche jamais l'arbre vivant ───────────────────────────
+
+
+def test_prepare_builds_plan_without_touching_live_tree(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    target_sha = helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner)
+    plan = txmod.prepare(tx)
+    # le plan : de→à, SHA figé, images attendues, projet compose
+    assert plan["from_version"] == "3.100.0" and plan["to_version"] == "3.101.0"
+    assert plan["target_sha"] == target_sha and plan["already_up_to_date"] is False
+    assert plan["project"] == "hub_base"
+    assert plan["images_expected"] == ["hub_base-hub-api:latest",
+                                       "hub_base-hub-frontend:latest"]
+    assert plan["host_steps"] == [] and plan["env"]["missing_required"] == []
+    # le vivant est intact : VERSION inchangée, arbre suivi propre
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=fx.parc,
+                            capture_output=True, text=True, check=True).stdout
+    assert not [line for line in status.splitlines() if not line.startswith("??")]
+    # UN build, dans l'espace de travail ; aucune commande docker sous le vivant
+    builds = [(c, kw) for c, kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert len(builds) == 1 and builds[0][0][:5] == ["docker", "compose", "-p", "hub_base", "build"]
+    assert str(tx.work_dir) in str(builds[0][1]["cwd"])
+    assert not [(c, kw) for c, kw in runner.calls
+                if c[0] == "docker" and kw.get("cwd") and str(fx.hub_dir) in str(kw["cwd"])]
+    # les images attendues sont vérifiées localement avant l'approbation
+    inspects = [c for c, _ in runner.calls if c[:3] == ["docker", "image", "inspect"]]
+    assert [c[3] for c in inspects] == ["hub_base-hub-api:latest",
+                                        "hub_base-hub-frontend:latest"]
+    # plan figé sur disque et dans le job
+    assert json.loads((tx.job_dir / "plan.json").read_text(encoding="utf-8")) == plan
+    assert tx.job["plan"] == plan and tx.job["state"] == "awaiting_approval"
+
+
+def test_prepare_already_up_to_date_ends_succeeded(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)   # vivant déjà à la tête du remote
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner)
+    plan = txmod.prepare(tx)
+    assert tx.job["state"] == "succeeded"
+    assert tx.job["verdict"]["reason"] == "already_up_to_date"
+    assert plan["already_up_to_date"] is True
+    assert not [c for c, _ in runner.calls if c[0] == "docker"]
+    assert not tx.work_dir.exists()
+
+
+# ── Les gardes qui terminent en failed, avant toute mutation ─────────────────
+
+
+def test_prepare_prechecks_failure_ends_failed_before_any_mutation(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    # arbre suivi sali dans le vivant : le gitlink HUB_base du méta diverge
+    (fx.hub_dir / "CHANGELOG.md").write_text("modif locale non commitée\n")
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner)
+    plan = txmod.prepare(tx)
+    assert plan is None
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "prechecks"
+    assert tx.job["verdict"]["remedy"]
+    assert not [c for c, _ in runner.calls if c[0] == "docker"]
+    assert not tx.work_dir.exists()
+
+
+def test_prepare_disk_guard_fails_closed(tmp_path, monkeypatch):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner)
+    disk = SimpleNamespace(percent_free=3.0, free=3 * 1024**3,
+                           total=100 * 1024**3, used=97 * 1024**3)
+    monkeypatch.setattr(txmod.hub_state, "get_disk_usage", lambda: disk)
+    plan = txmod.prepare(tx)
+    assert plan is None
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "disk"
+    assert not [c for c, _ in runner.calls if "fetch" in c]  # rien n'a été fetché
+
+
+# ── Échecs de build et d'image, dans l'espace de travail ─────────────────────
+
+
+def test_prepare_build_failure_ends_failed(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner(
+        script={"docker": lambda cmd, kw: proc.CmdResult(returncode=1)})
+    tx = _tx(fx, runner)
+    plan = txmod.prepare(tx)
+    assert plan is None
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "build"
+    # aucune bascule : le vivant reste en 3.100.0
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
+    assert not [c for c, _ in runner.calls
+                if c[:2] == ["docker", "compose"] and "build" not in c]
+
+
+def test_prepare_expected_image_missing_ends_failed(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+
+    def no_images(cmd, kw):
+        return proc.CmdResult(returncode=1) if cmd[1:3] == ["image", "inspect"] \
+            else proc.CmdResult(returncode=0)
+
+    runner = helpers.HybridRunner(script={"docker": no_images})
+    tx = _tx(fx, runner)
+    plan = txmod.prepare(tx)
+    assert plan is None
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "image_missing"
+    inspects = [c for c, _ in runner.calls if c[:3] == ["docker", "image", "inspect"]]
+    assert len(inspects) == 2  # chaque image attendue a été contrôlée
+
+
+def test_dry_run_releases_workspace_and_succeeds(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner()
+    tx = dataclasses.replace(_tx(fx, runner), dry_run=True)
+    plan = txmod.prepare(tx)
+    assert plan["already_up_to_date"] is False
+    assert tx.job["state"] == "succeeded" and tx.job["verdict"]["reason"] == "dry_run"
+    assert not tx.work_dir.exists()  # espace de travail purgé
+
+
+# ── Lecture du compose ───────────────────────────────────────────────────────
+
+
+def test_build_services_in_file_order_and_skips_image_only():
+    text = """services:
+  front:
+    image: nginx:1
+  api:
+    build:
+      context: ./api
+  db:
+    image: postgres:16-alpine
+  worker:
+    build:
+      context: ./worker
+"""
+    assert txmod.build_services(text) == ["api", "worker"]
+
+
+def test_build_services_on_real_hub_compose():
+    compose_file = hub_state.HUB_DIR / "docker-compose.yml"
+    if not compose_file.exists():
+        pytest.skip("HUB_base/docker-compose.yml absent (hors parc réel)")
+    services = txmod.build_services(compose_file.read_text(encoding="utf-8"))
+    # hub-api et hub-frontend, dans l'ordre du fichier (Ruling : hub-dns,
+    # construit depuis le chantier B, apparaît aussi dans le résultat).
+    assert "hub-api" in services and "hub-frontend" in services
+    assert services.index("hub-api") < services.index("hub-frontend")
+
+
+def test_image_name_matches_compose_default_naming():
+    assert txmod.image_name("hub_base", "hub-api") == "hub_base-hub-api:latest"
+    assert txmod.image_name("hub_base", "hub-api", tag="rollback-3.100.0") \
+        == "hub_base-hub-api:rollback-3.100.0"
+
+
+def test_db_target_reads_live_env(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    tx = _tx(fx, helpers.HybridRunner())
+    assert txmod.db_target(tx) == ("hub-db", "hubadmin", "hub_auth")
+    helpers.set_hub_env(fx, "POSTGRES_USER=admin\nPOSTGRES_DB=hub_prod\n")
+    assert txmod.db_target(tx) == ("hub-db", "admin", "hub_prod")
+
+
+# ── Le PAT ne transite jamais par argv ───────────────────────────────────────
+
+
+def test_prepare_never_passes_pat_in_argv(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    pat = "ghp_secret_token_42"
+    fx.state_root.mkdir(parents=True, exist_ok=True)
+    (fx.state_root / "update_source.json").write_text(
+        json.dumps({"url": str(fx.remote_meta)}), encoding="utf-8")
+    pat_path = fx.state_root / "update_source.pat"
+    pat_path.write_text(f"{pat}\n", encoding="utf-8")
+    os.chmod(pat_path, 0o600)
+    runner = helpers.HybridRunner()
+    tx = _tx(fx, runner)
+    plan = txmod.prepare(tx)
+    assert plan["source_url"] == str(fx.remote_meta)
+    assert tx.job["state"] == "awaiting_approval"
+    for cmd, kw in runner.calls:
+        assert pat not in " ".join(cmd)                      # jamais en argv
+        env = kw.get("env") or {}
+        assert pat not in " ".join(str(v) for v in env.values())  # jamais en clair
+    # l'authentification passe par GIT_CONFIG_* (en-tête par commande)
+    fetch_envs = [kw.get("env") or {} for cmd, kw in runner.calls
+                  if cmd[0] == "git" and "fetch" in cmd]
+    assert any(e.get("GIT_CONFIG_KEY_0") == "http.extraheader" for e in fetch_envs)
