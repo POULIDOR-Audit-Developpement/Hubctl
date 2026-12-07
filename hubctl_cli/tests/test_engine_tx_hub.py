@@ -477,3 +477,89 @@ def test_failure_before_switch_ends_failed_and_cleans_workdir(tmp_path):
     # rien de vivant n'a bougé ; espace de travail et restore/ sont retirés
     assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
     assert not tx.work_dir.exists() and not (tx.job_dir / "restore").exists()
+
+
+# ── Tâche 10 : échecs après la bascule et retour arrière, base comprise ──────
+
+
+def test_health_timeout_rolls_back_with_db_restore(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    tx.probe = _unhealthy            # la nouvelle version ne redevient jamais saine
+    assert txmod.execute(tx) == 3
+    cmds = [" ".join(c) for c, _ in runner.calls]
+    assert any("pg_terminate_backend" in c for c in cmds)
+    assert any(c.startswith("docker exec hub-db psql") and "DROP DATABASE" in c for c in cmds)
+    assert any("CREATE DATABASE" in c for c in cmds)
+    replay = next(k for c, k in runner.calls if "ON_ERROR_STOP=1" in c)
+    assert replay["stdin_path"].name == "hub_auth.sql"
+    assert tx.job["state"] == "rolled_back" and tx.job["verdict"]["reason"] == "rolled_back"
+    assert helpers.meta_head(fx) != tx.job["plan"]["target_sha"]     # le méta vivant est revenu
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
+    values = env.parse_env((fx.hub_dir / ".env").read_text(encoding="utf-8"))
+    assert values == env.parse_env(helpers.DEFAULT_LIVE_ENV)         # .env restauré
+
+
+def test_rollback_failure_keeps_restore_point_and_ends_rollback_failed(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    tx.probe = _unhealthy
+    # le replay du dump rend 1 : le retour arrière échoue
+    runner.script["docker"] = lambda cmd, kw: (
+        proc.CmdResult(returncode=1) if "ON_ERROR_STOP=1" in cmd
+        else proc.CmdResult(returncode=0))
+    assert txmod.execute(tx) == 1
+    assert tx.job["state"] == "rollback_failed"
+    assert tx.job["verdict"]["reason"] == "rollback_failed"
+    assert tx.job["verdict"]["remedy"]                    # procédure manuelle affichée
+    assert (tx.job_dir / "restore" / "manifest.json").exists()   # conservé
+
+
+def test_rollback_checks_the_replay_return_code(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    tx.probe = _unhealthy
+    runner.script["docker"] = lambda cmd, kw: (
+        proc.CmdResult(returncode=1) if "ON_ERROR_STOP=1" in cmd
+        else proc.CmdResult(returncode=0))
+    assert txmod.execute(tx) == 1
+    assert tx.job["state"] != "rolled_back"               # jamais « ✓ Rollback » mensonger
+    replay = next((c, k) for c, k in runner.calls if "ON_ERROR_STOP=1" in c)
+    assert replay[1]["stdin_path"].name == "hub_auth.sql"  # le dump entier, en stdin
+
+
+def test_health_gate_expects_from_version_after_rollback(tmp_path, monkeypatch):
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    tx.probe = _unhealthy
+    expected_seen = []
+
+    def spy(t, *, expected):
+        expected_seen.append(expected)
+        if len(expected_seen) == 1:
+            return proc.HealthResult(ok=False, detail="nouvelle version jamais saine")
+        return proc.HealthResult(ok=True, detail="ancienne version saine",
+                                 version=expected)
+
+    monkeypatch.setattr(txmod, "check_health", spy)
+    assert txmod.execute(tx) == 3
+    # première porte : la cible ; porte rejouée après bascule : la version d'origine
+    assert expected_seen == ["3.101.0", "3.100.0"]
+    assert tx.job["state"] == "rolled_back"
+
+
+def test_rollback_without_restore_point_ends_rollback_failed(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    # aucun point de restauration : le retour arrière échoue fermé
+    txmod.rollback(tx, cause="essai sans filet")
+    assert tx.job["state"] == "rollback_failed"
+    assert tx.job["verdict"]["remedy"]
+    assert not [c for c, _ in runner.calls if c[0] == "docker"]   # rien n'a été tenté
+
+
+def test_successful_rollback_purges_its_restore_point(tmp_path):
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    tx.probe = _unhealthy
+    assert txmod.execute(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    # rétention = 1 : le point de restauration consommé est purgé (tags et restore/)
+    assert not (tx.job_dir / "restore").exists()
+    assert [c for c, _ in runner.calls if c[:2] == ["docker", "rmi"]] == [
+        ["docker", "rmi", "hub_base-hub-api:rollback-3.100.0"],
+        ["docker", "rmi", "hub_base-hub-frontend:rollback-3.100.0"]]
