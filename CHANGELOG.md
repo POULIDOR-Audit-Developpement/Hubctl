@@ -1,3 +1,60 @@
+## [0.29.0] - 7 décembre 2026
+
+### ⚡ Moteur transactionnel de mise à jour du Hub (livraison 1 de la refonte)
+- Nouveau moteur sur l'hôte, dans le démon `hubctl update --serve` (unité systemd
+  inchangée) : chaque mise à jour est un **job journalisé sur disque**
+  (`~/.config/hubctl/journal/<id>/` : `job.json`, `events.jsonl`, `plan.json`,
+  `logs/`, `restore/`), exécuté dans un sous-processus neuf (`hubctl engine run
+  <id>`) et repris automatiquement après coupure ou redémarrage. Modules
+  `engine_proc`, `engine_journal`, `engine_git`, `engine_env`, `engine_host`,
+  `engine_tx`, `engine`, `engine_client` (stdlib uniquement).
+- **Transaction en six étapes** : préparer sans rien toucher de vivant (fetch
+  HTTPS + PAT sur une URL explicite, espace de travail en worktrees détachés,
+  fusion du `.env` avec variables obligatoires, build des images marquées,
+  détection des étapes hôte, plan) → approbation (plan, valeurs manquantes) →
+  point de restauration (images re-marquées, `pg_dump` en 0600, `.env`) →
+  bascule courte → porte de santé avec numéro de version attendu → terminé, ou
+  **retour arrière automatique base comprise** (connexions terminées,
+  `DROP`/`CREATE` puis replay à code vérifié, santé de l'ancienne version
+  revérifiée). Rétention : un point de restauration par composant.
+- **Étapes hôte** : détectées sans privilège par `install.sh --check` (nouveau
+  mode du méta) ; une étape requise bloque **avant toute modification**
+  (`blocked_host_step`) avec l'unique consigne `sudo ./install.sh`, puis la
+  mise à jour reprend.
+- **Reprise** : au démarrage du démon, un job coupé dont la bascule avait
+  commencé est ramené en arrière ; coupé avant, il reste reprenable. Les jobs
+  en attente expirent au bout de 24 h.
+- **Source des mises à jour** : `hubctl update --set-source <url>
+  [--set-source-pat-stdin]` et `--show-source` (défaut : `origin` du méta
+  vivant, normalisé en HTTPS ; PAT dans `~/.config/hubctl/update_source.pat`,
+  0600, jamais en `argv` ni dans un journal). Le fetch ne passe jamais par
+  l'origin SSH d'un clone et ne récursive jamais dans les sous-modules.
+- `hubctl update hub [--yes]` devient un **client du moteur** : plan affiché,
+  confirmation au terminal (`--yes` requis sans terminal), suivi des étapes,
+  codes 0 (succès), 1 (échec), 2 (approbation refusée), 3 (retour arrière),
+  4 (moteur injoignable ou ancien démon). La commande tolère la coupure courte
+  du démon au passage de témoin : un job qui change le code du moteur le
+  relance, puis le suivi reprend.
+- **Routes du démon** : `/jobs` (création, lecture, événements, approbation,
+  recheck, resume, annulation) et `/health` avec la clé `engine` ;
+  `/update/run` et `/update/job` deviennent des adaptateurs — l'interface
+  actuelle du Hub fonctionne sans changement de HUB_base ; `/stats` et
+  `/repair/*` inchangés. Un seul job à la fois (409).
+- Retrait de l'ancien flux `_update_hub_via_meta` (pull → build → up, retour
+  arrière sans restauration de base). Gardes croisées : la réparation nocturne
+  one-shot refuse de démarrer pendant un job moteur actif, `create_job` refuse
+  pendant un cycle de réparation en cours.
+- Garde du cycle de réparation **par dossier d'état** : plus de `409` injustifié quand
+  un second cycle est demandé pendant que le premier termine son journal (flake
+  de trois suites complètes), et deux serveurs d'un même processus ne se
+  bloquent plus mutuellement.
+- Budgets par étape réglables (`HUBCTL_ENGINE_BUDGET_FETCH`, `_BUILD`, `_UP`,
+  `_HEALTH`, `_DUMP`, `_HOST_CHECK`), arrêt par groupe de processus.
+- Tests : suite **1276 passed, 0 failed, 7 skipped** (1132 avant). Recette VM
+  Debian 12 à l'état publié : mise à jour réelle, `SIGKILL` du démon en pleine
+  bascule → retour arrière, garde disque (commande et moteur), étape hôte
+  bloquante puis reprise, release qui ne démarre pas → retour arrière avec
+  restauration de la base, passage de témoin, bouton du Hub par l'API du Hub.
 ## [0.28.2] - 3 décembre 2026
 
 ### ⚡ `update serve` : collecte de statut parallélisée (~11 s → ~2 s)
