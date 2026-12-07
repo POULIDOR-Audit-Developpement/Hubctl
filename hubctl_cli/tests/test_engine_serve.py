@@ -490,10 +490,14 @@ def test_routes_jobs_crud_and_transitions(server, port):
     assert view["request"]["approved"] is True
     assert view["request"]["values"] == {"BRAND_NEW": "valeur"}
 
-    # recheck / resume : les drapeaux de reprise
+    # recheck / resume : les drapeaux de reprise, acceptés dans LEUR état
+    # d'attente (ailleurs : 409 — test_resume_refused_outside_interrupted
+    # et test_recheck_refused_outside_blocked_host_step)
+    jrn.set_state(server.journal_root, job_id, "blocked_host_step")
     code, _ = _request(port, "POST", f"/jobs/{job_id}/recheck", body={})
     assert code == 200
     assert _request(port, "GET", f"/jobs/{job_id}")[1]["request"]["recheck"] is True
+    jrn.set_state(server.journal_root, job_id, "interrupted")
     code, _ = _request(port, "POST", f"/jobs/{job_id}/resume", body={})
     assert code == 200
     assert _request(port, "GET", f"/jobs/{job_id}")[1]["request"]["resume"] is True
@@ -519,6 +523,44 @@ def test_cancel_of_running_job_is_409(server, port):
     code, payload = _request(port, "POST", f"/jobs/{job['id']}/cancel", body={})
     assert code == 409
     assert jrn.read_job(server.journal_root, job["id"])["state"] == "running"
+
+
+# ── Reprise et recontrôle : refusés hors de leur état d'attente ─────────────
+# Les drapeaux resume et recheck sont consommés UNE fois, par le job, au
+# moment de reprendre. Posés hors de leur état d'attente, ils resteraient
+# sans consommateur jusqu'à la prochaine interruption du job — un double
+# clic dans la fenêtre de consommation en posait un périmé.
+
+
+@pytest.mark.parametrize("state", [
+    "queued", "running", "awaiting_approval", "blocked_host_step", "succeeded"])
+def test_resume_refused_outside_interrupted(server, port, state):
+    """POST /jobs/<id>/resume hors de ``interrupted`` → 409 : le détail dit
+    l'état courant et l'état attendu (forme du 409 de cancel) ; rien n'est
+    écrit — ni l'état, ni le drapeau."""
+    job = jrn.create_job(server.journal_root, kind="hub", subject="hub", request={})
+    jrn.set_state(server.journal_root, job["id"], state)
+    code, payload = _request(port, "POST", f"/jobs/{job['id']}/resume", body={})
+    assert code == 409
+    assert payload["detail"] == (f"job en {state} : reprise impossible — "
+                                 "le job doit être en interrupted")
+    stored = jrn.read_job(server.journal_root, job["id"])
+    assert (stored["state"], stored.get("request", {}).get("resume")) == (state, None)
+
+
+@pytest.mark.parametrize("state", [
+    "queued", "running", "awaiting_approval", "interrupted", "succeeded"])
+def test_recheck_refused_outside_blocked_host_step(server, port, state):
+    """POST /jobs/<id>/recheck hors de ``blocked_host_step`` → 409 : le
+    détail dit l'état courant et l'état attendu ; rien n'est écrit."""
+    job = jrn.create_job(server.journal_root, kind="hub", subject="hub", request={})
+    jrn.set_state(server.journal_root, job["id"], state)
+    code, payload = _request(port, "POST", f"/jobs/{job['id']}/recheck", body={})
+    assert code == 409
+    assert payload["detail"] == (f"job en {state} : recontrôle impossible — "
+                                 "le job doit être en blocked_host_step")
+    stored = jrn.read_job(server.journal_root, job["id"])
+    assert (stored["state"], stored.get("request", {}).get("recheck")) == (state, None)
 
 
 def test_approve_refuses_token_shaped_value(server, port):

@@ -160,6 +160,14 @@ RUNNABLE_STATES = frozenset(
     {"queued", "awaiting_approval", "blocked_host_step", "interrupted",
      "rolling_back"})
 
+# Transitions d'attente : pour chaque drapeau de reprise, l'état EXACT où il
+# a un sens et le nom de l'action dans le refus. Ailleurs, il ne serait
+# consommé qu'à la prochaine interruption du job (le job le consomme UNE
+# fois, en reprenant) : un double clic dans la fenêtre de consommation en
+# posait un périmé — la route n'accepte le clic que dans cet état (409 sinon).
+_WAITING_STATES = {"resume": ("interrupted", "reprise"),
+                   "recheck": ("blocked_host_step", "recontrôle")}
+
 # Refus d'un sujet de job d'app à la soumission (démon) : validation
 # minimale, la vraie validation de l'identité vit dans le job.
 _APP_SUBJECT_ERROR = (
@@ -1249,6 +1257,12 @@ class UpdateHandler(BaseHTTPRequestHandler):
         """POST /jobs (soumission) et /jobs/<id>/{approve,recheck,resume,
         cancel} (transitions d'attente) — même auth que /update/*.
 
+        ``resume`` n'est accepté que sur un job ``interrupted``, ``recheck``
+        que sur un job ``blocked_host_step`` : ailleurs 409 (le détail dit
+        l'état courant et l'état attendu), rien n'est écrit — posé hors de
+        son état d'attente, le drapeau resterait sans consommateur jusqu'à la
+        prochaine interruption du job.
+
         Soumission d'un job d'app : le body porte en plus ``mode``,
         ``identity`` et ``values`` (:func:`_app_request`), repris tels quels
         dans la demande du job. Un job ``hub`` ne les lit pas — sa demande
@@ -1292,6 +1306,16 @@ class UpdateHandler(BaseHTTPRequestHandler):
                                                error="annulé")
             shutil.rmtree(self.server.work_root / job_id, ignore_errors=True)
             return self._send_json(200, job_view(updated, journal_root=journal))
+        if action in _WAITING_STATES:
+            # le clic n'a de sens que dans l'état d'attente de son drapeau :
+            # posé ailleurs, celui-ci resterait sans consommateur jusqu'à la
+            # prochaine interruption du job
+            expected, label = _WAITING_STATES[action]
+            state = str(job.get("state"))
+            if state != expected:
+                return self._send_json(
+                    409, {"detail": f"job en {state} : {label} impossible — "
+                                    f"le job doit être en {expected}"})
         body = self._read_json_object() or {}
         request = dict(job.get("request") or {})
         if action == "approve":
