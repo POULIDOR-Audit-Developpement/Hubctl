@@ -415,6 +415,24 @@ def test_dispatch_atelier_close_all_retourne_rc_action(monkeypatch):
     assert rc == 1
 
 
+def test_cli_dispatch_engine_run(monkeypatch):
+    """`hubctl engine run <job-id>` (tâche 12) : sous-commande INTERNE du
+    moteur — le démon lance chaque job dans un sous-processus neuf. Le
+    dispatch appelle engine.run_job et transmet son code de retour tel
+    quel (0 réussi, 3 retour arrière, 1 échec, 2 job inconnu)."""
+    from hubctl_cli import engine
+
+    calls = {}
+
+    def fake_run_job(job_id, **kwargs):
+        calls["job_id"] = job_id
+        return 3
+
+    monkeypatch.setattr(engine, "run_job", fake_run_job)
+    assert m.main(["engine", "run", "20261207-101500-hub-hub-7f3a"]) == 3
+    assert calls == {"job_id": "20261207-101500-hub-hub-7f3a"}
+
+
 def test_dispatch_returns_1_on_error(monkeypatch):
     monkeypatch.setattr(m, "_resolve_mode", lambda args: "prod")
     with mock.patch.object(m, "action_start_all", side_effect=RuntimeError("boom")):

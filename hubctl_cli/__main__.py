@@ -9,7 +9,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.text import Text
 
-from hubctl_cli import actions, animation, atelier_serve, menu, update_serve
+from hubctl_cli import actions, animation, atelier_serve, engine, menu, update_serve
 from hubctl_cli.actions import (
     action_start_all, action_stop_all, action_restart, action_update_all, action_update,
     action_atelier, action_atelier_close_all, action_bootstrap, action_vpn,
@@ -74,6 +74,19 @@ def build_parser() -> argparse.ArgumentParser:
                                metavar="CHEMIN",
                                help="Avec --serve : fichier du token d'auth X-Atelier-Token "
                                     "(défaut : ~/.config/hubctl/atelier_token)")
+
+    # engine — point d'entrée INTERNE du moteur de jobs (tâche 12) : le
+    # démon lance chaque job dans un sous-processus neuf `hubctl engine
+    # run <id>` — pas un flux utilisateur, aucune page d'aide détaillée.
+    engine_parser = sub.add_parser(
+        "engine",
+        help="Point d'entrée interne du moteur de jobs (usage interne)")
+    engine_sub = engine_parser.add_subparsers(dest="engine_command")
+    engine_run_parser = engine_sub.add_parser(
+        "run",
+        help="Exécute le job <job-id> du journal (soumis par le démon update)")
+    engine_run_parser.add_argument("job_id", metavar="JOB_ID",
+                                   help="Identifiant du job (~/.config/hubctl/journal/<id>/)")
 
     # doctor — diagnostic des clones du parc
     doctor_parser = sub.add_parser(
@@ -802,6 +815,24 @@ def _run(args) -> int:
             )
             return 0 if ok else 1
         return setup_pools(con, yes=getattr(args, "yes", False))
+
+    if args.command == "engine":
+        # Sous-commande interne (tâche 12) : le démon soumet chaque job au
+        # sous-processus `hubctl engine run <job-id>` ; le code de retour
+        # EST le verdict (0 réussi, 3 retour arrière, 1 échec, 2 job
+        # inconnu) — le démon n'en dépend pas (état piloté par le job sur
+        # disque), il sert aux journaux et au débogage manuel.
+        if getattr(args, "engine_command", None) != "run":
+            print("❌ hubctl engine requiert : engine run <job-id> (usage interne).")
+            return 2
+        try:
+            return engine.run_job(args.job_id)
+        except KeyboardInterrupt:
+            print("\n❌ Interrompu.")
+            return 130
+        except Exception as e:
+            print(f"❌ engine run a échoué : {e}")
+            return 1
 
     # ── TUI (pas de sous-commande ou flags seuls) ──
 

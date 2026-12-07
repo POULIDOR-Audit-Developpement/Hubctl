@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+"""Point d'entrée du moteur — ``hubctl engine run <job-id>`` (tâche 12 du
+plan « refonte du système de mise à jour », spec §6, §8 et §19).
+
+Chaque job tourne dans un SOUS-PROCESSUS neuf lancé par le démon
+(``update_serve.engine_spawn``) : le code du job suit toujours le disque
+après une bascule — fin du « le démon garde son ancien code ». Ce module
+charge TOUT en tête de fichier (aucun import différé dans les modules
+``engine_*``, spec §7) : la bascule remplace les fichiers du parc sous les
+pieds du job, le code en mémoire ne mélange jamais deux versions.
+
+Passage de témoin (spec §19) : quand un job de mise à jour du Hub a fait
+changer le code de hubctl sur disque, il écrit son verdict au journal puis
+arrête son démon père — le ``Restart=on-failure`` déjà présent dans
+l'unité (INCHANGÉE) relance le code neuf, qui rattache le journal. Le
+témoin est déclenché par le JOB, jamais par le démon ; l'ouvrier du démon
+ne pose AUCUN timeout global — le job applique ses propres budgets
+(``engine_proc.Budgets``), et une coupure est rattrapée par la reprise du
+démon au redémarrage (``update_serve.recover_jobs``).
+
+Retours de :func:`run_job` (contrat du démon) : 0 si ``succeeded``,
+3 si ``rolled_back``, 1 sinon ; 2 si le job est inconnu du journal.
+"""
+import os
+import signal
+from pathlib import Path
+
+from hubctl_cli import engine_host, engine_journal, engine_proc, engine_tx
+from hubctl_cli import hub_state
+from hubctl_cli.engine_git import code_fingerprint
+
+PARENT_PID_ENV = "HUBCTL_ENGINE_PARENT_PID"
+FINGERPRINT_ENV = "HUBCTL_ENGINE_FINGERPRINT"
+
+
+def handover() -> None:
+    """Passage de témoin au démon (spec §19) — ne lève JAMAIS.
+
+    Si ``HUBCTL_ENGINE_PARENT_PID`` est posé (le job a été lancé par le
+    démon) et que l'empreinte du code de hubctl_cli VIVANT sur disque
+    (``code_fingerprint`` du dossier de ce module) diffère de
+    ``HUBCTL_ENGINE_FINGERPRINT`` (l'empreinte notée par le démon au
+    moment du spawn), alors le code a changé sous les pieds du père : le
+    job tue son père (SIGKILL) et ``Restart=on-failure`` relance le code
+    neuf, qui rattache le journal sur disque. Toute condition manquante
+    (hors démon, empreinte de référence absente, pid illisible) ou tout
+    échec (ProcessLookupError…) est ignoré : le verdict du job est déjà
+    écrit au journal, rien ne doit le masquer.
+    """
+    try:
+        pid_raw = os.environ.get(PARENT_PID_ENV)
+        expected = os.environ.get(FINGERPRINT_ENV)
+        if not pid_raw or not expected:
+            return
+        pkg_dir = Path(__file__).resolve().parent
+        if code_fingerprint(pkg_dir) == expected:
+            return  # code inchangé : le démon continue de servir
+        os.kill(int(pid_raw), signal.SIGKILL)
+    except (ValueError, OSError):
+        return
+
+
+def run_job(job_id: str, *, state_root: Path | None = None) -> int:
+    """Exécute le job ``<job-id>`` du journal (contrat du démon, tâche 12).
+
+    Charge le job (inconnu → 2, sans rien écrire) ; un ``kind`` différent
+    de ``hub`` → ``failed`` et retour 1 (cette livraison ne couvre que la
+    mise à jour du Hub, spec lot 1). Sinon : construit la transaction
+    (``engine_tx.HubTx``) avec les exécuteurs réels et les budgets lus
+    dans l'environnement, puis pilote le job via ``engine_tx.execute``
+    selon son état (préparer, reprise, approbation, bascule, retour
+    arrière). Toute exception inattendue → ``failed`` (``rollback_failed``
+    si l'état était ``rolling_back``) avec la cause dans ``error`` — le
+    journal reste la source de vérité, jamais une trace Python. Le
+    ``dry_run`` demandé voyage dans la demande du job (``request``).
+
+    Retour : 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon ; le
+    passage de témoin est tenté après l'état terminal.
+    """
+    base = (Path(state_root) if state_root is not None
+            else engine_journal.state_root())
+    journal = engine_journal.journal_root(base)
+    try:
+        job = engine_journal.read_job(journal, job_id)
+    except engine_journal.JobNotFoundError:
+        return 2
+    if str(job.get("kind") or "") != "hub":
+        engine_journal.set_state(
+            journal, job_id, "failed",
+            error=f"kind non géré par cette livraison : {job.get('kind')!r}")
+        return 1
+    request = dict(job.get("request") or {})
+    tx = engine_tx.HubTx(
+        parc_root=hub_state.PARC_ROOT,
+        state_root=base,
+        job=job,
+        run=engine_proc.run,
+        probe=engine_proc.probe_json,
+        host_check=engine_host.host_steps,
+        budgets=engine_proc.Budgets.from_env(),
+        dry_run=bool(request.get("dry_run")),
+    )
+    try:
+        engine_tx.execute(tx)
+    except Exception as error:  # toute exception inattendue : verdict explicite
+        state = ("rollback_failed"
+                 if str(tx.job.get("state")) == "rolling_back" else "failed")
+        engine_journal.set_state(journal, job_id, state, error=str(error))
+    handover()
+    final = str(engine_journal.read_job(journal, job_id).get("state") or "")
+    if final == "succeeded":
+        return 0
+    if final == "rolled_back":
+        return 3
+    return 1
