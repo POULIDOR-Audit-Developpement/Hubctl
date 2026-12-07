@@ -230,17 +230,23 @@ def target_version(run, repo: Path, sha: str, *, log_path: Path) -> str | None:
 
 
 def socle_commit_for_version(run, socle_repo: Path, version: str, *,
-                             log_path: Path, max_walk: int = 600) -> str | None:
+                             log_path: Path, max_walk: int = 600,
+                             ref: str = "main") -> str | None:
     """Commit du socle dont le fichier ``VERSION`` vaut exactement ``version``
     (comparaison exacte après strip — jamais un préfixe) : l'historique de
-    ``main`` est parcouru du plus récent au plus ancien, au plus
+    ``ref`` est parcouru du plus récent au plus ancien, au plus
     ``max_walk`` commits ; ``None`` si la version n'est pas dans la fenêtre
     (pin introuvable). Le work space d'une app se checkout ainsi à la
-    version de son pin ``APP_SOCLE_VERSION`` (livraison 2)."""
+    version de son pin ``APP_SOCLE_VERSION`` (livraison 2).
+
+    ``ref`` vaut ``main`` par défaut ; sur une installation cliente le
+    sous-module du parc est en HEAD détaché, sans branche locale — le moteur
+    y passe le ref qu'il vient de fetcher (``refs/remotes/engine/main``).
+    Un ref absent lève ``SourceError`` (jamais un ``None`` silencieux)."""
     wanted = version.strip()
     if not wanted:
         return None
-    listing = git_out(run, "rev-list", "--max-count", str(max_walk), "main",
+    listing = git_out(run, "rev-list", "--max-count", str(max_walk), ref,
                       cwd=socle_repo, log_path=log_path)
     for sha in listing.split():
         if target_version(run, socle_repo, sha, log_path=log_path) == wanted:

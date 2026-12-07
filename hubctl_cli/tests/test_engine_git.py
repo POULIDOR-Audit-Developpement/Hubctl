@@ -369,6 +369,21 @@ def test_socle_commit_for_version_walks_history(tmp_path):
                                         log_path=log_path, max_walk=1) is None
 
 
+def test_socle_commit_for_version_walks_a_given_ref(tmp_path):
+    """Un sous-module du parc n'a pas de branche locale ``main`` sur une
+    installation cliente (HEAD détaché) : le parcours suit le ref demandé —
+    celui que le moteur vient de fetcher sous ``refs/remotes/engine/``."""
+    socle, first_sha = _socle_repo_with_versions(tmp_path, ["2.45.1", "2.46.0"])
+    log_path = tmp_path / "l.log"
+    _git("update-ref", "refs/remotes/engine/main", _head(socle), cwd=socle)
+    _git("branch", "-m", "main", "release", cwd=socle)       # plus de « main » local
+    with pytest.raises(git.SourceError):
+        git.socle_commit_for_version(real_run, socle, "2.45.1", log_path=log_path)
+    assert git.socle_commit_for_version(real_run, socle, "2.45.1",
+                                        ref="refs/remotes/engine/main",
+                                        log_path=log_path) == first_sha
+
+
 # ── Sous-modules ─────────────────────────────────────────────────────────────
 
 
