@@ -569,6 +569,32 @@ def test_restore_point_dump_is_private_0600(tmp_path, monkeypatch):
     assert os.stat(dump_path).st_mode & 0o777 == 0o600
 
 
+def test_non_ancestor_target_fails_before_boundary(tmp_path):
+    """Revue I2 : la revérification des images et le contrôle d'ancestralité
+    ont lieu AVANT la borne de bascule — une cible non atteignable en
+    fast-forward (méta vivant divergé : ``git merge-base --is-ancestor``
+    faux) termine en ``failed`` AVANT la borne, sans aucune commande docker
+    de bascule (pas d'``up``, pas de ``pg_terminate_backend``/``DROP``) :
+    jamais un retour arrière destructeur pour un échec propre."""
+    fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
+    # le méta vivant diverge : un commit local dont la cible n'est pas
+    # atteignable en fast-forward
+    (fx.parc / "LOCAL.md").write_text("divergence locale\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=fx.parc, check=True,
+                   capture_output=True)
+    subprocess.run(["git", "commit", "-m", "commit local divergent"],
+                   cwd=fx.parc, check=True, capture_output=True)
+    assert txmod.execute(tx) == 1
+    assert tx.job["state"] == "failed"
+    cmds = [" ".join(c) for c, _ in runner.calls]
+    assert not any("compose" in c and " up" in c for c in cmds)
+    assert not any("pg_terminate_backend" in c for c in cmds)
+    assert not any("DROP DATABASE" in c for c in cmds)
+    events = [e["type"] for e in jrn.read_events(fx.journal_root, tx.job["id"])]
+    assert "switch_started" not in events   # l'échec a eu lieu AVANT la borne
+    assert not tx.work_dir.exists()         # nettoyage complet, comme failed
+
+
 def test_rollback_failure_keeps_restore_point_and_ends_rollback_failed(tmp_path):
     fx, runner, tx = _ready_to_approve(tmp_path, version="3.101.0")
     tx.probe = _unhealthy

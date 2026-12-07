@@ -680,27 +680,50 @@ def _reattach_submodules(tx: HubTx, git_info: dict, log_path: Path,
 
 
 def switch(tx: HubTx) -> None:
-    """Bascule courte (spéc §7-4) : l'événement ``switch_started`` d'abord
-    (borne de reprise), revérification des images attendues (la bascule ne
-    build pas), ``.env`` final écrit tel quel dans le vivant (0600, jamais
+    """Bascule courte (spéc §7-4) : revérification des images attendues et
+    contrôle d'ancestralité AVANT la borne (revue I2 : un échec propre —
+    image disparue, cible non atteignable en fast-forward depuis le méta
+    vivant — n'a encore RIEN modifié, jamais un retour arrière destructeur
+    pour rien), puis l'événement ``switch_started`` (borne de reprise),
+    ``.env`` final écrit tel quel dans le vivant (0600, jamais
     ``sync-env``), méta vivant avancé au SHA figé (``merge --ff-only`` sur
     une branche, ``checkout --detach`` sinon), sous-modules alignés puis
     rattachés, ``up -d`` depuis des images déjà construites."""
     plan = dict(tx.job.get("plan") or {})
     target_sha = plan.get("target_sha")
+    log = tx.log("switch")
+    secrets = _pat_secrets(tx)
+    # Revérifications AVANT la borne (revue I2) : rien de vivant n'est
+    # encore modifié — un échec propre ici termine en ``failed`` (nettoyage).
+    _verify_images(tx, plan.get("images_expected") or [])
+    branch = engine_git.current_branch(tx.run, tx.meta_dir, log_path=log)
+    if target_sha:
+        # en détaché, l'ancêtre attendu est le SHA d'origine du manifeste
+        ref = branch or (_read_manifest(tx) or {}).get("git", {}).get(
+            "meta_sha") or "HEAD"
+        # ``merge --ff-only`` suppose le méta vivant ancêtre de la cible
+        result = tx.run(["git", "merge-base", "--is-ancestor",
+                         str(ref), str(target_sha)],
+                        cwd=tx.meta_dir, log_path=log, env=_git_env(),
+                        timeout=_GIT_SWITCH_TIMEOUT, secrets=secrets)
+        if result.returncode != 0:
+            raise TxError("switch",
+                          "la cible n'est pas atteignable en fast-forward "
+                          "depuis le méta vivant (merge-base --is-ancestor "
+                          f"en échec, code {result.returncode})",
+                          remedy="le méta vivant a divergé de la source : "
+                                 "constater l'état local puis relancer la "
+                                 "mise à jour")
+    # la borne : à partir d'ici, les commandes de bascule touchent le vivant
     _save(tx, "running", step="switch", switch_started=True)
     engine_journal.append_event(tx.journal_root, str(tx.job["id"]),
                                 "switch_started", step="switch")
-    log = tx.log("switch")
-    secrets = _pat_secrets(tx)
-    _verify_images(tx, plan.get("images_expected") or [])
     # le .env final, calculé une fois à la préparation, écrit tel quel —
     # copie ATOMIQUE : un ENOSPC ici ne vide jamais le .env vivant (revue C)
     env_live = tx.hub_dir / ".env"
     _copy_atomic(_target_hub_dir(tx, log) / ".env", env_live)
     os.chmod(env_live, 0o600)
     # le méta vivant avance au SHA figé — plus de pull réseau pendant la bascule
-    branch = engine_git.current_branch(tx.run, tx.meta_dir, log_path=log)
     if branch:
         result = tx.run(["git", "merge", "--ff-only", str(target_sha)],
                         cwd=tx.meta_dir, log_path=log, env=_git_env(),
