@@ -245,25 +245,31 @@ def test_identity_fallback_accepts_a_folder_without_app_slug(tmp_path):
     assert (identity.folder, identity.app_slug_env) == ("monapp", "")
 
 
-def test_identity_prefers_the_direct_folder_over_the_scan(tmp_path):
+def test_identity_refuses_a_duplicate_slug_even_with_a_direct_folder(tmp_path):
+    """Deux dossiers déclarent le même APP_SLUG, dont celui du slug : aucun
+    n'est choisi en silence — l'anomalie se corrige, elle ne se tranche pas
+    (le moteur ne devine jamais, spéc §16)."""
     fx = helpers.make_app_parc(tmp_path)                 # APPS/monapp, slug monapp
     autre = fx.parc / "APPS" / "AAA_autre"               # trié AVANT monapp
     autre.mkdir()
     (autre / ".env").write_text("APP_SLUG=monapp\n")
-    identity = ident.resolve_app_identity(helpers.HybridRunner(), fx.parc, "monapp")
-    assert identity.folder == "monapp"
+    with pytest.raises(ident.IdentityError) as excinfo:
+        ident.resolve_app_identity(helpers.HybridRunner(), fx.parc, "monapp")
+    assert excinfo.value.reason == ident.REASON_DUPLICATE_SLUG
+    assert "monapp" in excinfo.value.detail and "AAA_autre" in excinfo.value.detail
+    assert "apps-scan" in (excinfo.value.remedy or "")
 
 
-def test_identity_scan_takes_the_first_sorted_match_on_duplicate_slug(tmp_path):
-    """Ordre du brief : le scan de ``APPS/`` s'arrête au premier dossier trié
-    qui déclare le slug. Le scan d'adoption, lui, refuse un slug en double
-    (``duplicate-slug``) : l'anomalie y est exposée, jamais résolue en silence."""
+def test_identity_refuses_a_duplicate_slug(tmp_path):
+    """Deux dossiers autres que ``<slug>`` déclarent le même slug : refus,
+    jamais « le premier dossier trié »."""
     fx = helpers.make_app_parc(tmp_path, folder="Zeta_App", slug="zeta")
-    premier = fx.parc / "APPS" / "Aaa_App"
-    premier.mkdir()
-    (premier / ".env").write_text("APP_SLUG=zeta\n")
-    identity = ident.resolve_app_identity(helpers.HybridRunner(), fx.parc, "zeta")
-    assert identity.folder == "Aaa_App"
+    autre = fx.parc / "APPS" / "Aaa_App"
+    autre.mkdir()
+    (autre / ".env").write_text("APP_SLUG=zeta\n")
+    with pytest.raises(ident.IdentityError) as excinfo:
+        ident.resolve_app_identity(helpers.HybridRunner(), fx.parc, "zeta")
+    assert excinfo.value.reason == ident.REASON_DUPLICATE_SLUG
 
 
 def test_identity_resolution_writes_nothing(tmp_path):

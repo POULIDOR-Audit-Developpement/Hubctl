@@ -59,8 +59,8 @@ NOT_FOUND_REMEDY = "vérifiez APP_SLUG ou lancez hubctl update apps-scan"
 
 class IdentityError(Exception):
     """Identité d'app non résoluble ou incohérente : ``reason`` ∈
-    {invalid_slug, not_found, slug_mismatch, mismatch}, ``detail`` lisible
-    et ``remedy`` éventuel."""
+    {invalid_slug, not_found, slug_mismatch, duplicate-slug, mismatch},
+    ``detail`` lisible et ``remedy`` éventuel."""
 
     def __init__(self, reason: str, detail: str = "",
                  remedy: str | None = None) -> None:
@@ -265,18 +265,27 @@ def _compose_name(app_dir: Path) -> str | None:
 
 def _resolve_folder(apps_dir: Path, slug: str) -> str:
     """Nom du dossier réel de l'app ``slug`` sous ``apps_dir`` : ``<slug>``
-    si son ``.env`` déclare le slug, sinon le premier dossier trié qui le
-    déclare, sinon le dossier ``<slug>`` lui-même. Un dossier ``<slug>``
-    dont le ``.env`` déclare un AUTRE slug n'est jamais pris pour l'app
-    (``slug_mismatch``) ; aucun dossier → ``not_found``."""
+    si son ``.env`` déclare le slug, sinon le dossier qui le déclare, sinon le
+    dossier ``<slug>`` lui-même. Un dossier ``<slug>`` dont le ``.env``
+    déclare un AUTRE slug n'est jamais pris pour l'app
+    (``slug_mismatch``) ; aucun dossier → ``not_found``.
+
+    PLUSIEURS dossiers déclarant le même slug — celui du slug compris — →
+    ``duplicate-slug`` : aucun n'est choisi. Le moteur ne devine jamais
+    (spéc §16) ; le scan d'adoption expose la même anomalie."""
     _check_slug(slug)
     direct = apps_dir / slug
-    if direct.is_dir() and _app_slug(direct) == slug:
-        return slug
-    if apps_dir.is_dir():
-        for child in sorted(apps_dir.iterdir()):
-            if child.is_dir() and _app_slug(child) == slug:
-                return child.name
+    matches = _declaring_folders(apps_dir, slug)
+    if len(matches) > 1:
+        raise IdentityError(
+            REASON_DUPLICATE_SLUG,
+            f"{len(matches)} dossiers de {apps_dir.name}/ déclarent "
+            f"APP_SLUG={slug} : {', '.join(matches)}",
+            remedy="deux apps ne peuvent pas partager un slug — corrigez "
+                   "APP_SLUG de l'un des dossiers (hubctl update apps-scan "
+                   "liste les apps concernées)")
+    if matches:
+        return matches[0]
     if direct.is_dir():
         declared = _app_slug(direct)
         if declared and declared != slug:
@@ -290,6 +299,15 @@ def _resolve_folder(apps_dir: Path, slug: str) -> str:
         "not_found",
         f"aucun dossier de {apps_dir.name}/ ne déclare APP_SLUG={slug}",
         remedy=NOT_FOUND_REMEDY)
+
+
+def _declaring_folders(apps_dir: Path, slug: str) -> list[str]:
+    """Noms triés des dossiers de ``apps_dir`` dont le ``.env`` déclare
+    ``APP_SLUG=<slug>`` ; ``[]`` si ``apps_dir`` n'existe pas."""
+    if not apps_dir.is_dir():
+        return []
+    return [child.name for child in sorted(apps_dir.iterdir())
+            if child.is_dir() and _app_slug(child) == slug]
 
 
 def _build_identity(run, parc_root: Path, slug: str, folder: str,
@@ -320,9 +338,10 @@ def resolve_app_identity(run, parc_root: Path, slug: str, *,
 
     Ordre : ``APPS/<slug>`` accepté si son ``.env`` déclare ``APP_SLUG=
     <slug>`` ; sinon scan des dossiers de ``APPS/`` lisant chaque ``.env``
-    (premier match, dans l'ordre trié) ; sinon repli sur ``APPS/<slug>``.
+    (le dossier qui déclare le slug) ; sinon repli sur ``APPS/<slug>``.
     Un dossier ``<slug>`` dont le ``.env`` déclare un autre slug →
-    ``IdentityError("slug_mismatch")`` ; aucun dossier →
+    ``IdentityError("slug_mismatch")`` ; plusieurs dossiers déclarant le
+    même slug → ``IdentityError("duplicate-slug")`` ; aucun dossier →
     ``IdentityError("not_found")``, remède « vérifiez APP_SLUG ou lancez
     hubctl update apps-scan ».
 
