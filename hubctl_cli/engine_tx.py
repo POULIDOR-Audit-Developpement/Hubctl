@@ -631,18 +631,24 @@ def _compose_texts(target_dir: Path) -> list[str]:
             for path in sorted(Path(target_dir).glob("docker-compose*.yml"))]
 
 
-def _write_final_env(tx: BaseTx, target_dir: Path, live_env: Path) -> dict:
+def _write_final_env(tx: BaseTx, target_dir: Path, live_env: Path, *,
+                     align: dict[str, str] | None = None) -> dict:
     """Corps commun de la fusion du ``.env`` (Hub et app) : fusion de
     l'``.env.example`` de la cible (``target_dir``) dans le ``.env`` vivant
     (``live_env``, jamais écrit), variables obligatoires lues sur les
     composes de la cible, puis valeurs déjà fournies
-    (``job["request"]["values"]``). Écrit le résultat 0600 dans l'espace de
-    travail et retourne ``{"added", "removed", "missing_required"}``."""
+    (``job["request"]["values"]``), puis ``align`` — les alignements que
+    ``sync-env`` aurait écrits et que la bascule ne rejouera jamais (côté
+    app : ``APP_VERSION`` = ``VERSION`` de la cible, argument de build).
+    Écrit le résultat 0600 dans l'espace de travail et retourne
+    ``{"added", "removed", "missing_required"}``."""
     example_text = _read_or_empty(target_dir / ".env.example")
     required = engine_env.required_vars(*_compose_texts(target_dir))
     merge = engine_env.merge_env(example_text, _read_or_empty(live_env), required)
     values = dict((tx.job.get("request") or {}).get("values") or {})
     final_text = engine_env.apply_values(merge.text, values)
+    if align:
+        final_text = engine_env.apply_values(final_text, align)
     missing = sorted(key for key in required
                      if not engine_env.parse_env(final_text).get(key, "").strip())
     env_path = target_dir / ".env"
@@ -1117,6 +1123,21 @@ def _finish_app_already_up_to_date(tx: AppTx, source_url: str, target_sha: str,
     return plan
 
 
+def _app_version_alignment(tx: AppTx, work_app: Path,
+                           to_version: str | None) -> dict[str, str] | None:
+    """Alignement de ``APP_VERSION`` sur la version de la cible pour le
+    ``.env`` final d'une mise à jour — l'alignement que ``make sync-env``
+    appliquait avant chaque build. ``None`` si la cible n'annonce pas de
+    version ou si l'app ne connaît pas cette clé (ni dans son ``.env``
+    vivant, ni dans l'``.env.example`` cible) : jamais de clé inventée."""
+    if not to_version:
+        return None
+    example = engine_env.parse_env(_read_or_empty(work_app / ".env.example"))
+    if _APP_VERSION_KEY not in example and _APP_VERSION_KEY not in tx.env:
+        return None
+    return {_APP_VERSION_KEY: to_version}
+
+
 def prepare_app(tx: AppTx) -> dict | None:
     """Prépare la mise à jour d'une app et retourne le plan (``None`` en cas
     d'échec). États de sortie : ``awaiting_approval``, ``blocked_host_step``,
@@ -1185,7 +1206,14 @@ def prepare_app(tx: AppTx) -> dict | None:
                                log_path=tx.log("workspace"))
 
         _save(tx, "preparing", step="env")
-        env_info = _write_final_env(tx, work_app, tx.app_dir / ".env")
+        # ``make sync-env`` alignait APP_VERSION (argument de build de l'api
+        # et du frontend) sur VERSION avant chaque build : la bascule ne
+        # rejoue pas sync-env, l'alignement vit dans le ``.env`` final —
+        # la version cuite au build est celle de la cible. Seulement si l'app
+        # connaît cette clé (vivante ou exemple) : jamais de clé inventée.
+        env_info = _write_final_env(
+            tx, work_app, tx.app_dir / ".env",
+            align=_app_version_alignment(tx, work_app, to_version))
 
         _save(tx, "preparing", step="build")
         if pin:

@@ -816,6 +816,27 @@ def test_dry_run_app_releases_workspace(tmp_path):
     assert json.loads((tx.job_dir / "plan.json").read_text(encoding="utf-8")) == plan
 
 
+def test_app_env_final_aligns_app_version_on_target(tmp_path):
+    """``make sync-env`` alignait ``APP_VERSION`` (argument de build de l'api
+    et du frontend) sur ``VERSION`` avant chaque build. Le moteur, qui ne
+    rejoue pas ``sync-env``, écrit cet alignement dans le ``.env`` final :
+    la version cuite au build est celle de la cible — sinon les images
+    portent l'ancien numéro et la porte de santé compare des versions
+    différentes (faux échec, retour arrière). Le ``.env`` vivant n'est pas
+    écrit pendant la préparation."""
+    fx = helpers.make_app_parc(tmp_path)
+    _set_env(fx, {"APP_VERSION": "4.10.0"})
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner()
+    tx = _app_tx(fx, runner)
+    assert txmod.prepare_app(tx) is not None, tx.job.get("verdict")
+    work_env = env.parse_env(
+        (tx.work_dir / "APPS" / "monapp" / ".env").read_text(encoding="utf-8"))
+    assert work_env["APP_VERSION"] == "4.11.0"
+    live = env.parse_env((fx.app_dir / ".env").read_text(encoding="utf-8"))
+    assert live["APP_VERSION"] == "4.10.0"
+
+
 def test_app_env_merge_preserves_decisional_values(tmp_path):
     """Le ``.env`` du work space part du ``.env`` vivant (valeurs
     décisionnelles intactes : secrets, ports, slug, pin, hôte, sous-réseau),
