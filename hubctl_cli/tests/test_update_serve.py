@@ -9,9 +9,14 @@ VERSION + un submodule HUB_base initialisé depuis un dépôt bare (origin).
 Contrat collect_update_status (spec §5.1, consommé par GET /update/status) :
 {"service": "ok", "checked_at": <ISO8601>, "meta": <component>,
  "components": {rel_path: <component>}}.
-Contrat job (spec §5.2, consommé par POST /update/run + GET /update/job) :
-start_update → (202, {"job": running}) ou (409, ...) ; l'état final ne vit
-que dans update_state.json.
+Contrat job legacy (tâche 14 — adaptateurs du moteur) : POST /update/run
+crée un job auto-approuvé dans le journal du moteur → (202, {"job":
+running}) ou (409, "update deja en cours") ; GET /update/job traduit le
+dernier job ``hub`` du journal (success/failed/running/idle) — forme et
+codes inchangés pour HUB_base. Le cycle historique
+(update_state.json + subprocess direct du démon) est RETIRÉ : l'état
+des jobs vit dans ~/.config/hubctl/journal/<id>/ (tests détaillés dans
+test_engine_serve.py).
 Contrat HTTP (spec §4.1) : GET /health sans auth, GET /update/status
 (?refresh=1 → force), GET /update/job, POST /update/run — auth header
 X-Atelier-Token (401 absent / 403 invalide), même recette atelier_serve.
@@ -20,8 +25,9 @@ Task 4 (auto-repair) : GET /repair/status (état disque du dernier cycle,
 409 si job update ou cycle repair en cours), POST /repair/apply (remède
 par identifiant de la whitelist du moteur — jamais une commande).
 """
-import importlib
 import json
+import os
+import re
 import threading
 import time
 import urllib.error
@@ -32,6 +38,7 @@ from pathlib import Path
 
 import pytest
 
+from hubctl_cli import engine_journal as jrn
 from hubctl_cli import park_checks, repair_engine
 from hubctl_cli import update_serve
 
@@ -115,13 +122,13 @@ def _make_deployment(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 @pytest.fixture(autouse=True)
 def _reset_update_serve_state():
-    """Cache statut + flag job sont module-level : chaque test repart à froid."""
+    """Cache statut + flag repair sont module-level : chaque test repart à froid."""
     update_serve._STATUS_CACHE = None
     update_serve._STATUS_TS = 0.0
     yield
     update_serve._STATUS_CACHE = None
     update_serve._STATUS_TS = 0.0
-    update_serve._JOB_RUNNING = False  # aucun état mémoire résiduel de job
+    update_serve._REPAIR_RUNNING.clear()  # aucun état mémoire résiduel (garde par dossier)
 
 
 # ── Collecte du statut ──────────────────────────────────────────────────────
@@ -357,7 +364,13 @@ def test_status_collect_parallel(monkeypatch, tmp_path):
     assert elapsed < 0.2 * (1 + len(rels))  # < somme des durées individuelles
 
 
-# ── État + exécution du job (Task 2, spec §5.2) ─────────────────────────────
+# ── Interface legacy du job (adaptateurs moteur, tâche 14) ──────────────────
+#
+# POST /update/run et GET /update/job gardent leur forme ET leurs codes
+# pour HUB_base (contrat Task 3), mais passent désormais par le moteur de
+# jobs : le POST crée un job auto-approuvé (l'ouvrier du démon le lance
+# dans un sous-processus neuf), le GET traduit le dernier job ``hub`` du
+# journal dans la forme legacy (success/failed/running/idle).
 
 
 FAKE_HUBCTL = """#!/usr/bin/env bash
@@ -366,21 +379,12 @@ echo "$*" >> "${STATE_MARKER}"
 exit "${FAKE_EXIT:-0}"
 """
 
-# Variante lente : le job est encore en cours pendant le second appel
-# (test du refus 409 concurrent — un vrai update dure des minutes).
-FAKE_HUBCTL_SLOW = """#!/usr/bin/env bash
-echo "fake update: $*"
-echo "$*" >> "${STATE_MARKER}"
-sleep "${FAKE_SLEEP:-2}"
-exit "${FAKE_EXIT:-0}"
-"""
-
 
 def _fake_parc(tmp_path: Path, script: str = FAKE_HUBCTL) -> tuple[Path, Path]:
     """(parc, marker) : parc factice réduit à un faux binaire ``hubctl``
-    exécutable — le job le subprocess tel quel (aucun git requis). Il
-    note ses arguments dans ``$STATE_MARKER`` et sort avec ``$FAKE_EXIT``:
-    les tests observent ce qui a réellement tourné côté subprocess."""
+    exécutable — le parc servi par le serveur (statut, repair). Il note
+    ses arguments dans ``$STATE_MARKER`` : les tests observent ce qui a
+    réellement tourné côté subprocess."""
     parc = tmp_path / "parc"
     parc.mkdir()
     hubctl = parc / "hubctl"
@@ -389,163 +393,148 @@ def _fake_parc(tmp_path: Path, script: str = FAKE_HUBCTL) -> tuple[Path, Path]:
     return parc, tmp_path / "marker"
 
 
-def _wait_state(state_file: Path, state: str, timeout: float = 10.0) -> dict:
-    """Poll ``read_job_state`` jusqu'à l'état attendu — le job tourne dans
-    le worker du ThreadPoolExecutor, sa fin est asynchrone. Timeout →
-    échec du test (avec le dernier état lu pour le diagnostic)."""
-    deadline = time.monotonic() + timeout
-    payload: dict = {}
-    while time.monotonic() < deadline:
-        payload = update_serve.read_job_state(state_file)
-        if payload.get("state") == state:
-            return payload
-        time.sleep(0.05)
-    pytest.fail(f"état {state!r} non atteint en {timeout} s (dernier: {payload})")
+class _FakeProc:
+    """Popen factice pour l'``engine_spawn`` de test : sortie immédiate."""
+
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
+
+    def wait(self, timeout=None) -> int:
+        return 0
 
 
-def test_start_update_happy_path(monkeypatch, tmp_path):
-    """202 immédiat (running) → succès sur disque : exit 0, args CLI
-    exacts sans --dry-run dans le marqueur, log écrit, tail non vide."""
-    parc, marker = _fake_parc(tmp_path)
-    monkeypatch.setenv("STATE_MARKER", str(marker))
-    state_file = tmp_path / "update_state.json"
-    log_dir = tmp_path / "update_logs"
+def test_legacy_job_idle_without_job(tmp_path):
+    """Aucun job ``hub`` dans le journal → état neutre ``idle`` (contrat
+    GET /update/job, proxifié tel quel par le Hub)."""
+    assert update_serve.legacy_job_view(tmp_path) == {"state": "idle"}
 
-    code, payload = update_serve.start_update(
-        parc_root=parc, state_file=state_file, log_dir=log_dir)
+
+def test_legacy_job_maps_blocked_host_step_to_failed_with_remedy(tmp_path):
+    """Un job bloqué côté hôte (étape ``install.sh --check`` non vide) est
+    vu ``failed`` par l'interface legacy, avec la cause et L'unique
+    consigne dans ``tail`` — l'admin sait quoi faire sans ouvrir le job."""
+    job = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, job["id"], "blocked_host_step",
+                  verdict={"reason": "host_steps",
+                           "detail": "étape hôte requise",
+                           "remedy": "sudo ./install.sh"})
+    view = update_serve.legacy_job_view(tmp_path)
+    assert view["state"] == "failed" and view["exit_code"] == 1
+    assert any("sudo ./install.sh" in line for line in view["tail"])
+
+
+def test_legacy_job_success_and_failed(tmp_path):
+    """``succeeded`` → ``success`` (exit 0) ; tout autre état terminal
+    d'échec → ``failed`` (exit 1) avec la cause dans ``tail``. Le dernier
+    job ``hub`` du journal fait foi ; ``started_at``/``finished_at``
+    viennent de ``created_at``/``updated_at``."""
+    job = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    updated = jrn.set_state(tmp_path, job["id"], "succeeded",
+                            verdict={"reason": "updated"})
+    view = update_serve.legacy_job_view(tmp_path)
+    assert view["state"] == "success" and view["exit_code"] == 0
+    assert view["started_at"] == job["created_at"]
+    assert view["finished_at"] == updated["updated_at"]
+
+    later = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, later["id"], "failed",
+                  verdict={"reason": "prechecks", "detail": "pré-checks rouges"},
+                  error="pré-checks rouges")
+    view = update_serve.legacy_job_view(tmp_path)  # le PLUS RÉCENT fait foi
+    assert view["state"] == "failed" and view["exit_code"] == 1
+    assert any("pré-checks rouges" in line for line in view["tail"])
+
+
+def test_legacy_run_returns_202_then_409(tmp_path):
+    """POST /update/run : création d'un job auto-approuvé → 202 (l'état
+    legacy d'un job en file/course est ``running``) ; tant que ce job n'est
+    pas terminal → 409 ``update deja en cours`` (codes ET forme inchangés
+    pour HUB_base). Ici sans ouvrier : le job reste en file — l'état
+    ``running`` traduit exactement « la mise à jour est lancée »."""
+    with _running_server(tmp_path) as srv:
+        code, payload = update_serve.legacy_run(srv["journal_root"],
+                                                dry_run=False)
+        assert code == 202 and payload["job"]["state"] == "running"
+        assert update_serve.legacy_run(srv["journal_root"],
+                                       dry_run=False)[0] == 409
+
+
+def test_approve_refuses_secret_values(tmp_path):
+    """Revue I4 (a) : POST /jobs/<id>/approve avec une clé
+    token/pat/password/secret non vide → 400, cohérent avec
+    ``_refuse_secrets`` de ``create_job`` — job.json ne porte JAMAIS un
+    secret, rien n'est écrit."""
+    with _running_server(tmp_path) as srv:
+        job = jrn.create_job(srv["journal_root"], kind="hub", subject="hub",
+                             request={})
+        for key in ("token", "pat", "password", "secret"):
+            code, payload = _request(
+                srv["port"], "POST", f"/jobs/{job['id']}/approve",
+                body={"values": {key: "valeur-sensible"}})
+            assert code == 400, (key, code, payload)
+        stored = jrn.read_job(srv["journal_root"], job["id"])
+        assert not (stored.get("request") or {}).get("values")
+
+
+def test_approve_values_written_0600(tmp_path):
+    """Revue I4 (b) : POST /jobs/<id>/approve avec des valeurs non sensibles
+    → 200 ; ``job.json`` (qui porte ``request.values`` en clair) repassé en
+    0600, quelle que soit l'umask."""
+    with _running_server(tmp_path) as srv:
+        job = jrn.create_job(srv["journal_root"], kind="hub", subject="hub",
+                             request={})
+        code, payload = _request(
+            srv["port"], "POST", f"/jobs/{job['id']}/approve",
+            body={"values": {"HUB_API_PORT": "8001"}})
+        assert code == 200
+        job_path = srv["journal_root"] / job["id"] / "job.json"
+        old_umask = os.umask(0o022)
+        try:
+            code, _payload = _request(
+                srv["port"], "POST", f"/jobs/{job['id']}/approve",
+                body={"values": {"BRAND_NEW": "x"}})
+        finally:
+            os.umask(old_umask)
+        assert code == 200
+        assert os.stat(job_path).st_mode & 0o777 == 0o600
+
+
+def test_create_job_refused_while_repair_cycle_running(tmp_path):
+    """Revue I5 : ``create_job`` (donc aussi POST /update/run via
+    ``legacy_run``) refuse (409) quand un cycle de réparation ``running``
+    FRAIS est sur le disque (one-shot 04:30 du timer) — même lecture disque
+    que ``start_repair`` — jamais de fetch/checkout concurrents avec le
+    moteur. Un ``running`` STALE (garde d'obsolescence) ne bloque pas."""
+    root = tmp_path / "journal"      # journal_root ; racine d'état = tmp_path
+    rdir = tmp_path / "repair"
+    rdir.mkdir(parents=True)
+    repair_engine._write_state(rdir / "state.json", {
+        "cycle_state": "running",
+        "started_at": datetime.now().astimezone().isoformat(timespec="seconds")})
+    code, payload = update_serve.create_job(root, kind="hub", subject="hub")
+    assert code == 409
+    assert payload["detail"] == "cycle de réparation en cours"
+    assert not root.exists() or not list(root.iterdir())  # aucun job créé
+    # cycle STALE : plus un cycle vivant → la création repasse
+    stale = (datetime.now().astimezone()
+             - timedelta(seconds=repair_engine._CYCLE_STALE_AFTER + 600))
+    repair_engine._write_state(rdir / "state.json", {
+        "cycle_state": "running",
+        "started_at": stale.isoformat(timespec="seconds")})
+    code, payload = update_serve.create_job(root, kind="hub", subject="hub")
     assert code == 202
-    assert payload["job"]["state"] == "running"
-
-    job = _wait_state(state_file, "success", timeout=10)
-    assert job["exit_code"] == 0
-    assert marker.read_text().strip() == "update hub"  # sans --dry-run
-    assert Path(job["log_path"]).exists()
-    assert job["tail"]  # 50 dernières lignes : ici non vide
-    assert job["tail"][-1] == "fake update: update hub"
-
-
-def test_start_update_dry_run_flag(monkeypatch, tmp_path):
-    """dry_run=True → --dry-run passé au CLI réel (visible au marqueur)."""
-    parc, marker = _fake_parc(tmp_path)
-    monkeypatch.setenv("STATE_MARKER", str(marker))
-    state_file = tmp_path / "update_state.json"
-
-    code, _payload = update_serve.start_update(
-        parc_root=parc, state_file=state_file,
-        log_dir=tmp_path / "logs", dry_run=True)
-    assert code == 202
-    job = _wait_state(state_file, "success", timeout=10)
-    # Ordre verrouillé (revue finale D1) : --dry-run (option GLOBALE du
-    # parser) AVANT le subcommand « update hub » — sinon argparse répond
-    # « unrecognized arguments » (cf. test_dry_run_global_option_contract).
-    assert "--dry-run update hub" in marker.read_text()
-    assert job["exit_code"] == 0
-
-
-def test_start_update_failure_state(monkeypatch, tmp_path):
-    """CLI en échec (FAKE_EXIT=2) → état final failed + exit_code 2."""
-    parc, marker = _fake_parc(tmp_path)
-    monkeypatch.setenv("STATE_MARKER", str(marker))
-    monkeypatch.setenv("FAKE_EXIT", "2")
-    state_file = tmp_path / "update_state.json"
-
-    update_serve.start_update(parc_root=parc, state_file=state_file,
-                              log_dir=tmp_path / "logs")
-    job = _wait_state(state_file, "failed", timeout=10)
-    assert job["exit_code"] == 2
-    assert job["tail"]  # le log (stdout+stderr confondus) reste consultable
-
-
-def test_start_update_conflict_while_running(monkeypatch, tmp_path):
-    """Job en cours → second appel (409, état disque) ; aucun second
-    subprocess : le marqueur ne reçoit qu'une ligne, un seul log créé."""
-    parc, marker = _fake_parc(tmp_path, script=FAKE_HUBCTL_SLOW)
-    monkeypatch.setenv("STATE_MARKER", str(marker))
-    state_file = tmp_path / "update_state.json"
-    log_dir = tmp_path / "logs"
-
-    code, payload = update_serve.start_update(
-        parc_root=parc, state_file=state_file, log_dir=log_dir)
-    assert code == 202
-    assert payload["job"]["state"] == "running"
-
-    code2, payload2 = update_serve.start_update(
-        parc_root=parc, state_file=state_file, log_dir=log_dir)
-    assert code2 == 409
-    assert payload2["detail"] == "update deja en cours"
-    assert payload2["job"]["state"] == "running"
-
-    _wait_state(state_file, "success", timeout=10)
-    assert marker.read_text().strip().splitlines() == ["update hub"]
-    assert len(list(log_dir.glob("update-*.log"))) == 1
-
-
-def test_state_survives_service_restart(monkeypatch, tmp_path):
-    """L'état final ne vit QUE dans update_state.json : module rechargé
-    (service « redémarré », mémoire à zéro) → verdict relu à l'identique."""
-    parc, marker = _fake_parc(tmp_path)
-    monkeypatch.setenv("STATE_MARKER", str(marker))
-    state_file = tmp_path / "update_state.json"
-
-    update_serve.start_update(parc_root=parc, state_file=state_file,
-                              log_dir=tmp_path / "logs")
-    before = _wait_state(state_file, "success", timeout=10)
-
-    importlib.reload(update_serve)  # recrée executor/flags : mémoire vide
-    after = update_serve.read_job_state(state_file)
-    assert after == before
-    assert after["state"] == "success"
+    assert payload["job"]["state"] == "queued"
 
 
 def test_read_job_state_idle_when_missing(tmp_path):
     """Fichier absent OU JSON corrompu → {"state": "idle"}, jamais
-    d'exception (le service redémarre proprement sans état)."""
+    d'exception (lecture legacy de ``update_state.json`` — consommée par
+    ``repair_engine`` ; l'état des jobs vit DÉSORMAIS dans le journal)."""
     assert update_serve.read_job_state(tmp_path / "absent.json") == {
         "state": "idle"}
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("{état tronqué", encoding="utf-8")
     assert update_serve.read_job_state(corrupt) == {"state": "idle"}
-
-
-def _running_state(started_at: str) -> dict:
-    """État ``running`` tel qu'écrit par start_update (shape §5.2)."""
-    return {"state": "running", "started_at": started_at,
-            "log_path": "/tmp/update-00000000-000000.log"}
-
-
-def test_read_job_state_stale_running_guard(tmp_path):
-    """Garde d'obsolescence (revue finale D2) : ``running`` + started_at
-    vieux de 2 h (> ``_JOB_TIMEOUT + 300``) → ``failed`` (exit_code None
-    + detail), réécrit sur disque (second appel cohérent) ; ``running``
-    frais ou started_at illisible → inchangé."""
-    state_file = tmp_path / "update_state.json"
-
-    # Job périmé : started_at = il y a 2 h → transformé en failed
-    stale = _running_state(
-        (datetime.now().astimezone() - timedelta(hours=2))
-        .isoformat(timespec="seconds"))
-    update_serve._write_state(state_file, stale)
-    job = update_serve.read_job_state(state_file)
-    assert job["state"] == "failed"
-    assert job["exit_code"] is None
-    assert job["detail"] == ("job obsolet (service hote redemarre "
-                             "pendant le job ?)")
-    assert job["started_at"] == stale["started_at"]  # mêmes champs conservés
-    assert job["log_path"] == stale["log_path"]
-    # persisté sur disque : le second appel relit l'état corrigé à l'identique
-    assert update_serve.read_job_state(state_file) == job
-
-    # Job frais : ``running`` inchangé, fichier intact (lecture pure)
-    fresh = _running_state(
-        datetime.now().astimezone().isoformat(timespec="seconds"))
-    update_serve._write_state(state_file, fresh)
-    assert update_serve.read_job_state(state_file) == fresh
-    assert json.loads(state_file.read_text(encoding="utf-8")) == fresh
-
-    # started_at illisible → garde désactivée, comportement inchangé
-    bad = _running_state("pas-une-date")
-    update_serve._write_state(state_file, bad)
-    assert update_serve.read_job_state(state_file) == bad
 
 
 # ── Serveur HTTP + branchage CLI (Task 3, spec §4.1) ────────────────────────
@@ -555,17 +544,23 @@ TEST_TOKEN = "tok-test-123"
 
 @contextmanager
 def _running_server(tmp_path: Path, script: str = FAKE_HUBCTL, *,
-                    parc: Path | None = None):
+                    parc: Path | None = None, engine: bool = False):
     """Serveur update_serve sur port 0 (thread daemon, recette tests
     atelier_serve) : yield {port, parc, marker, state_file, log_dir,
-    repair_state_dir} ; arrêt propre (shutdown + server_close) en sortie
-    de contexte.
+    repair_state_dir, journal_root} ; arrêt propre (shutdown +
+    server_close) en sortie de contexte.
 
-    Task 4 : ``parc`` permet d'injecter un parc RÉEL (endpoints /repair,
-    qui exécutent le moteur sur de vrais repos git) ; sans lui, le parc
-    factice à faux binaire ``hubctl`` est construit comme avant. Le
-    state_dir repair est le défaut de ``serve()`` : le parent du
-    state_file update (même racine d'état).
+    ``parc`` permet d'injecter un parc RÉEL (endpoints /repair, qui
+    exécutent le moteur sur de vrais repos git) ; sans lui, le parc
+    factice à faux binaire ``hubctl`` est construit comme avant.
+
+    ``engine=True`` : ``engine_spawn`` est remplacé par un faux qui pose
+    LUI-MÊME le verdict au journal (d'abord ``running``, puis
+    ``succeeded`` après une courte course — le démon ne pilote JAMAIS
+    l'état d'un job) et l'ouvrier unique du démon est démarré : les jobs
+    soumis sont réellement pris dans la file. L'environnement
+    ``HUBCTL_STATE_DIR`` est redirigé vers ``tmp_path`` : l'état du
+    moteur (journal/work) ne touche jamais le vrai ``~/.config/hubctl``.
     """
     token_file = tmp_path / "atelier_token"
     token_file.write_text(TEST_TOKEN + "\n", encoding="utf-8")
@@ -576,21 +571,42 @@ def _running_server(tmp_path: Path, script: str = FAKE_HUBCTL, *,
     state_file = tmp_path / "update_state.json"
     log_dir = tmp_path / "update_logs"
     repair_state_dir = state_file.parent
+    saved_state_dir = os.environ.get("HUBCTL_STATE_DIR")
+    os.environ["HUBCTL_STATE_DIR"] = str(tmp_path)
     server = update_serve.build_server(0, token_file, parc_root=parc,
                                        state_file=state_file, log_dir=log_dir)
-    # Task 4 : state_dir repair — posé ICI et par build_server une fois
-    # implémenté (même valeur : le parent du state_file update, défaut de
-    # serve()) ; posé en attribut pour rester neutre côté tests existants.
+    # Task 4 : state_dir repair — le parent du state_file update (même
+    # valeur : le défaut de serve()).
     server.repair_state_dir = repair_state_dir
+    stop = None
+    spawned: list[str] = []
+    if engine:
+        def fake_spawn(job_id: str) -> _FakeProc:
+            spawned.append(job_id)
+            jrn.set_state(server.journal_root, job_id, "running")
+            time.sleep(0.5)  # course observable : le 409 concurrent passe
+            jrn.set_state(server.journal_root, job_id, "succeeded",
+                          verdict={"reason": "updated"})
+            return _FakeProc(pid=os.getpid())
+
+        server.engine_spawn = fake_spawn
+        stop = update_serve.start_workers(server)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         yield {"port": server.server_address[1], "parc": parc,
                "marker": marker, "state_file": state_file,
-               "log_dir": log_dir, "repair_state_dir": repair_state_dir}
+               "log_dir": log_dir, "repair_state_dir": repair_state_dir,
+               "journal_root": server.journal_root, "spawned": spawned}
     finally:
+        if stop is not None:
+            stop.set()
         server.shutdown()
         server.server_close()
+        if saved_state_dir is None:
+            os.environ.pop("HUBCTL_STATE_DIR", None)
+        else:
+            os.environ["HUBCTL_STATE_DIR"] = saved_state_dir
 
 
 def _request(port: int, method: str, path: str, *,
@@ -616,12 +632,16 @@ def _request(port: int, method: str, path: str, *,
 
 
 def test_http_health_no_auth(tmp_path):
-    """GET /health SANS header → 200 (liveness publique : ne divulgue
-    rien, évite d'imposer le token aux healthchecks — contrat §4.1)."""
+    """GET /health SANS header → 200 (liveness publique : rien d'ouvrable
+    sans token — version du code, activité de la file ; contrat tâche 13 :
+    ``engine`` = version hubctl, ``job_active`` = un exécutant vivant)."""
     with _running_server(tmp_path) as srv:
         code, payload = _request(srv["port"], "GET", "/health", token=None)
     assert code == 200
-    assert payload == {"service": "update-agent", "ok": True}
+    assert payload["service"] == "update-agent"
+    assert payload["ok"] is True
+    assert re.match(r"\d+\.\d+\.\d+", payload["engine"])
+    assert payload["job_active"] is False  # aucun job du moteur ici
 
 
 def test_http_auth_401_403(tmp_path):
@@ -650,23 +670,25 @@ def test_http_status_and_job(tmp_path):
         assert job == {"state": "idle"}
 
 
-def test_http_run_job_end_to_end(monkeypatch, tmp_path):
-    """POST /update/run {dry_run: true} → 202 (running) ; POST pendant le
-    sleep du fake hubctl → 409 passthrough ; GET /update/job pollé
-    jusqu'au verdict success (--dry-run visible au marqueur)."""
-    monkeypatch.setenv("STATE_MARKER", str(tmp_path / "marker"))
-    with _running_server(tmp_path, script=FAKE_HUBCTL_SLOW) as srv:
+def test_http_run_job_end_to_end(tmp_path):
+    """POST /update/run {dry_run: true} → 202 (legacy ``running``) ; POST
+    pendant la course → 409 passthrough (« update deja en cours ») ; GET
+    /update/job pollé jusqu'au verdict ``success`` — le FAUX lanceur pose
+    le verdict au journal : le démon ne pilote jamais l'état d'un job,
+    l'UI legacy le lit sur disque."""
+    with _running_server(tmp_path, engine=True) as srv:
         port = srv["port"]
         code, payload = _request(port, "POST", "/update/run",
                                  body={"dry_run": True})
         assert code == 202
         assert payload["job"]["state"] == "running"
 
-        # job encore en cours (sleep du fake hubctl) → refus concurrent,
-        # le payload 409 de start_update passe tel quel
+        # job pas encore terminal (course du faux lanceur) → refus
+        # concurrent, même détail et même forme que l'ancien contrat
         code, payload = _request(port, "POST", "/update/run")
         assert code == 409
         assert payload["detail"] == "update deja en cours"
+        assert payload["job"]["state"] == "running"
 
         deadline = time.monotonic() + 10
         job: dict = {}
@@ -678,7 +700,7 @@ def test_http_run_job_end_to_end(monkeypatch, tmp_path):
             time.sleep(0.05)
         assert job.get("state") == "success"
         assert job["exit_code"] == 0
-        assert "--dry-run" in srv["marker"].read_text()
+        assert srv["spawned"]  # l'ouvrier a bien lancé un exécutant
 
 
 def test_cli_dispatch_serve(monkeypatch, tmp_path):
@@ -723,9 +745,8 @@ def test_cli_dispatch_serve_rejects_targets(monkeypatch):
 def test_dry_run_global_option_contract():
     """Contrat argparse verrouillé (revue finale D1) : ``--dry-run`` est
     une option GLOBALE du parser principal — elle doit PRÉCÉDER le
-    subcommand « update » (c'est l'ordre que _run_update_job construit :
-    ``[hubctl, --dry-run, update, hub]``). L'ordre inverse ``update hub
-    --dry-run`` (bug initial) est refusé par argparse (SystemExit 2)."""
+    subcommand « update ». L'ordre inverse ``update hub --dry-run`` est
+    refusé par argparse (SystemExit 2)."""
     from hubctl_cli.__main__ import build_parser
 
     args = build_parser().parse_args(["--dry-run", "update", "hub"])
@@ -851,32 +872,27 @@ def test_repair_run_202_then_success(tmp_path):
 
 
 def test_repair_run_409_while_update_job_running(tmp_path):
-    """POST /repair/run → 409 tant qu'un job update tourne (``_JOB_RUNNING``
-    puis ``update_state.json`` running frais — jamais parallèle à un
-    update, spec §décision 6) ; verdict update → la garde retombe ;
-    cycle repair déjà en cours (état disque FRAIS, ex. one-shot du timer)
-    → 409 ; ``running`` STALE (garde d'obsolescence) → plus « en cours »
-    → 202."""
-    with _running_server(tmp_path, script=FAKE_HUBCTL_SLOW) as srv:
+    """POST /repair/run → 409 tant qu'un job du MOTEUR a un exécutant
+    vivant (file de jobs, tâche 13 — jamais parallèle à une mise à jour,
+    spec §décision 6) ; exécutant terminé → la garde retombe ; cycle
+    repair déjà en cours (état disque FRAIS, ex. one-shot du timer) →
+    409 ; ``running`` STALE (garde d'obsolescence) → plus « en cours » →
+    202."""
+    with _running_server(tmp_path) as srv:
         port = srv["port"]
-        code, payload = _request(port, "POST", "/update/run")
-        assert code == 202
+        job = jrn.create_job(srv["journal_root"], kind="hub",
+                             subject="hub", request={})
+        update_serve.record_runner(srv["journal_root"], job["id"],
+                                   pid=os.getpid())
 
-        # job update en cours → refus immédiat du cycle repair
+        # job du moteur avec exécutant vivant → refus immédiat du cycle
         code, payload = _request(port, "POST", "/repair/run")
         assert code == 409
-        assert payload["detail"] == "update deja en cours"
+        assert payload["detail"] == "un job est déjà en cours"
+        assert payload["job"]["id"] == job["id"]
 
-        # verdict update sur disque → la garde update retombe
-        deadline = time.monotonic() + 10
-        job: dict = {}
-        while time.monotonic() < deadline:
-            code, job = _request(port, "GET", "/update/job")
-            assert code == 200
-            if job.get("state") == "success":
-                break
-            time.sleep(0.05)
-        assert job.get("state") == "success"
+        # exécutant terminé (runner.pid parti) → la garde moteur retombe
+        (srv["journal_root"] / job["id"] / "runner.pid").unlink()
 
         # cycle repair « déjà en cours » : état disque FRAIS écrit par le
         # one-shot du timer (le daemon n'a rien lancé lui-même)
@@ -938,23 +954,28 @@ def test_repair_apply_unknown_id_refused(tmp_path):
         assert payload
 
 
-def test_repair_apply_executes_whitelisted_action(tmp_path):
+def test_repair_apply_executes_whitelisted_action(tmp_path, monkeypatch):
     """POST /repair/apply avec l'id d'une action auto-safe connue du
-    dernier cycle (différé car un update tournait — état écrit par le
+    dernier cycle (différée par l'exécution mockée — état écrit par le
     one-shot) → 200 ``{"applied": True, ...}`` : le pull fast-forward
     s'exécute réellement et l'état disque trace l'application."""
     parc, _sub, _sub_origin = _make_parc(tmp_path)
     app, app_origin = _add_app(parc, tmp_path)
     _commit(app_origin, "release.txt", "v2")  # l'app passe en retard
     with _running_server(tmp_path, parc=parc) as srv:
-        # cycle « one-shot » différé (update en cours, état frais) — écrit
-        # par le moteur HORS daemon : /repair/apply relit le disque
-        fresh = datetime.now().astimezone().isoformat(timespec="seconds")
-        srv["state_file"].write_text(
-            json.dumps({"state": "running", "started_at": fresh}),
-            encoding="utf-8")
+        # cycle « one-shot » à l'exécution différée (mock) — écrit par le
+        # moteur HORS daemon : /repair/apply relit le disque. (Bonus 07/12 :
+        # la diférence « update en cours » héritée d'update_state.json est
+        # remplacée par le refus du cycle sur job moteur actif.)
+        real_execute = repair_engine._execute_action
+
+        def deferred_only(action, parc_root):
+            return repair_engine._result(action, "deferred", "test : différé")
+
+        monkeypatch.setattr(repair_engine, "_execute_action", deferred_only)
         deferred = repair_engine.run_repair(parc,
                                             state_dir=srv["repair_state_dir"])
+        monkeypatch.setattr(repair_engine, "_execute_action", real_execute)
         assert deferred["state"] == "success"
         assert deferred["counters"]["deferred"] == 1
         (action,) = deferred["results"]
@@ -976,3 +997,72 @@ def test_repair_apply_executes_whitelisted_action(tmp_path):
         assert fid in state["applied_ids"]
         assert any(r.get("id") == fid and r.get("status") == "applied"
                    for r in state["results"])
+
+
+# ── Garde du cycle repair : l'état disque fait foi (flake des suites complètes) ──
+# Constat 07/12 (trois suites complètes rouges sur le même test, vert isolé) :
+# le second POST /repair/run arrivait dans la fenêtre « verdict déjà écrit sur
+# disque, worker encore occupé de fusionner son journal » et recevait un 409
+# injustifié — le drapeau global était levé pour un cycle déjà terminé.
+
+
+def test_repair_second_cycle_accepted_while_first_worker_finishes_its_log(
+        tmp_path, monkeypatch):
+    parc, _sub, _sub_origin = _make_parc(tmp_path)
+    merge_started = threading.Event()
+    merge_go = threading.Event()
+    merges: list = []
+    real_merge = update_serve._merge_repair_log
+
+    def slow_merge(repair_state_dir, log_path, generated_at):
+        merges.append(generated_at)
+        if len(merges) == 1:          # seul le PREMIER cycle est retardé
+            merge_started.set()
+            assert merge_go.wait(20), "le test n'a pas libéré la fusion"
+        return real_merge(repair_state_dir, log_path, generated_at)
+
+    monkeypatch.setattr(update_serve, "_merge_repair_log", slow_merge)
+    with _running_server(tmp_path, parc=parc) as srv:
+        port = srv["port"]
+        code, _payload = _request(port, "POST", "/repair/run")
+        assert code == 202
+        _wait_repair_cycle(port)                  # verdict « success » sur disque
+        assert merge_started.wait(10), "le worker du 1er cycle doit être en fusion"
+        # Le worker du premier cycle est TOUJOURS en fin de course : le second
+        # cycle n'en est pas moins accepté (le verdict du premier est écrit).
+        code, payload = _request(port, "POST", "/repair/run")
+        merge_go.set()
+        assert code == 202, payload
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(merges) < 2:
+            time.sleep(0.05)
+        assert len(merges) == 2, "le second cycle doit aller jusqu'à son verdict"
+        code, state = _request(port, "GET", "/repair/status")
+        assert code == 200 and state.get("cycle_state") == "success"
+
+
+def test_repair_guard_is_per_state_dir(tmp_path, monkeypatch):
+    """Un cycle engagé sur un dossier d'état n'occupe pas les autres (deux
+    serveurs dans un même processus — cas des suites de tests ; en production
+    il n'y a qu'un dossier)."""
+    blocked = threading.Event()
+    release = threading.Event()
+    real_run = repair_engine.run_repair
+
+    def run_repair(parc_root, assume_yes=False, state_dir=None, **kw):
+        if Path(state_dir) == tmp_path / "A":
+            blocked.set()
+            assert release.wait(20)
+        return real_run(parc_root, assume_yes=True, state_dir=state_dir, **kw)
+
+    monkeypatch.setattr(repair_engine, "run_repair", run_repair)
+    (tmp_path / "parc").mkdir()
+    parc, _sub, _sub_origin = _make_parc(tmp_path / "parc")
+    kw = dict(parc_root=parc, log_dir=tmp_path / "logs")
+    try:
+        assert update_serve.start_repair(repair_state_dir=tmp_path / "A", **kw)[0] == 202
+        assert blocked.wait(10)
+        code, payload = update_serve.start_repair(repair_state_dir=tmp_path / "B", **kw)
+        assert code == 202, payload
+    finally:
+        release.set()

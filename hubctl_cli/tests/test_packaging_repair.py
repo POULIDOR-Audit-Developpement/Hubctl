@@ -107,15 +107,6 @@ def test_actions_constants_wired_for_repair_units():
     assert actions._REPAIR_TIMER_RENDERED.parent.name == ".rendered"
 
 
-def test_update_hub_meta_rerenders_repair_units():
-    """Le re-rendu au update doit couvrir les unités repair (jamais fatal)."""
-    import inspect
-
-    src = inspect.getsource(actions._update_hub_via_meta)
-    assert "_ensure_repair_service" in src
-    assert "_ensure_repair_timer" in src
-
-
 def test_action_bootstrap_ensures_repair_units():
     """Une installation fraîche doit poser les units repair (review #3) —
     sinon aucune réparation nocturne avant le premier `update hub`."""

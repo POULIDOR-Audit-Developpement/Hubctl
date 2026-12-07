@@ -56,69 +56,16 @@ def test_app_make_passes_compose_progress_quiet():
     assert set(os.environ) <= set(env)
 
 
-# ── update hub : unités hôtes re-rendues en fin de mise à jour ──────────────
+# ── Tâche 16 : le Hub ne passe plus par l'ancien chemin in-process ──────────
 
 
-def test_update_hub_rerenders_host_units(monkeypatch, tmp_path):
-    """Fin d'`update hub` réussie → les DEUX « ensure » unités hôtes sont
-    rappelés (todo b9c019aa, 1re moitié).
-
-    Le gabarit packaging/*.service peut changer avec la montée de version
-    de hubctl : sans re-rendu, l'unit périmée survivait à la mise à jour
-    (retour utilisateur 27/11/2026). Les fonctions d'ensure de `hubctl
-    init` sont idempotentes (rendu gabarit → .rendered/ → pose
-    /etc/systemd/system/ seulement si le rendu change) : on les RÉUTILISE
-    telles quelles, sans nouvelle logique de rendu — et jamais fatales
-    (échec → simple avertissement, l'update reste un succès).
-    """
-    hub_dir = tmp_path / "HUB_base"
-    hub_dir.mkdir()
-    (hub_dir / "docker-compose.yml").write_text("services: {}\n")
-    monkeypatch.setattr(actions.hub_state, "HUB_DIR", hub_dir)
-    monkeypatch.setattr(actions.hub_state, "PARC_ROOT", tmp_path)
-    # pré-checks : aucune divergence, méta propre (le flux doit aller au bout)
-    monkeypatch.setattr(actions.park_checks, "run_update_prechecks",
-                        lambda *_a, **_k: [])
-    monkeypatch.setattr(actions.park_checks, "meta_unrelated_dirty_files",
-                        lambda *_a, **_k: False)
-    monkeypatch.setattr(actions, "ensure_hub_env", lambda *a, **kw: None)
-    monkeypatch.setattr(actions, "_git_head_sha", lambda *_a, **_k: "0" * 40)
-    # dry_run=True → pas de snapshot DB ; cycle git/make/mocké → exit 0
-    with mock.patch.object(actions.utils, "run_shell", return_value=0), \
-         mock.patch.object(actions, "_health_check", return_value=True), \
-         mock.patch.object(actions, "_ensure_atelier_service") as m_atelier, \
-         mock.patch.object(actions, "_ensure_update_service") as m_update:
-        ok = actions._update_hub_via_meta(_mock_console(), dry_run=True)
-    assert ok is True
-    m_atelier.assert_called_once()
-    m_update.assert_called_once()
-
-
-def test_update_hub_units_failure_is_not_fatal(monkeypatch, tmp_path):
-    """Échec du re-rendu des unités (ex. pas de TTY pour sudo) → simple
-    avertissement : la mise à jour du Hub reste un SUCCÈS (contrat
-    « n'échoue JAMAIS » des ensure services)."""
-    hub_dir = tmp_path / "HUB_base"
-    hub_dir.mkdir()
-    (hub_dir / "docker-compose.yml").write_text("services: {}\n")
-    monkeypatch.setattr(actions.hub_state, "HUB_DIR", hub_dir)
-    monkeypatch.setattr(actions.hub_state, "PARC_ROOT", tmp_path)
-    monkeypatch.setattr(actions.park_checks, "run_update_prechecks",
-                        lambda *_a, **_k: [])
-    monkeypatch.setattr(actions.park_checks, "meta_unrelated_dirty_files",
-                        lambda *_a, **_k: False)
-    monkeypatch.setattr(actions, "ensure_hub_env", lambda *a, **kw: None)
-    monkeypatch.setattr(actions, "_git_head_sha", lambda *_a, **_k: "0" * 40)
-
-    def boom(*_a, **_k):
-        raise RuntimeError("pas de TTY pour sudo")
-
-    with mock.patch.object(actions.utils, "run_shell", return_value=0), \
-         mock.patch.object(actions, "_health_check", return_value=True), \
-         mock.patch.object(actions, "_ensure_atelier_service", boom), \
-         mock.patch.object(actions, "_ensure_update_service"):
-        ok = actions._update_hub_via_meta(_mock_console(), dry_run=True)
-    assert ok is True
+def test_update_targets_never_handles_hub_in_process():
+    """`_update_targets_pool` recevant ["hub"] lève ValueError : le Hub est
+    mis à jour PAR le moteur (`action_update_hub_via_engine`, livraison 1),
+    jamais par l'ancien flux stop→pull→build→up in-process (le Hub ne passe
+    plus par ce chemin, spec §6 — un seul chemin de code)."""
+    with pytest.raises(ValueError):
+        actions._update_targets_pool(_mock_console(), ["hub"], dry_run=True)
 
 
 def test_disk_guard_blocks_when_critical():
@@ -445,16 +392,24 @@ def test_action_update_compte_les_echecs(monkeypatch):
 
 
 def test_action_update_joker_passe_par_le_mem_chemin(monkeypatch):
-    """`update *` conserve le comportement « tout » de l'ancien update."""
+    """`update *` : le hub passe par le moteur (tâche 15), les apps gardent
+    le chemin existant — un seul appel moteur, jamais l'ancien flux hub."""
     seen = []
     monkeypatch.setattr(actions.hub_state, "get_active_apps", lambda: _apps("app-exemple"))
     monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
     monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
-    monkeypatch.setattr(actions, "_update_target",
-                        lambda con, name, *, dry_run: seen.append(name) or True)
+    engine_calls: list[dict] = []
+
+    def fake_engine(console, *, dry_run=False, yes=False, **kw):
+        engine_calls.append({"dry_run": dry_run, "yes": yes})
+        return 0
+    monkeypatch.setattr(actions, "action_update_hub_via_engine", fake_engine)
+    monkeypatch.setattr(actions, "_update_targets_pool",
+                        lambda con, names, *, dry_run: seen.extend(names) or 0)
     rc = actions.action_update(console=mock.MagicMock(), targets=["*"])
     assert rc == 0
-    assert seen == ["hub", "app-exemple"]
+    assert engine_calls == [{"dry_run": False, "yes": False}]
+    assert seen == ["app-exemple"], "le hub ne passe plus par le pool d'apps"
 
 
 def test_action_update_all_menu_delegue(monkeypatch):
@@ -1393,21 +1348,9 @@ def test_ensure_branch_sets_missing_upstream(tmp_path):
                     "--symbolic-full-name", "main@{u}") == "origin/main"
 
 
-def test_update_target_hub_delegue_au_flux_meta(monkeypatch):
-    """Plan unification updates (Task 3) : le Hub ne passe plus par le
-    pull-direct dans HUB_base — _update_target("hub") délègue à
-    _update_hub_via_meta (le pré-check `meta.branch` remplace l'attach)."""
-    called = {}
-    monkeypatch.setattr(
-        actions, "_update_hub_via_meta",
-        lambda con, *, dry_run: called.update(dry_run=dry_run) or True)
-    assert actions._update_target(None, "hub", dry_run=False) is True
-    assert called == {"dry_run": False}
-
-
 def test_update_target_app_reattaches_detached_head_before_pull(tmp_path, monkeypatch):
-    """Chemin APPS inchangé : branch attach avant pull (le hub, lui, passe
-    désormais par le flux méta — cf. test_update_target_hub_delegue_au_flux_meta)."""
+    """Chemin APP : branch attach avant pull (le hub, lui, passe par le
+    moteur depuis la livraison 1 — jamais par ce chemin)."""
     app_dir = tmp_path / "app-exemple"
     app_dir.mkdir()
     (app_dir / "docker-compose.yml").write_text("services: {}\n")
@@ -1418,7 +1361,6 @@ def test_update_target_app_reattaches_detached_head_before_pull(tmp_path, monkey
                         lambda p: Finding(check="app.app-exemple", ok=True, detail="ok"))
     monkeypatch.setattr(actions, "_git_up_to_date", lambda *a, **k: False)
     monkeypatch.setattr(actions, "_git_previous_commit", lambda *a, **k: "abc123")
-    monkeypatch.setattr(actions, "_db_snapshot", lambda *a, **k: None)
     monkeypatch.setattr(actions, "_health_check", lambda *a, **k: True)
 
     def fake_attach(path, console=None, **kw):

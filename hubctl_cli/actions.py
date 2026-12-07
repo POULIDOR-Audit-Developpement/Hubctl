@@ -27,6 +27,10 @@ from hubctl_cli import dependencies, ws_groups
 from hubctl_cli import repair_engine
 from hubctl_cli.docker_pools import docker0_gateway, network_prune
 from hubctl_cli import park_checks
+from hubctl_cli.engine_client import (
+    action_update_hub_via_engine,
+    action_update_source,
+)
 
 import string as _string_module
 
@@ -2758,30 +2762,6 @@ def disk_guard(console=None) -> bool:
     return True
 
 
-def _db_snapshot(console=None) -> Path | None:
-    """Take a PostgreSQL snapshot of hub-db. Returns path or None on failure."""
-    con = console or _console
-    backups = hub_state.backups_dir()
-    backups.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = backups / f"snap_{stamp}.sql"
-    try:
-        with open(path, "w") as f:
-            subprocess.run(
-                ["docker", "exec", "hub-db", "pg_dump", "-U", "hubadmin", "hub_auth"],
-                stdout=f, stderr=subprocess.PIPE, timeout=30, check=True,
-            )
-        if path.exists():
-            os.chmod(path, 0o600)
-        con.print(f"[green]✓ Snapshot DB →[/green] {path.name}")
-        return path
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as e:
-        con.print(f"[yellow]⚠ Snapshot DB échoué : {e}[/yellow]")
-        if path.exists():
-            os.chmod(path, 0o600)  # sécuriser même le dump partiel
-        return None
-
-
 def _git_previous_commit(path: Path, console=None) -> str | None:
     """Return current HEAD hash before update. None if not a git repo."""
     con = console or _console
@@ -3375,114 +3355,14 @@ def _up_target_for(target: str) -> str:
     return "up-prod" if target == "hub" else "up"
 
 
-def _update_hub_via_meta(con, *, dry_run: bool) -> bool:
-    """Flux méta pour le Hub (plan unification updates, Task 3).
-
-    Le méta-repo POULIDOR est la source de vérité : pré-checks stricts →
-    ``git pull --ff-only`` du méta → ``submodule update`` → build → up →
-    health. Jamais de pull direct dans HUB_base. En cas d'échec après le
-    pull : rollback étendu (pointeur méta + submodule + snapshot DB).
-    """
-    meta_root = hub_state.PARC_ROOT
-    hub_path = hub_state.HUB_DIR
-
-    # Pré-checks : jamais de pull dans une divergence (échec propre). Les
-    # constats d'information (Finding.info, ok=True — ex. « mise à jour
-    # disponible » sur un déploiement en HEAD détaché) sont montrés et ne
-    # bloquent pas : seuls les problèmes refusent l'update.
-    prechecks = park_checks.run_update_prechecks(meta_root)
-    for f in prechecks:
-        if f.info:
-            # markup=False : le message peut citer du stderr git, entre crochets
-            con.print(f"ℹ {f.check} — {f.detail}", style="dim", markup=False)
-    problems = [f for f in prechecks if not f.ok]
-    if problems:
-        for f in problems:
-            con.print(f"[red]✗ {f.check} — {f.detail}[/red]")
-            if f.remedy:
-                con.print(f"    [yellow]remède : {f.remedy}[/yellow]")
-        con.print("[red]✗ pré-checks échoués — réalignez d'abord "
-                  "(`hubctl doctor --fix`).[/red]")
-        return False
-
-    ensure_hub_env(con, dry_run=dry_run)
-    compose_file = hub_path / "docker-compose.yml"
-    if not compose_file.exists():
-        con.print(f"[red]✗ docker-compose.yml introuvable dans {hub_path}[/red]")
-        return False
-
-    prev_meta_sha = _git_head_sha(meta_root)
-    prev_hub_sha = _git_head_sha(hub_path)
-    # C1 (revue) : le rollback ne reset --hard le méta que s'il était propre
-    meta_clean = not park_checks.meta_unrelated_dirty_files(meta_root)
-    snapshot = _db_snapshot(con) if not dry_run else None
-
-    con.print("[bold]→ git pull --ff-only du méta…[/bold]")
-    rc = utils.run_shell(["git", "-C", str(meta_root), "pull", "--ff-only"],
-                         dry_run=dry_run, console=con)
-    if rc != 0:
-        con.print("[red]✗ git pull --ff-only du méta échoué — "
-                  "commits locaux ou divergence ?[/red]")
-        return False
-
-    con.print("[bold]→ submodule update…[/bold]")
-    rc = utils.run_shell(["git", "-C", str(meta_root), "submodule", "update",
-                          "--init", "--recursive"],
-                         dry_run=dry_run, console=con)
-    if rc != 0:
-        con.print("[red]✗ submodule update échoué — rollback.[/red]")
-        _rollback("hub", hub_path, prev_hub_sha, snapshot, con,
-                  dry_run=dry_run, meta_root=meta_root,
-                  prev_meta_sha=prev_meta_sha, meta_clean=meta_clean)
-        return False
-
-    con.print("[bold]→ Build « hub »…[/bold]")
-    rc = utils.run_shell(["make", "-C", str(hub_path), "build"],
-                         dry_run=dry_run, console=con, timeout=600)
-    if rc != 0:
-        con.print("[red]✗ Build échoué pour « hub » — rollback.[/red]")
-        _rollback("hub", hub_path, prev_hub_sha, snapshot, con,
-                  dry_run=dry_run, meta_root=meta_root,
-                  prev_meta_sha=prev_meta_sha, meta_clean=meta_clean)
-        return False
-
-    con.print("[bold]→ Démarrage « hub »…[/bold]")
-    rc = utils.run_shell(["make", "-C", str(hub_path), _up_target_for("hub")],
-                         dry_run=dry_run, console=con, timeout=60)
-    if rc != 0:
-        con.print("[red]✗ Démarrage échoué pour « hub » — rollback.[/red]")
-        _rollback("hub", hub_path, prev_hub_sha, snapshot, con,
-                  dry_run=dry_run, meta_root=meta_root,
-                  prev_meta_sha=prev_meta_sha, meta_clean=meta_clean)
-        return False
-
-    if not _health_check("hub", con, timeout=60):
-        con.print("[red]✗ Health échoué pour « hub » — rollback.[/red]")
-        _rollback("hub", hub_path, prev_hub_sha, snapshot, con,
-                  dry_run=dry_run, meta_root=meta_root,
-                  prev_meta_sha=prev_meta_sha, meta_clean=meta_clean)
-        return False
-
-    # Unités hôtes : le gabarit peut avoir changé avec la montée de version —
-    # re-rendu + re-pose ici (jamais fatal). Sans cela, l'unit périmée
-    # survivait à la mise à jour (retour utilisateur du 27/11/2026).
-    try:
-        _ensure_atelier_service(con)
-        _ensure_update_service(con)
-        _ensure_repair_service(con)
-        _ensure_repair_timer(con)
-    except Exception as e:
-        con.print(f"[yellow]⚠ Unités hôtes : {e}[/yellow]")
-    return True
-
-
 def _update_target(console, target: str, *, dry_run: bool) -> bool:
-    """Stop → git pull → build → up → health pour un hub ou une app. Retourne True si succès."""
+    """Stop → git pull → build → up → health pour une app. Retourne True si succès.
+
+    Tâche 16 : plus aucune branche « hub » ici — le Hub est mis à jour PAR
+    le moteur (`action_update_hub_via_engine`, livraison 1) ; le garde
+    ValueError de `_update_targets_pool` interdit de passer « hub » ici.
+    """
     con = console or _console
-    if target == "hub":
-        # Plan unification updates (Task 3) : le Hub passe par le méta-repo
-        # (source de vérité), jamais par un pull direct dans HUB_base.
-        return _update_hub_via_meta(con, dry_run=dry_run)
     target_path = hub_state.active_apps_dir() / target
     compose_file = target_path / "docker-compose.yml"
     if not compose_file.exists():
@@ -3505,7 +3385,6 @@ def _update_target(console, target: str, *, dry_run: bool) -> bool:
         return True
 
     prev_commit = _git_previous_commit(target_path, con)
-    snapshot = _db_snapshot(con) if target == "hub" else None
 
     con.print(f"[bold]→ Arrêt de « {target} »…[/bold]")
     utils.run_shell(["make", "-C", str(target_path), "down"], dry_run=dry_run, console=con)
@@ -3520,7 +3399,7 @@ def _update_target(console, target: str, *, dry_run: bool) -> bool:
                              dry_run=dry_run, console=con)
     if rc != 0:
         con.print(f"[red]✗ git pull échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, snapshot, con)
+        _rollback(target, target_path, prev_commit, None, con)
         return False
 
     con.print(f"[bold]→ Build « {target} »…[/bold]")
@@ -3528,7 +3407,7 @@ def _update_target(console, target: str, *, dry_run: bool) -> bool:
                          dry_run=dry_run, console=con, timeout=600)
     if rc != 0:
         con.print(f"[red]✗ Build échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, snapshot, con)
+        _rollback(target, target_path, prev_commit, None, con)
         return False
 
     up_target = _up_target_for(target)
@@ -3537,12 +3416,12 @@ def _update_target(console, target: str, *, dry_run: bool) -> bool:
                          dry_run=dry_run, console=con, timeout=60)
     if rc != 0:
         con.print(f"[red]✗ Démarrage échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, snapshot, con)
+        _rollback(target, target_path, prev_commit, None, con)
         return False
 
     if not _health_check(target, con, timeout=60):
         con.print(f"[red]✗ Health échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, snapshot, con)
+        _rollback(target, target_path, prev_commit, None, con)
         return False
     return True
 
@@ -3572,26 +3451,21 @@ def _resolve_update_targets(targets: list[str]) -> tuple[list[str], bool]:
 
 
 def _update_targets_pool(con, targets: list[str], *, dry_run: bool) -> int:
-    """Met à jour les cibles (stop → pull → build → up → health).
+    """Met à jour les cibles APPS (stop → pull → build → up → health).
 
-    Plan unification updates (Task 4) : le Hub est **bloquant** — il est mis
-    à jour en premier et, s'il échoue, les apps ne sont pas touchées (elles
-    dépendent du Hub pour le M2M). Les apps restantes sont mises à jour en
-    parallèle ; leurs échecs sont comptés dans le retour.
+    Tâche 16 : plus aucune branche « hub » — recevoir « hub » ici est un
+    bug d'appelant (ValueError) : le Hub passe par le moteur
+    (`action_update_hub_via_engine`, livraison 1) et reste bloquant pour
+    les apps côté `action_update`. Les apps sont mises à jour en parallèle ;
+    leurs échecs sont comptés dans le retour.
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     targets = list(targets)
     if "hub" in targets:
-        con.print("[bold]→ Mise à jour du Hub…[/bold]")
-        if not _update_target(con, "hub", dry_run=dry_run):
-            con.print("[red]✗ Hub en échec — apps non mises à jour "
-                      "(elles dépendent du Hub).[/red]")
-            return 1
-        con.print("[green]✓ hub à jour[/green]")
-        targets = [t for t in targets if t != "hub"]
-        if not targets:
-            return 0
+        raise ValueError(
+            "« hub » ne passe plus par _update_targets_pool : le Hub est mis "
+            "à jour par le moteur (action_update_hub_via_engine)")
 
     tasks: dict = {}
     with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
@@ -3617,11 +3491,16 @@ def _update_targets_pool(con, targets: list[str], *, dry_run: bool) -> int:
 
 
 def action_update(console=None, targets: list[str] | None = None, *,
-                  dry_run: bool = False) -> int:
+                  dry_run: bool = False, yes: bool = False) -> int:
     """Mise à jour ciblée : hub, une ou plusieurs apps (slug), ou tout (« * »/« all »).
 
     Sans cible, lève ValueError (le CLI affiche l'usage sans rien exécuter).
-    Retourne le nombre d'échecs (0 = succès).
+    Le Hub passe par le moteur de jobs (`action_update_hub_via_engine`,
+    tâche 15 — UNE seule soumission, jamais l'ancien chemin in-process) ;
+    les autres cibles gardent le chemin existant (livraison 2 pour les
+    apps). Le Hub est bloquant : en échec, les apps ne sont pas touchées
+    (elles dépendent du Hub pour le M2M). Retourne le nombre d'échecs ou le
+    code du moteur pour la cible hub (0/1/2/3/4).
     """
     con = console or _console
     if not targets:
@@ -3635,6 +3514,19 @@ def action_update(console=None, targets: list[str] | None = None, *,
         return 1
 
     _ensure_jwt_keys(console, dry_run=dry_run)
+
+    if "hub" in resolved:
+        # Tâche 15 : le Hub est mis à jour PAR le moteur — la CLI soumet,
+        # affiche le plan, approuve sur confirmation et suit le journal.
+        engine_rc = action_update_hub_via_engine(con, dry_run=dry_run, yes=yes)
+        resolved = [t for t in resolved if t != "hub"]
+        if engine_rc != 0:
+            if resolved:
+                con.print("[red]✗ Hub en échec — apps non mises à jour "
+                          "(elles dépendent du Hub).[/red]")
+            return engine_rc
+        if not resolved:
+            return 0
 
     return _update_targets_pool(con, resolved, dry_run=dry_run)
 
@@ -3784,8 +3676,9 @@ def action_repair(console=None, *, assume_yes: bool = False,
     globale, passée par le dispatch) : tout est différé, rien n'est appliqué,
     l'état disque n'est pas modifié.
 
-    Retour : 0 = sain ou réparé sans pending ; 1 = pending ou échec du cycle
-    (lock occupé compris). Apps par défaut : clones détectés sous
+    Retour : 0 = sain ou réparé sans pending ; 1 = pending, échec du cycle
+    (lock occupé compris) ou cycle REFUSÉ (un job du moteur est actif —
+    bonus ruling 07/12). Apps par défaut : clones détectés sous
     ``<parc>/APPS`` (même motif que ``action_doctor``).
     """
     con = console or _console
@@ -3804,6 +3697,14 @@ def action_repair(console=None, *, assume_yes: bool = False,
     if state == "busy":
         con.print("[red]✗ une autre réparation est en cours (lock occupé) — "
                   "pas de nouvelle tentative[/red]")
+        return 1
+    if state == "refused":
+        # Bonus ruling 07/12 : un cycle n'est JAMAIS parallèle à un job du
+        # moteur — refus explicite, code non nul.
+        con.print(f"[red]✗ {summary.get('reason') or 'cycle refusé'}[/red]")
+        con.print("[yellow]  relancez `hubctl repair` une fois la mise à "
+                  "jour terminée (état du moteur : `hubctl update "
+                  "--serve` /journal).[/yellow]")
         return 1
     if state == "failed":
         con.print(f"[red]✗ cycle de réparation en échec : "

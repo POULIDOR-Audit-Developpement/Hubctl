@@ -10,8 +10,9 @@ de réparation :
 - **catégorisation** (:func:`categorize`) : chaque finding du doctor devient
   ``auto_safe`` (action structurée appliquée sans humain), ``needs_approval``
   (escalade, validation humaine) ou ``manual`` (notification sans analyse) ;
-- **exécution** (:func:`run_repair`) : lock fichier non bloquant, détection
-  d'un job update en cours, actions auto-safe à préconditions re-vérifiées,
+- **exécution** (:func:`run_repair`) : lock fichier non bloquant, REFUS du
+  cycle si un job du moteur est actif (journal disque, exécutant vivant —
+  bonus ruling 07/12), actions auto-safe à préconditions re-vérifiées,
   état disque atomique + journal JSONL.
 
 Contrat de sécurité (spec §décisions) :
@@ -21,9 +22,9 @@ Contrat de sécurité (spec §décisions) :
   par identifiant stable ``check:detail[:64]`` ;
 - jamais auto-safe : divergence (HEAD pas ancêtre d'origin/main), checkout
   sale (modifications suivies), untracked en collision, ``.workshop.env``
-  présent (atelier actif), job update en cours, méta/HUB_base en HEAD
-  attaché (checkout de développement) — et ``reset --hard`` n'existe nulle
-  part dans repair ;
+  présent (atelier actif), job du moteur actif (refus du cycle), méta/
+  HUB_base en HEAD attaché (checkout de développement) — et ``reset
+  --hard`` n'existe nulle part dans repair ;
 - méta/submodules auto-safe UNIQUEMENT si ``_detached_head() is True``
   (l'état d'un déploiement) — l'indétermination n'est jamais lue comme un
   déploiement.
@@ -41,14 +42,13 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from hubctl_cli import park_checks
+from hubctl_cli import engine_journal, park_checks
 from hubctl_cli.park_checks import (
     Finding,
     _detached_head,
     _dirty_tracked,
     list_merged_local_branches,
 )
-from hubctl_cli.update_serve import _JOB_STALE_AFTER, read_job_state
 
 # Les SEULES actions que le moteur sait exécuter — whitelist fermée : toute
 # autre valeur de ``kind`` est refusée (apply_finding_action inclus).
@@ -59,12 +59,13 @@ AUTO_SAFE_KINDS = (
     "checkout_main_meta",
 )
 
-# Garde d'obsolescence d'un état ``running`` : importée de
-# ``update_serve._JOB_STALE_AFTER`` (= timeout job + marge) — R3 : UNE seule
-# constante partagée, les deux gardes vieillissent ensemble, jamais deux
-# valeurs qui divergent silencieusement. (Aucun cycle d'import :
-# update_serve n'importe repair_engine qu'en tardif, ``_repair_engine()``.)
-_CYCLE_STALE_AFTER: float = _JOB_STALE_AFTER
+# Garde d'obsolescence d'un état ``running`` de cycle : 3900 s (l'ancien
+# timeout job + marge). Le couplage avec ``update_serve._JOB_STALE_AFTER``
+# a disparu avec le cycle legacy de mise à jour (tâche 14 — les jobs
+# relèvent désormais du moteur et de sa reprise ``recover_jobs``) ; la
+# valeur reste inchangée pour les cycles repair (one-shot du timer et
+# cycles du daemon écrivent le même état).
+_CYCLE_STALE_AFTER: float = 3900.0
 
 # Rotation du journal (R5) : au-delà de cette taille, ``history.jsonl`` est
 # renommé ``history.jsonl.1`` avant le prochain append — le journal repart
@@ -557,15 +558,17 @@ def run_repair(parc_root: Path, *, assume_yes: bool = True,
                state_dir: Path | str | None = None,
                apps: list[str] | None = None,
                dry_run: bool = False) -> dict:
-    """Un cycle de réparation complet : lock → cycle ``running`` → détection
-    d'un job update en cours (tout différer le cas échéant) → catégorisation
-    → exécution auto-safe → état disque atomique + journal → lock libéré
+    """Un cycle de réparation complet : lock → garde d'activité du moteur
+    (job actif → cycle REFUSÉ) → cycle ``running`` → catégorisation →
+    exécution auto-safe → état disque atomique + journal → lock libéré
     (``try/finally``).
 
-    Retourne le résumé : ``{"state": success|failed|busy|dry-run,
+    Retourne le résumé : ``{"state": success|failed|refused|busy|dry-run,
     "counters": {applied, deferred, failed, pending, manual, ok},
     "results", "pending", "applied_ids", "plan", "remaining"}`` — les
-    findings restants sont re-collectés après le cycle.
+    findings restants sont re-collectés après le cycle. ``refused`` porte
+    ``reason`` : un job du moteur est actif (bonus ruling 07/12 — le one-shot
+    n'est JAMAIS parallèle à une mise à jour).
 
     ``dry_run=True`` (--dry-run global) : lecture seule — aucun lock, aucune
     écriture disque, tout auto_safe est différé avec la raison « dry-run ».
@@ -595,62 +598,65 @@ def run_repair(parc_root: Path, *, assume_yes: bool = True,
     if fh is None:
         return {"state": "busy"}  # échec propre « occupé », pas de retry
     try:
-        try:
-            started = _now_iso()
-            _write_state(rdir / "state.json",
-                         {"cycle_state": "running", "started_at": started,
-                          "generated_at": started,
-                          "parc_root": str(parc_root)})
+        # Garde one-shot (bonus, ruling coordonnateur 07/12) : un cycle
+        # n'est JAMAIS parallèle à un job du moteur. La vivacité se lit
+        # dans le JOURNAL sur disque (état actif + runner.pid vivant,
+        # ``engine_journal.has_active_job``) — l'ancienne lecture passive
+        # de ``update_state.json`` est morte avec l'ancien flux. Cycle
+        # REFUSÉ : état disque explicite, message clair, code non nul
+        # côté CLI (`action_repair`).
+        if engine_journal.has_active_job(engine_journal.journal_root(sdir)):
+            reason = ("un job de mise à jour est en cours (exécutant "
+                      "vivant) — cycle de réparation refusé")
+            refused = {"generated_at": _now_iso(), "cycle_state": "refused",
+                       "reason": reason}
+            _write_state(rdir / "state.json", refused)
+            _append_history(rdir, {"at": refused["generated_at"],
+                                   "type": "cycle", "cycle_state": "refused",
+                                   "reason": reason})
+            return {"state": "refused", **refused}
 
-            # Détection passive d'un job update en cours — read_job_state
-            # porte la même garde d'obsolescence que l'agent update : un
-            # ``running`` stale (service tué pendant le job) n'est plus
-            # « en cours ». Cycle différé, JAMAIS parallèle à un update.
-            update_running = (read_job_state(sdir / "update_state.json")
-                              .get("state") == "running")
+        started = _now_iso()
+        _write_state(rdir / "state.json",
+                     {"cycle_state": "running", "started_at": started,
+                      "generated_at": started,
+                      "parc_root": str(parc_root)})
 
-            findings = park_checks.run_checks(parc_root, apps)
-            plan = categorize(findings, parc_root)
+        findings = park_checks.run_checks(parc_root, apps)
+        plan = categorize(findings, parc_root)
 
-            if update_running:
-                results = [dict(action, status="deferred",
-                                reason="update en cours — cycle différé")
-                           for action in plan["auto_safe"]]
-                # interference minimale avec le job : pas de re-collecte
-                remaining = [_finding_dict(f) for f in findings if not f.ok]
-            else:
-                results = apply_auto_safe(plan, parc_root, state_dir=sdir)
-                remaining = [_finding_dict(f) for f in
-                             park_checks.run_checks(parc_root, apps)]
+        results = apply_auto_safe(plan, parc_root, state_dir=sdir)
+        remaining = [_finding_dict(f) for f in
+                     park_checks.run_checks(parc_root, apps)]
 
-            # Un auto_safe en échec (ex. untracked en collision) bascule en
-            # needs-approval : l'état reste cohérent avec le terrain (revue 5).
-            flipped = [{"id": r["id"],
-                        "check": (f"app.{r['app']}" if r.get("app")
-                                  else r["kind"]),
-                        "detail": ("réparation automatique en échec : "
-                                   f"{r.get('reason')}"),
-                        "remedy": None, "info": False}
-                       for r in results if r["status"] == "failed"]
-            pending = list(plan["needs_approval"]) + flipped
-            applied_ids = [r["id"] for r in results if r["status"] == "applied"]
-            counters = {"applied": len(applied_ids),
-                        "deferred": sum(1 for r in results
-                                        if r["status"] == "deferred"),
-                        "failed": len(flipped), "pending": len(pending),
-                        "manual": len(plan["manual"]), "ok": plan["ok"]}
-            final = {"generated_at": _now_iso(), "started_at": started,
-                     "cycle_state": "success", "assume_yes": bool(assume_yes),
-                     "parc_root": str(parc_root), "plan": plan,
-                     "results": results, "pending": pending,
-                     "applied_ids": applied_ids, "counters": counters,
-                     "remaining": remaining}
-            _write_state(rdir / "state.json", final)
-            _append_history(rdir, {"at": _now_iso(), "type": "cycle",
-                                   "cycle_state": "success",
-                                   "counters": counters})
-            return {"state": "success", **final}
-        except Exception as exc:  # noqa: BLE001 — le cycle rapporte son échec
+        # Un auto_safe en échec (ex. untracked en collision) bascule en
+        # needs-approval : l'état reste cohérent avec le terrain (revue 5).
+        flipped = [{"id": r["id"],
+                    "check": (f"app.{r['app']}" if r.get("app")
+                              else r["kind"]),
+                    "detail": ("réparation automatique en échec : "
+                               f"{r.get('reason')}"),
+                    "remedy": None, "info": False}
+                   for r in results if r["status"] == "failed"]
+        pending = list(plan["needs_approval"]) + flipped
+        applied_ids = [r["id"] for r in results if r["status"] == "applied"]
+        counters = {"applied": len(applied_ids),
+                    "deferred": sum(1 for r in results
+                                    if r["status"] == "deferred"),
+                    "failed": len(flipped), "pending": len(pending),
+                    "manual": len(plan["manual"]), "ok": plan["ok"]}
+        final = {"generated_at": _now_iso(), "started_at": started,
+                 "cycle_state": "success", "assume_yes": bool(assume_yes),
+                 "parc_root": str(parc_root), "plan": plan,
+                 "results": results, "pending": pending,
+                 "applied_ids": applied_ids, "counters": counters,
+                 "remaining": remaining}
+        _write_state(rdir / "state.json", final)
+        _append_history(rdir, {"at": _now_iso(), "type": "cycle",
+                               "cycle_state": "success",
+                               "counters": counters})
+        return {"state": "success", **final}
+    except Exception as exc:  # noqa: BLE001 — le cycle rapporte son échec
             failed = {"generated_at": _now_iso(), "cycle_state": "failed",
                       "error": f"{type(exc).__name__}: {exc}"}
             try:

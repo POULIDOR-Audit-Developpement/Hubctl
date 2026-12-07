@@ -9,7 +9,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.text import Text
 
-from hubctl_cli import actions, animation, atelier_serve, menu, update_serve
+from hubctl_cli import actions, animation, atelier_serve, engine, menu, update_serve
 from hubctl_cli.actions import (
     action_start_all, action_stop_all, action_restart, action_update_all, action_update,
     action_atelier, action_atelier_close_all, action_bootstrap, action_vpn,
@@ -74,6 +74,37 @@ def build_parser() -> argparse.ArgumentParser:
                                metavar="CHEMIN",
                                help="Avec --serve : fichier du token d'auth X-Atelier-Token "
                                     "(défaut : ~/.config/hubctl/atelier_token)")
+    # Tâche 15 : `update hub` devient client du moteur ; la source des
+    # mises à jour se configure sur l'hôte en attendant le réglage côté
+    # Hub (livraison 4). Le PAT ne va JAMAIS dans argv ni dans un journal.
+    update_parser.add_argument("--yes", dest="update_yes", action="store_true", default=False,
+                               help="Approuver le plan sans confirmation interactive "
+                                    "(requis hors terminal interactif)")
+    update_parser.add_argument("--set-source", dest="update_set_source", default=None, metavar="URL",
+                               help="Sans cible : enregistrer la source des mises à jour "
+                                    "(update_source.json sous ~/.config/hubctl) — "
+                                    "défaut : origin du méta vivant, en HTTPS")
+    update_parser.add_argument("--set-source-pat-stdin", dest="update_set_source_pat_stdin",
+                               action="store_true", default=False,
+                               help="Avec --set-source : lire le PAT sur stdin "
+                                    "(update_source.pat, mode 0600 — jamais en argv ni en journal)")
+    update_parser.add_argument("--show-source", dest="update_show_source", action="store_true",
+                               default=False,
+                               help="Sans cible : afficher la source configurée "
+                                    "(la valeur du PAT n'est jamais affichée)")
+
+    # engine — point d'entrée INTERNE du moteur de jobs (tâche 12) : le
+    # démon lance chaque job dans un sous-processus neuf `hubctl engine
+    # run <id>` — pas un flux utilisateur, aucune page d'aide détaillée.
+    engine_parser = sub.add_parser(
+        "engine",
+        help="Point d'entrée interne du moteur de jobs (usage interne)")
+    engine_sub = engine_parser.add_subparsers(dest="engine_command")
+    engine_run_parser = engine_sub.add_parser(
+        "run",
+        help="Exécute le job <job-id> du journal (soumis par le démon update)")
+    engine_run_parser.add_argument("job_id", metavar="JOB_ID",
+                                   help="Identifiant du job (~/.config/hubctl/journal/<id>/)")
 
     # doctor — diagnostic des clones du parc
     doctor_parser = sub.add_parser(
@@ -556,13 +587,24 @@ def _run(args) -> int:
                 return 1
         # Plan unification updates (revue I4) : mode explicite uniquement,
         # jamais l'auto-détection atelier pour une mise à jour.
+        if (args.update_set_source or args.update_show_source
+                or args.update_set_source_pat_stdin):
+            # Tâche 15, spec §10 : la source se configure sur l'hôte — sans
+            # cible (la mise à jour, elle, passe par le moteur).
+            if args.targets:
+                print("❌ --set-source/--show-source ne prennent pas de cible.")
+                return 2
+            return actions.action_update_source(
+                console=console, url=args.update_set_source,
+                pat_stdin=args.update_set_source_pat_stdin,
+                show=args.update_show_source)
         hub_state.set_mode(_update_mode(args))
         try:
             if not args.targets:
                 _print_update_usage(console)
                 return 1
             return action_update(console=console, targets=args.targets,
-                                 dry_run=global_dry_run)
+                                 dry_run=global_dry_run, yes=args.update_yes)
         except Exception as e:
             print(f"❌ update a echoue : {e}")
             return 1
@@ -802,6 +844,24 @@ def _run(args) -> int:
             )
             return 0 if ok else 1
         return setup_pools(con, yes=getattr(args, "yes", False))
+
+    if args.command == "engine":
+        # Sous-commande interne (tâche 12) : le démon soumet chaque job au
+        # sous-processus `hubctl engine run <job-id>` ; le code de retour
+        # EST le verdict (0 réussi, 3 retour arrière, 1 échec, 2 job
+        # inconnu) — le démon n'en dépend pas (état piloté par le job sur
+        # disque), il sert aux journaux et au débogage manuel.
+        if getattr(args, "engine_command", None) != "run":
+            print("❌ hubctl engine requiert : engine run <job-id> (usage interne).")
+            return 2
+        try:
+            return engine.run_job(args.job_id)
+        except KeyboardInterrupt:
+            print("\n❌ Interrompu.")
+            return 130
+        except Exception as e:
+            print(f"❌ engine run a échoué : {e}")
+            return 1
 
     # ── TUI (pas de sous-commande ou flags seuls) ──
 
