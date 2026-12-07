@@ -22,6 +22,8 @@ par identifiant de la whitelist du moteur — jamais une commande).
 """
 import importlib
 import json
+import os
+import re
 import threading
 import time
 import urllib.error
@@ -576,6 +578,11 @@ def _running_server(tmp_path: Path, script: str = FAKE_HUBCTL, *,
     state_file = tmp_path / "update_state.json"
     log_dir = tmp_path / "update_logs"
     repair_state_dir = state_file.parent
+    # l'état du moteur de jobs (journal/work, défaut journal.state_root())
+    # est redirigé vers tmp_path : aucun test n'écrit jamais dans le vrai
+    # ~/.config/hubctl (l'environnement est restauré à la sortie).
+    saved_state_dir = os.environ.get("HUBCTL_STATE_DIR")
+    os.environ["HUBCTL_STATE_DIR"] = str(tmp_path)
     server = update_serve.build_server(0, token_file, parc_root=parc,
                                        state_file=state_file, log_dir=log_dir)
     # Task 4 : state_dir repair — posé ICI et par build_server une fois
@@ -587,10 +594,15 @@ def _running_server(tmp_path: Path, script: str = FAKE_HUBCTL, *,
     try:
         yield {"port": server.server_address[1], "parc": parc,
                "marker": marker, "state_file": state_file,
-               "log_dir": log_dir, "repair_state_dir": repair_state_dir}
+               "log_dir": log_dir, "repair_state_dir": repair_state_dir,
+               "journal_root": server.journal_root}
     finally:
         server.shutdown()
         server.server_close()
+        if saved_state_dir is None:
+            os.environ.pop("HUBCTL_STATE_DIR", None)
+        else:
+            os.environ["HUBCTL_STATE_DIR"] = saved_state_dir
 
 
 def _request(port: int, method: str, path: str, *,
@@ -616,12 +628,16 @@ def _request(port: int, method: str, path: str, *,
 
 
 def test_http_health_no_auth(tmp_path):
-    """GET /health SANS header → 200 (liveness publique : ne divulgue
-    rien, évite d'imposer le token aux healthchecks — contrat §4.1)."""
+    """GET /health SANS header → 200 (liveness publique : rien d'ouvrable
+    sans token — version du code, activité de la file ; contrat tâche 13 :
+    ``engine`` = version hubctl, ``job_active`` = un exécutant vivant)."""
     with _running_server(tmp_path) as srv:
         code, payload = _request(srv["port"], "GET", "/health", token=None)
     assert code == 200
-    assert payload == {"service": "update-agent", "ok": True}
+    assert payload["service"] == "update-agent"
+    assert payload["ok"] is True
+    assert re.match(r"\d+\.\d+\.\d+", payload["engine"])
+    assert payload["job_active"] is False  # aucun job du moteur ici
 
 
 def test_http_auth_401_403(tmp_path):

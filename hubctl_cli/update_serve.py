@@ -99,16 +99,21 @@ import copy
 import hmac
 import json
 import os
+import shutil
 import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from hubctl_cli import hub_state, park_checks, stats
+from hubctl_cli import engine_git, engine_host, engine_journal, engine_tx
+from hubctl_cli import hub_state
+from hubctl_cli import __version__ as _HUBCTL_VERSION
+from hubctl_cli import park_checks, stats
+from hubctl_cli.engine_git import code_fingerprint
 
 # Durée de vie (secondes) du cache statut : le front rafraîchit souvent,
 # un seul cycle de fetch par minute suffit (spec §5.1).
@@ -133,9 +138,38 @@ _JOB_STALE_AFTER: float = _JOB_TIMEOUT + 300.0
 # le verdict sans re-télécharger tout le log (spec §5.2).
 _TAIL_LINES: int = 50
 
+# ── File de jobs du moteur (tâche 13, spec §6 et §8) ────────────────────────
+
+# Balayage de reprise : au démarrage puis toutes les 60 s (spec §8) — un
+# reboot ou un kill du démon converge, les jobs actifs sans exécutant sont
+# rattachés (retour arrière si la bascule avait commencé, sinon `interrupted`).
+_ENGINE_SCAN_INTERVAL: float = 60.0
+
+# Veille de l'ouvrier quand la file est vide : aucun timeout GLOBAL jamais
+# posé sur un job — les budgets par étape vivent DANS le job (Budgets).
+_WORKER_IDLE_POLL: float = 2.0
+
+# Une demande d'attente (approbation, étape hôte, reprise) expire après
+# 24 h : espace de travail purgé, job `cancelled` (spec §7-2, §8).
+_JOB_EXPIRE_AFTER: float = 24 * 3600.0
+
+# États qu'un nouveau job peut annuler (demandes d'attente dépassées du
+# même sujet, sans exécutant vivant) — les états actifs relèvent de la
+# reprise (`recover_jobs`), jamais d'un simple renouvellement.
+_STALE_WAITING_STATES = frozenset(
+    {"queued", "awaiting_approval", "blocked_host_step", "interrupted"})
+
+# États qu'un exécutant peut reprendre immédiatement (`RUNNABLE_STATES`) :
+# `queued` ; `awaiting_approval` approuvé (ou auto) ; `blocked_host_step`
+# avec `recheck` ; `interrupted` avec `resume` ; `rolling_back` (posé par
+# la reprise). Le filtre exact est `_is_runnable` (conditions sur request).
+RUNNABLE_STATES = frozenset(
+    {"queued", "awaiting_approval", "blocked_host_step", "interrupted",
+     "rolling_back"})
+
 # Recette atelier_serve (vault/backup) : worker UNIQUE + verrou. Le bool
-# mémoire sert uniquement au refus 409 concurrent — la source de vérité
-# de l'état est le fichier sur disque, qui survit aux redémarrages.
+# mémoire sert uniquement au refus 409 concurrent du cycle repair — la
+# source de vérité de l'état est le fichier sur disque.
 _EXECUTOR = ThreadPoolExecutor(max_workers=1)
 _JOB_LOCK = threading.Lock()
 _JOB_RUNNING: bool = False
@@ -509,6 +543,284 @@ def start_update(*, parc_root: Path, state_file: Path, log_dir: Path,
     return 202, {"job": job}
 
 
+# ── File de jobs du moteur (tâche 13, spec §6 et §8) ────────────────────────
+#
+# Le démon devient mince : HTTP + dispatch uniquement. Chaque job vit sur
+# disque (engine_journal) et tourne dans un SOUS-PROCESSUS neuf
+# (`hubctl engine run <id>`, lancé par `engine_spawn`) : le code du job
+# suit toujours le disque après une bascule. L'ouvrier unique ne pose
+# AUCUN timeout global — le job applique ses propres budgets et le
+# passage de témoin est déclenché par le JOB, jamais par le démon.
+
+
+def runner_alive(journal_root: Path, job_id: str) -> bool:
+    """Vrai si l'exécutant noté pour ce job (``runner.pid``) vit encore.
+    Fichier absent ou pid illisible → False (aucun exécutant connu). Un
+    pid existant mais non signalable (PermissionError) EST vivant.
+    NB : la réutilisation d'un pid par l'OS peut faire vivant un exécutant
+    mort — borne connue, même ordre de grandeur que l'ancien flag mémoire,
+    sans son oubli au redémarrage."""
+    path = Path(engine_journal.job_dir(journal_root, job_id)) / "runner.pid"
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # le processus existe : l'agent n'a juste pas le droit de le signaler
+    return True
+
+
+def record_runner(journal_root: Path, job_id: str, pid: int) -> None:
+    """Note le pid de l'exécutant du job (``runner.pid``). L'ÉTAT du job
+    reste piloté par le job lui-même (sous-processus, verdict écrit au
+    journal) — ce fichier ne sert qu'à la reprise et aux refus 409."""
+    path = Path(engine_journal.job_dir(journal_root, job_id)) / "runner.pid"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{int(pid)}\n", encoding="utf-8")
+
+
+def _default_spawn(job_id: str, *, parc_root: Path,
+                   state_root: Path) -> subprocess.Popen:
+    """Lance ``<parc>/hubctl engine run <job-id>`` dans sa propre session,
+    retour immédiat, AUCUN timeout global (le job applique ses budgets).
+    L'environnement du démon est transmis complet (+ ``HUBCTL_STATE_DIR``
+    si posé — il y est déjà) avec ``HUBCTL_ENGINE_PARENT_PID`` et
+    ``HUBCTL_ENGINE_FINGERPRINT`` : le passage de témoin (engine.handover,
+    spec §19) est déclenché PAR LE JOB quand le code a changé sous les
+    pieds du démon. stdout+stderr → ``journal/<id>/logs/runner.log``."""
+    log_path = (engine_journal.job_dir(engine_journal.journal_root(state_root),
+                                       job_id) / "logs" / "runner.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["HUBCTL_ENGINE_PARENT_PID"] = str(os.getpid())
+    env["HUBCTL_ENGINE_FINGERPRINT"] = code_fingerprint(
+        Path(__file__).resolve().parent)
+    with open(log_path, "ab") as log:
+        return subprocess.Popen(
+            [str(Path(parc_root) / "hubctl"), "engine", "run", job_id],
+            stdin=subprocess.DEVNULL, stdout=log,
+            stderr=subprocess.STDOUT, start_new_session=True, env=env)
+
+
+def _active_runner_job(journal_root: Path) -> dict | None:
+    """Le job non terminal dont l'exécutant est vivant, s'il existe (le
+    plus récent d'abord) — source de vérité = le disque, jamais la
+    mémoire : le statut survit aux redémarrages du démon (spec §8)."""
+    root = Path(journal_root)
+    for job in engine_journal.list_jobs(root, limit=200):
+        if engine_journal.is_terminal(str(job.get("state") or "")):
+            continue
+        if runner_alive(root, str(job.get("id") or "")):
+            return job
+    return None
+
+
+def _is_runnable(job: dict) -> bool:
+    """Filtre ``RUNNABLE_STATES`` : l'état seul ne suffit pas, la demande
+    du job porte le drapeau qui autorise la reprise de la course."""
+    state = str(job.get("state") or "")
+    if state == "rolling_back":
+        return True  # posé par la reprise : la suite est mécanique
+    if state == "queued":
+        return True
+    if state not in RUNNABLE_STATES:
+        return False
+    request = dict(job.get("request") or {})
+    if state == "awaiting_approval":
+        return bool(request.get("approved") or request.get("auto_approve"))
+    if state == "blocked_host_step":
+        return bool(request.get("recheck"))
+    return bool(request.get("resume"))  # interrupted
+
+
+def create_job(journal_root: Path, *, kind: str, subject: str,
+               dry_run: bool = False,
+               auto_approve: bool = False) -> tuple[int, dict]:
+    """Soumission d'un job → ``(code, payload)`` (routes POST /jobs).
+
+    - ``kind`` ou ``subject`` autre que ``hub`` → ``(400, {"erreur":
+      "non géré par cette livraison"})`` (lot 1 = mise à jour du Hub) ;
+    - un exécutant vivant → ``(409, {"detail": "un job est déjà en
+      cours", "job": <vue>})`` — file série globale ;
+    - sinon, toute demande d'attente dépassée du même sujet (``queued``,
+      ``awaiting_approval``, ``blocked_host_step``, ``interrupted``) est
+      ``cancelled`` et son espace de travail supprimé ;
+    - le job est créé (``queued``), la demande (dry_run, auto_approve)
+      voyage dans ``request`` — le payload du job doit tout porter (spec
+      §7-0) ; retour ``(202, {"job": job_view(...)})`` immédiat : c'est
+      l'ouvrier qui lance l'exécutant.
+    """
+    if kind != "hub" or subject != "hub":
+        return 400, {"erreur": "non géré par cette livraison"}
+    root = Path(journal_root)
+    busy = _active_runner_job(root)
+    if busy is not None:
+        return (409, {"detail": "un job est déjà en cours",
+                      "job": job_view(busy, journal_root=root)})
+    work_root = root.parent / "work"
+    for stale in engine_journal.list_jobs(root, limit=200):
+        if (str(stale.get("subject") or "") == subject
+                and str(stale.get("state") or "") in _STALE_WAITING_STATES):
+            stale_id = str(stale.get("id") or "")
+            engine_journal.set_state(root, stale_id, "cancelled",
+                                     error="remplacé par une nouvelle demande")
+            shutil.rmtree(work_root / stale_id, ignore_errors=True)
+    job = engine_journal.create_job(
+        root, kind=kind, subject=subject,
+        request={"dry_run": bool(dry_run), "auto_approve": bool(auto_approve)})
+    return 202, {"job": job_view(job, journal_root=root)}
+
+
+def job_view(job: dict, *, journal_root: Path,
+             tail_lines: int = _TAIL_LINES) -> dict:
+    """Le job plus ``log_tail`` (fin du journal de l'étape courante) et
+    ``remedy`` (``HOST_STEP_REMEDY`` si ``blocked_host_step``, sinon le
+    remède du verdict) — tout ce que l'UI affiche sans relire le disque."""
+    view = dict(job)
+    step = str(job.get("step") or "") or "runner"
+    log_path = (engine_journal.job_dir(Path(journal_root),
+                                       str(job.get("id"))) / "logs"
+                / f"{step}.log")
+    view["log_tail"] = _log_tail(log_path, tail_lines)
+    if str(job.get("state") or "") == "blocked_host_step":
+        view["remedy"] = engine_host.HOST_STEP_REMEDY
+    else:
+        view["remedy"] = (job.get("verdict") or {}).get("remedy")
+    return view
+
+
+def _parse_utc(raw) -> datetime | None:
+    """ISO8601 → datetime aware (UTC assumé si la tz est absente)."""
+    try:
+        stamp = datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return None
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+
+
+def recover_jobs(journal_root: Path) -> list[str]:
+    """Reprise après coupure (spec §8) : au démarrage du démon et à chaque
+    balayage (60 s), rattache les jobs du journal.
+
+    - état ACTIF (``preparing``/``running``/``rolling_back``) dont
+      l'exécutant est mort ou inconnu → ``decide_recovery`` : bascule
+      attestée (événement ``switch_started``) ou retour arrière en cours
+      → ``rolling_back`` (le composant est dans un état inconnu — jamais
+      à moitié basculé), sinon ``interrupted`` ; la cause est notée dans
+      ``error`` et sert de cause au retour arrière repris ;
+    - attente (``awaiting_approval``/``blocked_host_step``/``interrupted``)
+      de plus de 24 h → ``cancelled``, espace de travail supprimé ;
+    - un exécutant VIVANT n'est jamais touché (le job se termine
+      lui-même, même si le démon a été tué sous lui).
+
+    Retourne les identifiants effectivement traités. Ne lève jamais sur
+    un job illisible (entrée ignorée).
+    """
+    root = Path(journal_root)
+    handled: list[str] = []
+    if not root.is_dir():
+        return handled
+    work_root = root.parent / "work"
+    now = datetime.now(timezone.utc)
+    for job in engine_journal.list_jobs(root, limit=200):
+        job_id = str(job.get("id") or "")
+        state = str(job.get("state") or "")
+        if not job_id:
+            continue
+        if state in engine_journal.ACTIVE_STATES:
+            if runner_alive(root, job_id):
+                continue
+            decision = engine_tx.decide_recovery(
+                job, engine_journal.read_events(root, job_id))
+            if decision == "rollback":
+                cause = ("reprise après coupure : la bascule avait commencé "
+                         "(attestée par le journal) — retour arrière"
+                         if state != "rolling_back"
+                         else "reprise après coupure : retour arrière interrompu")
+                engine_journal.set_state(root, job_id, "rolling_back",
+                                         error=cause)
+            else:
+                engine_journal.set_state(
+                    root, job_id, "interrupted",
+                    error="reprise après coupure : job interrompu avant la "
+                          "bascule — en attente d'une reprise d'un clic")
+            handled.append(job_id)
+        elif state in ("awaiting_approval", "blocked_host_step", "interrupted"):
+            updated = _parse_utc(job.get("updated_at"))
+            if updated is None:
+                continue
+            if (now - updated).total_seconds() > _JOB_EXPIRE_AFTER:
+                engine_journal.set_state(root, job_id, "cancelled",
+                                         error="expiré après 24 h d'attente")
+                shutil.rmtree(work_root / job_id, ignore_errors=True)
+                handled.append(job_id)
+    return handled
+
+
+def _next_runnable_job(journal_root: Path) -> dict | None:
+    """Le plus ancien job exécutable sans exécutant vivant (file série)."""
+    root = Path(journal_root)
+    jobs = engine_journal.list_jobs(root, limit=200)  # plus récent d'abord
+    for job in reversed(jobs):                        # → le plus ancien d'abord
+        if _is_runnable(job) and not runner_alive(
+                root, str(job.get("id") or "")):
+            return job
+    return None
+
+
+def _run_engine_job(server, job_id: str) -> None:
+    """Lance l'exécutant du job et l'attend — AUCUN timeout : le job
+    applique ses propres budgets et écrit son verdict au journal. Un
+    lancement impossible (binaire absent…) marque le job ``failed`` :
+    jamais une boucle de relance à vide, jamais un job fantôme."""
+    try:
+        runner = server.engine_spawn(job_id)
+        record_runner(server.journal_root, job_id, runner.pid)
+        runner.wait()
+    except Exception as error:
+        with contextlib.suppress(Exception):
+            engine_journal.set_state(server.journal_root, job_id, "failed",
+                                     error=f"lancement du job impossible : {error}")
+
+
+def _worker_loop(server, stop: threading.Event) -> None:
+    """Ouvrier unique : prend le plus ancien job exécutable, le lance par
+    ``server.engine_spawn``, l'attend, balaye (reprise) — en boucle."""
+    while not stop.is_set():
+        job = _next_runnable_job(server.journal_root)
+        if job is None:
+            stop.wait(_WORKER_IDLE_POLL)
+            continue
+        _run_engine_job(server, str(job["id"]))
+        with contextlib.suppress(Exception):
+            recover_jobs(server.journal_root)
+
+
+def _scan_loop(server, stop: threading.Event) -> None:
+    """Balayage de reprise toutes les 60 s (spec §8) — jamais bloquant."""
+    while not stop.wait(_ENGINE_SCAN_INTERVAL):
+        with contextlib.suppress(Exception):
+            recover_jobs(server.journal_root)
+
+
+def start_workers(server) -> threading.Event:
+    """Démarre le balayage de reprise + l'ouvrier unique du serveur.
+    Retourne l'événement d'arrêt (posé par ``serve()`` et les tests)."""
+    stop = threading.Event()
+    server._engine_stop = stop
+    threading.Thread(target=_scan_loop, args=(server, stop), daemon=True,
+                     name="hubctl-engine-scan").start()
+    threading.Thread(target=_worker_loop, args=(server, stop), daemon=True,
+                     name="hubctl-engine-worker").start()
+    return stop
+
+
 # ── Cycle de réparation (endpoints /repair/*, plan auto-repair Task 4) ──────
 
 
@@ -609,18 +921,22 @@ def _run_repair_job(parc_root: Path, repair_state_dir: Path,
 
 def start_repair(*, parc_root: Path, repair_state_dir: Path,
                  update_state_file: Path,
-                 log_dir: Path) -> tuple[int, dict]:
+                 log_dir: Path,
+                 journal_root: Path | None = None) -> tuple[int, dict]:
     """POST /repair/run → ``(code, payload)`` (plan Task 4, spec
     §décisions 2 et 6).
 
     Refus ``(409, {...})`` SANS soumettre de second cycle :
-    - job update en cours (``update_state.json`` ``running`` frais — la
-      garde d'obsolescence vit dans :func:`read_job_state`, ou
-      ``_JOB_RUNNING``) : un cycle n'est JAMAIS parallèle à un update ;
+    - un job du MOTEUR avec exécutant vivant (``journal_root``, file de
+      jobs du moteur — tâche 13) : un cycle n'est JAMAIS parallèle à un
+      job de mise à jour ;
+    - job update legacy en cours (``update_state.json`` ``running`` frais
+      — la garde d'obsolescence vit dans :func:`read_job_state`, ou le
+      flag du worker) ;
     - cycle repair déjà en cours (``cycle_state`` ``running`` frais —
       garde d'obsolescence dans ``read_repair_state``) : ex. le one-shot
       du timer est en train de tourner ;
-    - ``_JOB_RUNNING`` sans état disque explicite (fenêtre de course) :
+    - worker occupé sans état disque explicite (fenêtre de course) :
       refus générique.
 
     Sinon : job soumis au worker unique ``_EXECUTOR`` (le lock fichier du
@@ -632,6 +948,11 @@ def start_repair(*, parc_root: Path, repair_state_dir: Path,
     global _JOB_RUNNING
     engine = _repair_engine()
     with _JOB_LOCK:
+        if journal_root is not None:
+            busy = _active_runner_job(Path(journal_root))
+            if busy is not None:
+                return (409, {"detail": "un job est déjà en cours",
+                              "job": job_view(busy, journal_root=journal_root)})
         update_state = read_job_state(update_state_file)
         repair_state = engine.read_repair_state(repair_state_dir)
         if update_state.get("state") == "running":
@@ -664,7 +985,10 @@ DEFAULT_TOKEN_FILE = Path.home() / ".config" / "hubctl" / "atelier_token"
 
 _ROUTES_DOC = ("GET /health · GET /stats · GET /update/status · "
                "POST /update/run · GET /update/job · GET /repair/status · "
-               "POST /repair/run · POST /repair/apply")
+               "POST /repair/run · POST /repair/apply · "
+               "POST/GET /jobs · GET /jobs/<id> · GET /jobs/<id>/events · "
+               "GET /jobs/<id>/log · POST /jobs/<id>/(approve|recheck|"
+               "resume|cancel)")
 
 
 def _read_token(token_file: Path) -> bytes:
@@ -678,7 +1002,9 @@ def _read_token(token_file: Path) -> bytes:
 
 def build_server(port: int, token_file: Path, host: str = "127.0.0.1", *,
                  parc_root: Path, state_file: Path, log_dir: Path,
-                 repair_state_dir: Path | None = None) -> ThreadingHTTPServer:
+                 repair_state_dir: Path | None = None,
+                 state_root: Path | None = None,
+                 engine_spawn=None) -> ThreadingHTTPServer:
     """Construit le serveur (bind host:port, token lu au démarrage).
 
     host : défaut 127.0.0.1 (recette atelier_serve). La passerelle docker0
@@ -692,6 +1018,18 @@ def build_server(port: int, token_file: Path, host: str = "127.0.0.1", *,
     ``state_file`` update, c'est-à-dire la même racine que ``serve()``
     (state_dir canonique du moteur, ``repair_engine._state_dir``).
 
+    ``state_root`` : racine de l'état du moteur de jobs (journal
+    ``<root>/journal`` et espaces de travail ``<root>/work``) — défaut :
+    ``engine_journal.state_root()`` (``HUBCTL_STATE_DIR`` ou
+    ``~/.config/hubctl``). ``state_file`` et ``log_dir`` restent acceptés
+    par les appelants existants mais ne portent plus l'état des jobs :
+    la source de vérité est le journal sur disque.
+
+    ``engine_spawn`` : lanceur d'exécutant ``Callable[[str],
+    subprocess.Popen]`` — défaut : ``_default_spawn`` (sous-processus
+    ``hubctl engine run <id>``). Les tests injectent un faux qui pose
+    l'état terminal ; le démon ne pilote JAMAIS l'état d'un job.
+
     port=0 → port libre choisi par l'OS (utile aux tests) : le port réel
     se lit sur server_address après construction.
     """
@@ -704,6 +1042,18 @@ def build_server(port: int, token_file: Path, host: str = "127.0.0.1", *,
     server.repair_state_dir = (Path(repair_state_dir)
                                if repair_state_dir is not None
                                else Path(state_file).parent)
+    server.state_root = (Path(state_root) if state_root is not None
+                         else engine_journal.state_root())
+    server.journal_root = engine_journal.journal_root(server.state_root)
+    server.work_root = engine_journal.work_root(server.state_root)
+    if engine_spawn is not None:
+        server.engine_spawn = engine_spawn
+    else:
+        parc = server.parc_root
+        base = server.state_root
+        server.engine_spawn = (
+            lambda job_id: _default_spawn(str(job_id), parc_root=parc,
+                                          state_root=base))
     return server
 
 
@@ -780,14 +1130,146 @@ class UpdateHandler(BaseHTTPRequestHandler):
             return None
         return finding_id
 
+    def _read_json_object(self) -> dict | None:
+        """Body JSON obligatoirement objet (routes /jobs) : ``{}`` si le
+        body est absent ou vide, ``None`` si JSON illisible ou non-objet
+        (l'appelant répond 400)."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return body if isinstance(body, dict) else None
+
+    # ── Routes /jobs (moteur de jobs, tâche 13) ──────────────────────────
+
+    def _jobs_get(self, route: str) -> None:
+        """GET /jobs, /jobs/<id>, /jobs/<id>/events?after=<seq>,
+        /jobs/<id>/log?step=<étape>&offset=<n> — lecture pure du journal
+        sur disque (source de vérité, spec §8), jamais la mémoire."""
+        parts = [part for part in route.split("/") if part]
+        journal = self.server.journal_root
+        if len(parts) == 1:
+            jobs = [job_view(entry, journal_root=journal)
+                    for entry in engine_journal.list_jobs(journal)]
+            return self._send_json(200, {"jobs": jobs})
+        try:
+            job = engine_journal.read_job(journal, parts[1])
+        except (engine_journal.JobNotFoundError, ValueError):
+            return self._send_json(404, {"erreur": "job inconnu"})
+        if len(parts) == 2:
+            return self._send_json(200, job_view(job, journal_root=journal))
+        action = parts[2]
+        if action == "events":
+            raw_after = parse_qs(urlsplit(self.path).query).get("after", ["0"])[0]
+            try:
+                after = int(raw_after)
+            except ValueError:
+                after = 0
+            events = engine_journal.read_events(journal, parts[1], after=after)
+            return self._send_json(200, {"events": events})
+        if action == "log":
+            return self._job_log(parts[1], job)
+        if action in ("approve", "recheck", "resume", "cancel"):
+            return self._send_json(405, {"erreur": "méthode interdite : POST requis"})
+        return self._send_json(404, {"erreur": "route inconnue"})
+
+    def _job_log(self, job_id: str, job: dict) -> None:
+        """Journal d'une étape, par lignes : ``step`` (défaut : l'étape
+        courante du job), ``offset`` = lignes déjà lues (suivi incrémental
+        de l'UI). Journal absent → 404 JSON (jamais d'exception)."""
+        query = parse_qs(urlsplit(self.path).query)
+        step = str(query.get("step", [job.get("step") or "runner"])[0])
+        try:
+            offset = int(query.get("offset", ["0"])[0])
+        except ValueError:
+            offset = 0
+        offset = max(0, offset)
+        path = (engine_journal.job_dir(self.server.journal_root, job_id)
+                / "logs" / f"{step}.log")
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return self._send_json(404, {"erreur": "journal absent"})
+        lines = raw.splitlines()
+        return self._send_json(200, {"step": step, "offset": offset,
+                                     "next_offset": len(lines),
+                                     "lines": lines[offset:]})
+
+    def _jobs_post(self, route: str) -> None:
+        """POST /jobs (soumission) et /jobs/<id>/{approve,recheck,resume,
+        cancel} (transitions d'attente) — même auth que /update/*."""
+        parts = [part for part in route.split("/") if part]
+        journal = self.server.journal_root
+        if len(parts) == 1:
+            body = self._read_json_object()
+            if body is None:
+                return self._send_json(
+                    400, {"erreur": "body JSON invalide : objet attendu"})
+            code, payload = create_job(
+                journal,
+                kind=str(body.get("kind") or ""),
+                subject=str(body.get("subject") or ""),
+                dry_run=bool(body.get("dry_run", False)),
+                auto_approve=bool(body.get("auto_approve", False)))
+            return self._send_json(code, payload)
+        action = parts[2] if len(parts) > 2 else ""
+        if action not in ("approve", "recheck", "resume", "cancel"):
+            if action in ("events", "log") or len(parts) == 2:
+                return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
+            return self._send_json(404, {"erreur": "route inconnue"})
+        try:
+            job = engine_journal.read_job(journal, parts[1])
+        except (engine_journal.JobNotFoundError, ValueError):
+            return self._send_json(404, {"erreur": "job inconnu"})
+        job_id = str(job["id"])
+        if action == "cancel":
+            # jamais l'arrêt d'un exécutant vivant : le job seul décide
+            if str(job.get("state")) in ("running", "rolling_back"):
+                return self._send_json(409, {"detail": "job en cours : annulation impossible"})
+            updated = engine_journal.set_state(journal, job_id, "cancelled",
+                                               error="annulé")
+            shutil.rmtree(self.server.work_root / job_id, ignore_errors=True)
+            return self._send_json(200, job_view(updated, journal_root=journal))
+        body = self._read_json_object() or {}
+        request = dict(job.get("request") or {})
+        if action == "approve":
+            values = body.get("values")
+            if not isinstance(values, dict):
+                return self._send_json(
+                    400, {"erreur": "body JSON invalide : "
+                                    "{\"values\": {...}} attendu"})
+            merged = {str(k): str(v) for k, v in
+                      dict(request.get("values") or {}).items()}
+            merged.update({str(k): str(v) for k, v in values.items()})
+            request["values"] = merged
+            request["approved"] = True
+        elif action == "recheck":
+            request["recheck"] = True
+        else:  # resume
+            request["resume"] = True
+        # l'état NE CHANGE PAS ici : le job (exécutant) pilote les
+        # transitions — seuls les drapeaux de sa demande sont posés, le
+        # rendant exécutable pour l'ouvrier (_is_runnable)
+        updated = engine_journal.set_state(journal, job_id,
+                                           str(job.get("state")),
+                                           request=request)
+        return self._send_json(200, job_view(updated, journal_root=journal))
+
     def do_GET(self) -> None:  # noqa: N802 (API http.server)
         try:
             route = self._route()
             if route == "/health":
-                # Liveness publique : ne divulgue rien, évite d'imposer le
-                # token aux healthchecks/monitoring.
-                return self._send_json(200, {"service": "update-agent",
-                                             "ok": True})
+                # Liveness publique : ne divulgue rien d'ouvrable sans le
+                # token (version du code, activité de la file) — évite
+                # d'imposer le token aux healthchecks/monitoring.
+                return self._send_json(
+                    200, {"service": "update-agent", "ok": True,
+                          "engine": _HUBCTL_VERSION,
+                          "job_active": _active_runner_job(
+                              self.server.journal_root) is not None})
             if not self._authorized():
                 return
             if route == "/stats":
@@ -802,6 +1284,8 @@ class UpdateHandler(BaseHTTPRequestHandler):
             if route == "/update/job":
                 return self._send_json(200,
                                        read_job_state(self.server.state_file))
+            if route == "/jobs" or route.startswith("/jobs/"):
+                return self._jobs_get(route)
             if route == "/repair/status":
                 # Dernier cycle de réparation, relu du DISQUE via le
                 # state_dir canonique du moteur — le one-shot du timer et
@@ -817,6 +1301,8 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, state)
             if route in ("/update/run", "/repair/run", "/repair/apply"):
                 return self._send_json(405, {"erreur": "méthode interdite : POST requis"})
+            if route == "/jobs" or route.startswith("/jobs/"):
+                return self._send_json(405, {"erreur": "méthode interdite : POST requis"})
             return self._send_json(404, {"erreur": "route inconnue"})
         except Exception as e:  # réponse JSON propre plutôt que connexion coupée
             return self._send_json(500, {"erreur": str(e)})
@@ -828,6 +1314,8 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
             if not self._authorized():
                 return
+            if route == "/jobs" or route.startswith("/jobs/"):
+                return self._jobs_post(route)
             if route == "/update/run":
                 dry_run = self._read_dry_run()
                 if dry_run is None:
@@ -844,7 +1332,8 @@ class UpdateHandler(BaseHTTPRequestHandler):
                     parc_root=self.server.parc_root,
                     repair_state_dir=self.server.repair_state_dir,
                     update_state_file=self.server.state_file,
-                    log_dir=self.server.log_dir)
+                    log_dir=self.server.log_dir,
+                    journal_root=self.server.journal_root)
                 return self._send_json(code, payload)
             if route == "/repair/apply":
                 # UN remède par identifiant de SA propre liste (state.json
@@ -867,6 +1356,8 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, result)
             if route in ("/update/status", "/update/job", "/stats",
                          "/repair/status"):
+                return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
+            if route == "/jobs" or route.startswith("/jobs/"):
                 return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
             return self._send_json(404, {"erreur": "route inconnue"})
         except Exception as e:
@@ -908,9 +1399,23 @@ def serve(port: int = 8778, token_file: Path | None = None,
     print(f"  Routes : {_ROUTES_DOC}")
     print("  Ctrl-C pour arrêter.")
     try:
+        # Reprise après coupure (spec §8) : rattache les jobs actifs sans
+        # exécutant (retour arrière si la bascule avait commencé), purgé
+        # les attentes expirées — puis les threads moteur (balayage 60 s +
+        # ouvrier unique qui lance chaque job dans un sous-processus neuf,
+        # SANS aucun timeout global : les budgets vivent dans le job).
+        recovered = recover_jobs(server.journal_root)
+        if recovered:
+            print(f"  Reprise : {len(recovered)} job(s) rattaché(s) au "
+                  f"redémarrage ({', '.join(recovered)}).")
+    except Exception as e:
+        print(f"  ⚠ reprise des jobs impossible au démarrage : {e}")
+    stop = start_workers(server)
+    try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nArrêt du serveur update.")
     finally:
+        stop.set()
         server.server_close()
     return 0
