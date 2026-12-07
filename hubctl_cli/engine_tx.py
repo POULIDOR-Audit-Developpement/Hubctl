@@ -2,7 +2,7 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 """Transaction du Hub — préparation et plan (tâche 8 du plan « refonte du
-système de mise à jour », spéc §7-1).
+système de mise à jour », spéc §7-1) ; transaction d'app (livraison 2).
 
 ``prepare`` écrit ``plan.json`` et fige tout ce que la bascule devra
 exécuter, SANS rien toucher de vivant :
@@ -25,6 +25,15 @@ exécuter, SANS rien toucher de vivant :
    build pas, spéc §7) ;
 8. plan figé → ``awaiting_approval`` (ou fin ``dry_run``).
 
+``prepare_app`` (jobs ``kind=app``, mode mise à jour) suit la même économie
+pour une app du parc : l'identité de la requête (dossier réel, projet
+compose, source) est validée en premier, un atelier actif refuse avant tout,
+la source est celle de l'identité — JAMAIS l'URL du méta —, le socle du work
+space est checkout à la version du pin ``APP_SOCLE_VERSION`` (résolu sur le
+ref fetché ; sa tête vivante sans pin, sans fetch réseau), ses images
+manquantes sont construites localement (jamais pullées), puis build, images
+en service et étapes hôte précèdent le plan.
+
 Aucun import différé dans les modules du moteur (spéc §7) : la bascule
 remplace les fichiers du parc sous les pieds du job.
 """
@@ -36,9 +45,11 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from hubctl_cli import engine_env, engine_git, engine_host, engine_journal
-from hubctl_cli import engine_proc, env_manager, hub_state, park_checks
+from hubctl_cli import engine_env, engine_git, engine_host, engine_identity
+from hubctl_cli import engine_journal
+from hubctl_cli import engine_proc, env_manager, hub_state, park_checks, socle
 
 META_BRANCH = "main"
 SUBMODULE_BRANCH = "main"
@@ -114,7 +125,7 @@ class HubTx(BaseTx):
 # ── Petits utilitaires partagés par toutes les étapes ────────────────────────
 
 
-def _save(tx: HubTx, state: str, **fields) -> dict:
+def _save(tx: BaseTx, state: str, **fields) -> dict:
     """Change l'état sur disque et synchronise le job de la transaction."""
     updated = engine_journal.set_state(tx.journal_root, str(tx.job["id"]),
                                        state, **fields)
@@ -130,7 +141,7 @@ def _verdict(reason: str, detail: str, *, from_version: str | None = None,
             "to_version": to_version, "detail": detail, "remedy": remedy}
 
 
-def _fail(tx: HubTx, error: TxError, *, from_version: str | None = None,
+def _fail(tx: BaseTx, error: TxError, *, from_version: str | None = None,
           to_version: str | None = None) -> None:
     """Termine le job en ``failed`` avec la catégorie et le remède de l'erreur."""
     _save(tx, "failed",
@@ -168,15 +179,19 @@ def _live_version(tx: HubTx) -> str | None:
     return _read_or_empty(tx.hub_dir / "VERSION").strip() or None
 
 
-def _write_plan(tx: HubTx, plan: dict) -> None:
+def _write_plan(tx: BaseTx, plan: dict) -> None:
     engine_journal.write_json_atomic(tx.job_dir / "plan.json", plan)
 
 
-def _release_workspace(tx: HubTx,
-                       worktree_items: list[tuple[Path, str, Path]]) -> None:
-    """Libère les worktrees et supprime l'espace de travail (fin de job)."""
+def _release_workspace(tx: BaseTx,
+                       worktree_items: list[tuple[Path, str, Path]], *,
+                       run: Callable[..., engine_proc.CmdResult] | None = None
+                       ) -> None:
+    """Libère les worktrees et supprime l'espace de travail (fin de job).
+    ``run`` : l'exécuteur des commandes git de libération — celui de la
+    transaction par défaut."""
     if worktree_items:
-        engine_git.release_worktrees(tx.run, worktree_items,
+        engine_git.release_worktrees(tx.run if run is None else run, worktree_items,
                                      log_path=tx.log("workspace"))
     shutil.rmtree(tx.work_dir, ignore_errors=True)
 
@@ -541,30 +556,40 @@ def _prepare_env(tx: HubTx, target_hub: Path) -> dict:
     la cible dans l'``.env`` vivant, puis valeurs déjà fournies
     (``job["request"]["values"]``). Écrit 0600 dans l'espace de travail et
     retourne ``{"added", "removed", "missing_required"}`` pour le plan."""
-    example_text = _read_or_empty(target_hub / ".env.example")
+    return _write_final_env(tx, target_hub, tx.hub_dir / ".env")
+
+
+def _write_final_env(tx: BaseTx, target_dir: Path, live_env: Path) -> dict:
+    """Corps commun de la fusion du ``.env`` (Hub et app) : fusion de
+    l'``.env.example`` de la cible (``target_dir``) dans le ``.env`` vivant
+    (``live_env``, jamais écrit), variables obligatoires lues sur les
+    composes de la cible, puis valeurs déjà fournies
+    (``job["request"]["values"]``). Écrit le résultat 0600 dans l'espace de
+    travail et retourne ``{"added", "removed", "missing_required"}``."""
+    example_text = _read_or_empty(target_dir / ".env.example")
     compose_texts = [_read_or_empty(path)
-                     for path in sorted(target_hub.glob("docker-compose*.yml"))]
+                     for path in sorted(target_dir.glob("docker-compose*.yml"))]
     required = engine_env.required_vars(*compose_texts)
-    merge = engine_env.merge_env(example_text,
-                                 _read_or_empty(tx.hub_dir / ".env"), required)
+    merge = engine_env.merge_env(example_text, _read_or_empty(live_env), required)
     values = dict((tx.job.get("request") or {}).get("values") or {})
     final_text = engine_env.apply_values(merge.text, values)
     missing = sorted(key for key in required
                      if not engine_env.parse_env(final_text).get(key, "").strip())
-    env_path = target_hub / ".env"
+    env_path = target_dir / ".env"
     env_path.write_text(final_text, encoding="utf-8")
     os.chmod(env_path, 0o600)
     return {"added": merge.added, "removed": merge.removed,
             "missing_required": missing}
 
 
-def _build(tx: HubTx, target_hub: Path) -> None:
+def _build(tx: HubTx | AppTx, target_dir: Path, *,
+           secrets: tuple[str, ...] = ()) -> None:
     """Build des images dans l'espace de travail, par ``docker compose -p
     <projet> build`` direct — jamais ``make build``, qui relancerait
     ``sync-env`` (spéc §7)."""
     result = tx.run(["docker", "compose", "-p", tx.project, "build"],
-                    cwd=target_hub, log_path=tx.log("build"),
-                    timeout=tx.budgets.build)
+                    cwd=target_dir, log_path=tx.log("build"),
+                    timeout=tx.budgets.build, secrets=secrets)
     if result.returncode != 0:
         raise TxError("build",
                       f"docker compose -p {tx.project} build a échoué "
@@ -572,14 +597,15 @@ def _build(tx: HubTx, target_hub: Path) -> None:
                       remedy="voir logs/build.log dans le dossier du job")
 
 
-def _verify_images(tx: HubTx, images_expected: list[str]) -> None:
+def _verify_images(tx: HubTx | AppTx, images_expected: list[str], *,
+                   secrets: tuple[str, ...] = ()) -> None:
     """Contrôle local des tags d'images attendus par le ``up -d`` vivant —
     « la bascule ne build pas » est une garantie vérifiée (spéc §7)."""
     missing: list[str] = []
     for name in images_expected:
         result = tx.run(["docker", "image", "inspect", name],
                         log_path=tx.log("images"),
-                        timeout=_IMAGE_INSPECT_TIMEOUT)
+                        timeout=_IMAGE_INSPECT_TIMEOUT, secrets=secrets)
         if result.returncode != 0:
             missing.append(name)
     if missing:
@@ -621,6 +647,18 @@ def _host_step_text(steps: list[dict]) -> str:
         str(step.get("detail") or step.get("id") or "?") for step in steps)
 
 
+def _disk_guard() -> None:
+    """Garde disque (Hub et app) : moins de :data:`MIN_PERCENT_FREE` % libre →
+    refus fermé, avant tout fetch."""
+    usage = hub_state.get_disk_usage()
+    if usage.percent_free < MIN_PERCENT_FREE:
+        raise TxError(
+            "disk",
+            f"disque presque plein : {usage.percent_free} % libre "
+            f"(garde : {MIN_PERCENT_FREE:g} % minimum)",
+            remedy="libérer de l'espace disque avant de relancer la mise à jour")
+
+
 # ── La préparation ───────────────────────────────────────────────────────────
 
 
@@ -643,13 +681,7 @@ def prepare(tx: HubTx) -> dict | None:
                 "prechecks",
                 " ; ".join(f"{f.check} : {f.detail}" for f in problems),
                 remedy=" ; ".join(f.remedy for f in problems if f.remedy) or None)
-        usage = hub_state.get_disk_usage()
-        if usage.percent_free < MIN_PERCENT_FREE:
-            raise TxError(
-                "disk",
-                f"disque presque plein : {usage.percent_free} % libre "
-                f"(garde : {MIN_PERCENT_FREE:g} % minimum)",
-                remedy="libérer de l'espace disque avant de relancer la mise à jour")
+        _disk_guard()
 
         _save(tx, "preparing", step="fetch")
         config = engine_git.load_source_config(tx.state_root)
@@ -734,6 +766,394 @@ def prepare(tx: HubTx) -> dict | None:
         _fail(tx, TxError("source", str(error)),
               from_version=from_version, to_version=to_version)
         _release_workspace(tx, worktree_items)
+        return None
+
+
+# ── Préparation d'un job app, mode mise à jour (livraison 2, tâche 6) ────────
+#
+# Même contrat que ``prepare`` : rien de vivant n'est touché et le plan est
+# figé sur disque. L'identité de la requête est validée en PREMIER — rien
+# n'est lu dans le dossier de l'app avant qu'elle ne colle au disque. La
+# source de l'app est celle de l'identité (URL normalisée, fetch explicite) :
+# l'URL du méta (``update_source.json``) ne lui sert JAMAIS, seul le PAT de
+# l'hôte (``update_source.pat``) est partagé.
+
+# Branche suivie : celle de l'app et celle du socle.
+APP_BRANCH = "main"
+SOCLE_BRANCH = "main"
+# Ref que ``fetch_ref`` vient de poser dans le checkout vivant du socle : sur
+# une installation cliente le sous-module est en HEAD détaché, sans branche
+# locale ``main`` — le pin s'y résout (ruling T1).
+SOCLE_ENGINE_REF = f"refs/remotes/engine/{SOCLE_BRANCH}"
+_SOCLE_DIRNAME = "HUBsocle"
+_SOCLE_PIN_KEY = "APP_SOCLE_VERSION"
+
+_WORKSHOP_REMEDY = ("terminez ou videz l'atelier de cette app avant de "
+                    "relancer la mise à jour")
+SOCLE_REMEDY = "./hubctl socle build"
+
+
+def _with_secrets(run: Callable[..., engine_proc.CmdResult],
+                  secrets: tuple[str, ...]
+                  ) -> Callable[..., engine_proc.CmdResult]:
+    """L'exécuteur du job, toutes commandes rédigées : ``secrets`` passe à
+    chaque appel, y compris ceux que lancent ``engine_git`` (leur API ne porte
+    pas de rédaction) — le PAT n'atteint jamais un journal, quel que soit
+    l'émetteur de la commande."""
+    def runner(cmd, **kw):
+        kw.setdefault("secrets", secrets)
+        return run(cmd, **kw)
+    return runner
+
+
+def _app_prechecks(tx: AppTx) -> None:
+    """Pré-checks de l'app, lecture seule : un constat bloquant termine le
+    job avant la moindre commande — un atelier actif d'abord (raison
+    ``workshop``, son remède : rien ne doit muter l'app de production tant que
+    le marqueur existe), tout autre constat en ``prechecks``."""
+    findings = park_checks.run_app_prechecks(tx.app_dir, tx.parc_root)
+    workshop = [finding for finding in findings
+                if not finding.ok and "atelier" in finding.detail.lower()]
+    if workshop:
+        raise TxError("workshop", workshop[0].detail,
+                      remedy=workshop[0].remedy or _WORKSHOP_REMEDY)
+    problems = [finding for finding in findings if not finding.ok]
+    if problems:
+        raise TxError(
+            "prechecks",
+            " ; ".join(f"{f.check} : {f.detail}" for f in problems),
+            remedy=" ; ".join(f.remedy for f in problems if f.remedy) or None)
+
+
+def _app_source_url(tx: AppTx) -> str:
+    """URL de source de l'app, normalisée en HTTPS : celle de l'identité —
+    jamais l'origin du clone vivant, jamais l'URL du méta. Refus
+    ``identity`` si elle manque, ou si elle porte des identifiants incorporés
+    (``https://compte:jeton@hôte/…``) : ils partiraient dans l'``argv`` du
+    fetch — le PAT n'a qu'un lieu, le fichier hôte."""
+    remote_url = str(tx.identity.get("remote_url") or "").strip()
+    if not remote_url:
+        # le moteur ne la devine jamais (spéc §10)
+        raise TxError(
+            "identity",
+            "la requête du job ne porte pas l'URL de la source de l'app "
+            "(remote_url absent de l'identité)",
+            remedy="vérifiez le remote du clone de l'app, puis resoumettez "
+                   "le job depuis la CLI de ce parc "
+                   "(hubctl update app <slug>) : elle résout l'identité")
+    source_url = engine_git.normalize_git_url(remote_url)
+    try:
+        parts = urlsplit(source_url)
+    except ValueError as error:
+        raise TxError("identity",
+                      f"l'URL de la source de l'app est illisible : {error}",
+                      remedy="corrigez le remote du clone de l'app, puis "
+                             "resoumettez le job depuis la CLI de ce parc") from error
+    if parts.username is not None or parts.password is not None:
+        raise TxError(
+            "identity",
+            "l'URL de la source de l'app porte des identifiants incorporés "
+            f"(…@{parts.netloc.rpartition('@')[2]}) : ils partiraient dans la "
+            "ligne de commande du fetch",
+            remedy="retirez les identifiants du remote du clone de l'app — le "
+                   "PAT se configure dans ~/.config/hubctl/update_source.pat "
+                   "(hubctl update --set-source) — puis resoumettez le job "
+                   "depuis la CLI de ce parc (hubctl update app <slug>)")
+    return source_url
+
+
+def _app_target(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
+                source_url: str, pat: str | None) -> tuple[str, str]:
+    """``(SHA fetché, tête vivante)`` de l'app sur la branche suivie, par
+    fetch de l'URL explicite de son identité (les objets arrivent dans le
+    clone vivant, sous ``refs/remotes/engine/``) ; ``TxError("source")`` si la
+    source est injoignable — le détail nomme la source en cause."""
+    fetch_log = tx.log("fetch")
+    try:
+        target_sha = engine_git.fetch_ref(run, tx.app_dir, source_url, APP_BRANCH,
+                                          pat=pat, log_path=fetch_log,
+                                          timeout=tx.budgets.fetch)
+        live_sha = engine_git.head_sha(run, tx.app_dir, log_path=fetch_log)
+    except engine_git.SourceError as error:
+        raise TxError("source", f"source de l'app : {error}") from error
+    return target_sha, live_sha
+
+
+def _app_socle_pin(tx: AppTx) -> str | None:
+    """Pin de socle de l'app : ``APP_SOCLE_VERSION`` du ``.env`` vivant,
+    dépouillé ; ``None`` s'il est absent ou vide (aucun pin à respecter)."""
+    return (tx.env.get(_SOCLE_PIN_KEY) or "").strip() or None
+
+
+def _socle_at_pin(tx: AppTx, run: Callable[..., engine_proc.CmdResult], pin: str,
+                  pat: str | None) -> str:
+    """Commit du socle dont ``VERSION`` vaut le pin, cherché dans l'historique
+    FETCHÉ de la source du socle (l'``origin`` du checkout vivant, normalisé —
+    même PAT que l'app) : le work space se checkout à la version du pin.
+    ``TxError("socle")``, remède ``./hubctl socle build``, si le pin n'y est
+    pas ; ``TxError("source")`` si la source est illisible ou injoignable."""
+    socle_log = tx.log("socle")
+    try:
+        socle_url = engine_git.resolve_source_url(tx.socle_dir, None)
+        engine_git.fetch_ref(run, tx.socle_dir, socle_url, SOCLE_BRANCH, pat=pat,
+                             log_path=socle_log, timeout=tx.budgets.fetch)
+        sha = engine_git.socle_commit_for_version(
+            run, tx.socle_dir, pin, log_path=socle_log, ref=SOCLE_ENGINE_REF)
+    except engine_git.SourceError as error:
+        raise TxError("source", f"source du socle : {error}") from error
+    if sha is None:
+        raise TxError(
+            "socle",
+            f"la version de socle épinglée ({_SOCLE_PIN_KEY}={pin}) est "
+            "introuvable dans l'historique fetché de la source du socle",
+            remedy=f"{SOCLE_REMEDY} — puis vérifiez {_SOCLE_PIN_KEY} dans le "
+                   ".env de l'app : la version épinglée doit exister dans la "
+                   "branche main de la source du socle")
+    return sha
+
+
+def _app_socle_sha(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
+                   pin: str | None, pat: str | None) -> str:
+    """Commit du socle à matérialiser dans le work space : celui du pin
+    (:func:`_socle_at_pin`) ; sans pin, la tête du socle vivant, SANS fetch
+    réseau (ruling T6). Le work space reproduit la forme du parc —
+    ``HUBsocle/`` à côté de l'app, ses composes y pointent par chemin
+    relatif — : un checkout absent est un refus ``socle``, avec ou sans pin."""
+    if not (tx.socle_dir / ".git").exists():
+        raise TxError(
+            "socle",
+            f"le checkout {_SOCLE_DIRNAME} est absent de {tx.parc_root} : "
+            "l'espace de travail ne peut pas reproduire la forme du parc",
+            remedy=f"git -C {tx.parc_root} submodule update --init {_SOCLE_DIRNAME}")
+    if pin:
+        return _socle_at_pin(tx, run, pin, pat)
+    try:
+        return engine_git.head_sha(run, tx.socle_dir, log_path=tx.log("socle"))
+    except engine_git.SourceError as error:
+        raise TxError(
+            "socle", f"la tête du socle vivant est illisible : {error}",
+            remedy=f"vérifier le checkout {_SOCLE_DIRNAME} du parc") from error
+
+
+def _app_build_images(tx: AppTx, target_app: Path) -> list[str]:
+    """Tags qu'attendra le ``up -d`` vivant pour chaque service construit du
+    compose cible : l'``image:`` déclarée, sinon ``<projet>-<service>:latest``
+    (convention du parc : les composes n'en déclarent pas)."""
+    compose_text = _read_or_empty(target_app / _APP_COMPOSE)
+    declared = service_images(compose_text)
+    return [declared.get(service) or image_name(tx.project, service)
+            for service in build_services(compose_text)]
+
+
+def _ensure_socle_images(tx: AppTx, run: Callable[..., engine_proc.CmdResult],
+                         pin: str, work_socle: Path) -> None:
+    """Images de base du socle au pin, garanties LOCALES avant le build de
+    l'app (spéc §7-1, offline-first : jamais pullées) — port de
+    ``_ensure_socle_image``. Chaque ``poulidor/socle-*:<pin>`` est contrôlée
+    par ``docker image inspect`` ; celle qui manque est construite depuis le
+    work space ``HUBsocle/`` (checkout à la version du pin) par les commandes
+    de :func:`socle.socle_build_commands`. Un build en échec →
+    ``TxError("image_missing")`` : sans elles, le build de l'app irait
+    chercher ces images ailleurs."""
+    for command in socle.socle_build_commands(pin):
+        tag = command[command.index("-t") + 1]
+        result = run(["docker", "image", "inspect", tag],
+                     log_path=tx.log("images"),
+                     timeout=_IMAGE_INSPECT_TIMEOUT)
+        if result.returncode == 0:
+            continue                                    # présente : jamais rebâtie
+        result = run(command, cwd=work_socle, log_path=tx.log("socle_build"),
+                     timeout=tx.budgets.build)
+        if result.returncode != 0 or result.timed_out:
+            raise TxError(
+                "image_missing",
+                f"image du socle {tag} absente, et sa construction locale a "
+                f"échoué (code {result.returncode})",
+                remedy=f"{SOCLE_REMEDY} — puis relancez la mise à jour ; "
+                       "voir logs/socle_build.log dans le dossier du job")
+
+
+def _app_plan(tx: AppTx, **fields) -> dict:
+    """Plan d'un job app : les clés du contrat, toutes toujours présentes ;
+    ``fields`` remplace les valeurs de l'issue « déjà à jour » (défauts).
+
+    ``images_expected`` : ``{service: image}`` des images réellement EN
+    SERVICE dans le projet compose, capturé APRÈS le build — donc l'ID des
+    images anciennes, que le build vient de détaguer : c'est la référence
+    exacte de ce que le point de restauration doit marquer ``:rollback-*``
+    (un ``:latest`` désignerait l'image NEUVE). ``env.removed`` signale les
+    clés du ``.env`` vivant absentes de l'exemple : elles RESTENT dans le
+    ``.env`` final. ``workshop_blocked`` est absent : un atelier actif termine
+    le job en ``failed`` (raison ``workshop``) avant tout plan.
+    """
+    plan = {
+        "kind": tx.job.get("kind"),
+        "subject": tx.job.get("subject"),
+        "mode": "update",
+        "identity": tx.identity,
+        "from_version": None,
+        "to_version": None,
+        "target_sha": None,
+        "source_url": None,
+        "env": {"added": [], "removed": [], "missing_required": []},
+        "socle": {"pin": None, "resolved": True},
+        "host_steps": [],
+        "already_up_to_date": True,
+        "images_expected": {},
+        "project": tx.project,
+    }
+    plan.update(fields)
+    return plan
+
+
+def _finish_app_already_up_to_date(tx: AppTx, source_url: str, target_sha: str,
+                                   from_version: str | None,
+                                   pin: str | None) -> dict:
+    """Court-circuit « déjà à jour » d'une app (spéc §7, idempotence) : job
+    ``succeeded``, aucun espace de travail, aucune image, aucune commande
+    docker. Le socle n'a pas été consulté (rien ne change) : comme sans pin,
+    rien ne bloque — ``resolved`` est vrai."""
+    plan = _app_plan(tx, from_version=from_version, to_version=from_version,
+                     target_sha=target_sha, source_url=source_url,
+                     socle={"pin": pin, "resolved": True})
+    _write_plan(tx, plan)
+    _save(tx, "succeeded", plan=plan,
+          versions={"from": from_version, "to": from_version},
+          verdict=_verdict("already_up_to_date",
+                           f"l'app {tx.job.get('subject')} est déjà à la cible",
+                           from_version=from_version, to_version=from_version))
+    return plan
+
+
+def prepare_app(tx: AppTx) -> dict | None:
+    """Prépare la mise à jour d'une app et retourne le plan (``None`` en cas
+    d'échec). États de sortie : ``awaiting_approval``, ``blocked_host_step``,
+    ``succeeded`` (``already_up_to_date`` ou ``dry_run``) ou ``failed``
+    (verdict ``identity``/``workshop``/``prechecks``/``disk``/``source``/
+    ``socle``/``build``/``image_missing``). Rien de vivant n'est touché.
+
+    Ordre : identité → pré-checks → garde disque → fetch de la source de
+    l'identité (SHA figé ; déjà à la cible → ``already_up_to_date``) →
+    socle au pin → work space (``APPS/<dossier>/`` + ``HUBsocle/``) →
+    ``.env`` final → build (images du socle garanties d'abord) → images →
+    étapes hôte → plan. La forme du plan est celle de :func:`_app_plan`.
+    """
+    from_version: str | None = None
+    to_version: str | None = None
+    worktree_items: list[tuple[Path, str, Path]] = []
+    run: Callable[..., engine_proc.CmdResult] = tx.run
+    _save(tx, "preparing", step="identity")
+    try:
+        try:
+            engine_identity.validate_identity(tx.run, tx.parc_root, tx.identity,
+                                              log_path=tx.log("identity"))
+        except engine_identity.IdentityError as error:
+            # le moteur ne devine jamais : refus avec le remède de l'erreur
+            raise TxError("identity", error.detail or error.reason,
+                          remedy=error.remedy) from error
+        from_version = _read_or_empty(tx.app_dir / "VERSION").strip() or None
+        pin = _app_socle_pin(tx)
+
+        _save(tx, "preparing", step="prechecks")
+        _app_prechecks(tx)
+        _disk_guard()
+
+        _save(tx, "preparing", step="fetch")
+        source_url = _app_source_url(tx)
+        # le PAT du fichier hôte unique (``update_source.pat``) ; son URL
+        # (``update_source.json``) est celle du MÉTA : jamais lue ici.
+        pat = engine_git.load_source_config(tx.state_root).pat
+        secrets = (pat,) if pat else ()
+        # à partir d'ici TOUTE commande du job rédige le PAT (règle 6)
+        run = _with_secrets(tx.run, secrets)
+        target_sha, live_sha = _app_target(tx, run, source_url, pat)
+        if target_sha == live_sha:
+            return _finish_app_already_up_to_date(
+                tx, source_url, target_sha, from_version, pin)
+        to_version = engine_git.target_version(run, tx.app_dir, target_sha,
+                                               log_path=tx.log("fetch"))
+
+        _save(tx, "preparing", step="socle")
+        socle_sha = _app_socle_sha(tx, run, pin, pat)
+        socle_info = {"pin": pin, "resolved": True}
+
+        _save(tx, "preparing", step="workspace")
+        tx.work_dir.mkdir(parents=True, exist_ok=True)
+        work_app = tx.work_dir / engine_identity.APPS_DIRNAME / tx.app_dir.name
+        work_socle = tx.work_dir / _SOCLE_DIRNAME
+        worktree_items = [(tx.app_dir, target_sha, work_app),
+                          (tx.socle_dir, socle_sha, work_socle)]
+        engine_git.materialize(run, worktree_items,
+                               log_path=tx.log("workspace"))
+
+        _save(tx, "preparing", step="env")
+        env_info = _write_final_env(tx, work_app, tx.app_dir / ".env")
+
+        _save(tx, "preparing", step="build")
+        if pin:
+            _ensure_socle_images(tx, run, pin, work_socle)   # d'abord les images de base
+        _build(tx, work_app, secrets=secrets)
+
+        _save(tx, "preparing", step="images")
+        # « la bascule ne build pas » est une garantie vérifiée (spéc §7) :
+        # les tags qu'attendra le ``up -d`` vivant doivent exister localement.
+        _verify_images(tx, _app_build_images(tx, work_app), secrets=secrets)
+        # images réellement en service dans le projet (lues depuis le compose
+        # cible) : ce sont celles que le point de restauration marquera —
+        # après le build, les anciennes ont perdu leur étiquette ``:latest``.
+        try:
+            images_expected = compose_images(run, work_app, tx.project,
+                                             log_path=tx.log("images"))
+        except TxError as error:
+            raise TxError(
+                "image_missing",
+                f"les images en service de l'app sont illisibles : {error.detail}",
+                remedy=error.remedy
+                or f"voir {tx.log('images')} dans le dossier du job") from error
+
+        _save(tx, "preparing", step="host_steps")
+        found_steps = list(tx.host_check(tx.run, tx.parc_root,
+                                         log_path=tx.log("host_steps"),
+                                         timeout=tx.budgets.host_check))
+        plan = _app_plan(
+            tx, from_version=from_version, to_version=to_version,
+            target_sha=target_sha, source_url=source_url, env=env_info,
+            socle=socle_info, host_steps=found_steps,
+            already_up_to_date=False, images_expected=images_expected)
+        if found_steps:
+            # arrêt avant toute mutation du vivant ; le build a déjà eu lieu
+            # (ordre du plan) : la reprise après « recontrôler » n'en relance aucun
+            plan["remedy"] = engine_host.HOST_STEP_REMEDY
+            _write_plan(tx, plan)
+            _save(tx, "blocked_host_step", plan=plan,
+                  versions={"from": from_version, "to": to_version},
+                  verdict=_verdict("host_steps", _host_step_text(found_steps),
+                                   from_version=from_version,
+                                   to_version=to_version,
+                                   remedy=engine_host.HOST_STEP_REMEDY))
+            return plan
+
+        _write_plan(tx, plan)
+        if tx.dry_run:
+            _release_workspace(tx, worktree_items, run=run)
+            _save(tx, "succeeded", plan=plan,
+                  versions={"from": from_version, "to": to_version},
+                  verdict=_verdict("dry_run",
+                                   "simulation : aucun changement appliqué",
+                                   from_version=from_version,
+                                   to_version=to_version))
+            return plan
+        _save(tx, "awaiting_approval", plan=plan,
+              versions={"from": from_version, "to": to_version})
+        return plan
+    except TxError as error:
+        _fail(tx, error, from_version=from_version, to_version=to_version)
+        _release_workspace(tx, worktree_items, run=run)
+        return None
+    except engine_git.SourceError as error:
+        _fail(tx, TxError("source", str(error)),
+              from_version=from_version, to_version=to_version)
+        _release_workspace(tx, worktree_items, run=run)
         return None
 
 
