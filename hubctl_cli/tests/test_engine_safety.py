@@ -152,7 +152,7 @@ def test_hub_resume_after_target_change_requires_new_approval(tmp_path):
     assert job["plan"]["target_sha"] == new_sha != old_sha
     assert job["plan"]["to_version"] == "3.102.0"
     assert job["request"]["approved"] is False          # persisté
-    assert job["request"]["resume"] is True
+    assert job["request"]["resume"] is False         # consommé par la reprise
     _assert_single_reset(fx, job_id, previous=(old_sha, "3.101.0"),
                          target=(new_sha, "3.102.0"))
     # rien de vivant n'a bougé : aucune mutation docker, parc intact
@@ -178,7 +178,7 @@ def test_app_resume_after_target_change_requires_new_approval(tmp_path):
     assert job["plan"]["target_sha"] == new_sha != old_sha
     assert job["plan"]["to_version"] == "4.12.0"
     assert job["request"]["approved"] is False          # persisté
-    assert job["request"]["resume"] is True
+    assert job["request"]["resume"] is False         # consommé par la reprise
     _assert_single_reset(fx, job_id, previous=(old_sha, "4.11.0"),
                          target=(new_sha, "4.12.0"))
     assert _live_mutations(runner) == []
@@ -291,6 +291,112 @@ def test_hub_resume_target_change_with_host_steps_requires_new_approval(tmp_path
 def test_app_resume_target_change_with_host_steps_requires_new_approval(tmp_path):
     """Même garde pour un job app (voir le test Hub)."""
     _assert_resume_with_host_steps_requires_new_approval(tmp_path, "app")
+
+
+# ── Complément B : les drapeaux resume et recheck sont consommés UNE fois ─────
+
+
+class _PowerLoss(BaseException):
+    """Coupure brutale de l'exécuteur — pas une ``Exception`` : le filet du
+    job ne l'attrape pas, comme un SIGKILL du sous-processus."""
+
+
+def _cut_before(runner, match) -> None:
+    """Coupe l'exécuteur à la première commande vérifiant ``match``."""
+    fired = []
+
+    def cut(cmd, kw):
+        if match(cmd) and not fired:
+            fired.append(1)
+            raise _PowerLoss("coupure")
+
+    runner.before_call = cut
+
+
+@pytest.mark.parametrize("kind", ["hub", "app"])
+def test_resume_flag_is_consumed_once(tmp_path, kind):
+    """Un job coupé DEUX fois ne repart pas seul : ``request.resume`` n'autorise
+    QU'UNE reprise. Posé par un clic, il est remis à faux et persisté AVANT que
+    le job ne poursuive — donc déjà consommé quand la reprise est coupée
+    pendant la préparation. Rattaché ``interrupted`` par le démon, le job ne
+    relance ni fetch ni build : il attend un nouveau clic, qui le repose."""
+    _live, approved, _later = _VERSIONS[kind]
+    execute = _execute_of(kind)
+    fx, runner, tx, _old_sha, _target_sha = _approved_job_interrupted(
+        tmp_path, kind, move=False, approved=False)
+    job_id = tx.job["id"]
+
+    def stored():
+        return jrn.read_job(fx.journal_root, job_id)
+
+    # 1re reprise : coupée pendant la nouvelle préparation
+    _cut_before(runner, lambda cmd: cmd[:2] == ["git", "fetch"])
+    with pytest.raises(_PowerLoss):
+        execute(tx)
+    assert stored()["request"]["resume"] is False    # consommé AVANT de poursuivre
+    # le démon rattache le job coupé (interrupted, demande inchangée) : il
+    # attend un nouveau clic — rien n'est relancé
+    jrn.set_state(fx.journal_root, job_id, "interrupted", error="reprise après coupure")
+    runner = _runner_of(kind)
+    tx = _tx_of(kind, fx, runner, job_id, version=approved)
+    assert execute(tx) == 1
+    assert (tx.job["state"], runner.calls) == ("interrupted", [])
+    # un nouveau clic le repose : la reprise repart (comportement après clic inchangé)
+    jrn.set_state(fx.journal_root, job_id, "interrupted",
+                  request={**tx.job["request"], "resume": True})
+    runner = _runner_of(kind)
+    tx = _tx_of(kind, fx, runner, job_id, version=approved)
+    assert execute(tx) == 1
+    assert tx.job["state"] == "awaiting_approval"
+    assert [c for c, _kw in runner.calls if c[:2] == ["git", "fetch"]]
+    assert stored()["request"]["resume"] is False
+
+
+@pytest.mark.parametrize("kind", ["hub", "app"])
+def test_recheck_flag_is_consumed_once(tmp_path, kind):
+    """Un job toujours bloqué ne repasse pas seul le contrôle d'étapes hôte :
+    ``request.recheck`` n'autorise QU'UN contrôle. Consommé et persisté avant
+    la détection, il ne reste pas posé — au tick suivant, plus rien ne se
+    passe. Un nouveau clic le repose : la détection vide ramène le job en
+    attente (comportement après clic inchangé)."""
+    execute = _execute_of(kind)
+    fx, job_id = (hub_tests._blocked_by_host_step(tmp_path) if kind == "hub"
+                  else app_tests._app_blocked_by_host_step(tmp_path))
+
+    def detector(steps):
+        """Transaction du job bloqué dont la détection compte ses appels."""
+        runner = _runner_of(kind)
+        tx = _tx_of(kind, fx, runner, job_id, version=_VERSIONS[kind][2])
+        checks = []
+
+        def detect(*a, **kw):
+            checks.append(1)
+            return list(steps)
+
+        tx.host_check = detect
+        return tx, checks
+
+    def click():
+        jrn.set_state(fx.journal_root, job_id, "blocked_host_step",
+                      request={**jrn.read_job(fx.journal_root, job_id)["request"],
+                               "recheck": True})
+
+    # « recontrôler » : la détection rejoue UNE fois, le job reste bloqué
+    click()
+    tx, checks = detector(_HOST_STEP)
+    assert execute(tx) == 1
+    assert (tx.job["state"], checks) == ("blocked_host_step", [1])
+    assert jrn.read_job(fx.journal_root, job_id)["request"]["recheck"] is False
+    # tick suivant : rien ne se passe tout seul, la détection n'est pas rejouée
+    tx, checks = detector(_HOST_STEP)
+    assert execute(tx) == 1
+    assert (tx.job["state"], checks) == ("blocked_host_step", [])
+    # un nouveau clic le repose : détection vide → le job repart en attente
+    click()
+    tx, checks = detector([])
+    assert execute(tx) == 1
+    assert (tx.job["state"], checks) == ("awaiting_approval", [1])
+    assert jrn.read_job(fx.journal_root, job_id)["request"]["recheck"] is False
 
 
 # ── Correctif 2 : les images sont re-vérifiées AVANT le point de restauration ──

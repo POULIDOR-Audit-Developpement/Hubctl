@@ -1928,6 +1928,19 @@ def _reset_approval_if_target_moved(tx: BaseTx, approved_plan: dict) -> None:
         target_sha=target_sha, version=plan.get("to_version"))
 
 
+def _consume_flag(tx: BaseTx, flag: str) -> None:
+    """Consomme un drapeau de reprise de la demande — ``resume`` ou
+    ``recheck``, posé par un clic de l'admin : remis à faux et persisté, l'état
+    inchangé, AVANT que le job ne poursuive. Un clic n'autorise QU'UNE
+    reprise : un job coupé de nouveau attend un nouveau clic au lieu de
+    repartir seul à chaque balayage du démon (fetch et build relancés), un
+    job toujours bloqué ne repasse pas seul le contrôle d'étapes hôte. Un
+    nouveau clic (``POST /jobs/<id>/resume`` ou ``/recheck``) le repose."""
+    request = dict(tx.job.get("request") or {})
+    request[flag] = False
+    _save(tx, str(tx.job.get("state") or ""), request=request)
+
+
 def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
            run_approved: Callable[..., int],
            rollback: Callable[..., None]) -> int:
@@ -1937,7 +1950,9 @@ def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
     approuvé) et ``rollback`` (retour arrière repris) sont ceux du kind.
     Une reprise (``interrupted`` + ``resume``) refait la préparation — la
     cible a pu changer : l'approbation alors ne vaut plus
-    (:func:`_reset_approval_if_target_moved`).
+    (:func:`_reset_approval_if_target_moved`). Les drapeaux ``resume`` et
+    ``recheck`` sont consommés UNE seule fois (:func:`_consume_flag`) : posés
+    par un clic, ils sont persistés à faux avant que le job ne poursuive.
     Retourne 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon."""
     while True:
         state = str(tx.job.get("state") or "")
@@ -1950,6 +1965,7 @@ def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
             request = dict(tx.job.get("request") or {})
             if not request.get("recheck"):
                 return 1               # attend le « recontrôler » de l'admin
+            _consume_flag(tx, "recheck")   # un clic n'autorise qu'UN contrôle
             plan = dict(tx.job.get("plan") or {})
             found = list(tx.host_check(tx.run, tx.parc_root,
                                        log_path=tx.log("host_steps"),
@@ -1976,6 +1992,7 @@ def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
             request = dict(tx.job.get("request") or {})
             if not request.get("resume"):
                 return 1               # attend la reprise d'un clic
+            _consume_flag(tx, "resume")    # un clic n'autorise qu'UNE reprise
             approved_plan = dict(tx.job.get("plan") or {})
             prepare(tx)                # cible éventuellement changée : nouveau plan
             _reset_approval_if_target_moved(tx, approved_plan)
