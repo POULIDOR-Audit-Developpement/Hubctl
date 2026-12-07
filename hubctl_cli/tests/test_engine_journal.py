@@ -2,7 +2,7 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 """Tests de engine_journal — journal durable des jobs sur disque
-(Livraison 1, tâche 2).
+(Livraison 1, tâche 2 ; garde secrets imbriquée : Livraison 2, tâche 10).
 """
 import json
 import os
@@ -26,6 +26,169 @@ def test_set_state_and_events_round_trip(tmp_path):
 def test_create_job_refuses_secrets_in_request(tmp_path):
     with pytest.raises(ValueError):
         jrn.create_job(tmp_path, kind="hub", subject="hub", request={"pat": "ghp_xyz"})
+
+
+# ── Garde secrets imbriquée (Livraison 2, tâche 10) ─────────────────────────
+#
+# Le PAT ne vit qu'en ~/.config/hubctl/update_source.pat (0600) : la demande
+# d'un job (mode, identity, values d'un job d'app) est parcourue à TOUTE
+# profondeur, par NOM de clé (égalité par mot) et par FORME de valeur.
+
+# Faux jetons de test : préfixe réel + caractère répété — forme reconnue par
+# la garde, valeur invraisemblable (jamais un vrai jeton).
+_FAKE_TOKEN = "ghp_" + "A1" * 18
+_FAKE_FINE_TOKEN = "github_pat_" + "B2" * 41
+# Domaine réservé (RFC 2606) : jamais un hôte réel.
+_FAKE_URL = "https://us3r:chut-ne-pas-echo@example.invalid/org/depot.git"
+
+
+def test_create_job_refuses_nested_secrets(tmp_path):
+    with pytest.raises(ValueError):
+        jrn.create_job(tmp_path, kind="app", subject="monapp",
+                       request={"values": {"POSTGRES_PASSWORD": "hunter2"}})
+    assert list(tmp_path.iterdir()) == []  # refus AVANT toute écriture
+
+
+@pytest.mark.parametrize("demande", [
+    {"values": {"POSTGRES_PASSWORD": "x"}},                 # mot de passe
+    {"values": {"passwd": "x"}},
+    {"values": {"SECRETS_ENCRYPTION_KEY": "x"}},            # « secrets »
+    {"identity": {"nested": {"update_source.pat": "x"}}},   # découpé sur « . »
+    {"identity": {"list": [{"GITHUB_TOKEN": "x"}]}},        # dict dans une liste
+    {"a": [{"b": [{"c": {"Client-Secret": "x"}}]}]},        # profondeur, casse, tiret
+])
+def test_create_job_refuses_secret_key_at_any_depth(tmp_path, demande):
+    with pytest.raises(ValueError):
+        jrn.create_job(tmp_path, kind="app", subject="monapp", request=demande)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("demande", [
+    # égalité par MOT : `path` ne matche pas `pat`, `compose_project` non plus
+    {"identity": {"path": "/opt/parc/APPS/monapp", "compose_project": "monapp"}},
+    {"identity": {"tokenizer": "x", "secretary": "x", "pattern": "x"}},
+    # valeur vide : rien à cacher (la clé elle-même n'est pas un secret)
+    {"pat": "", "password": None, "secrets": [], "token": {}},
+])
+def test_create_job_accepts_keys_that_only_look_like_secrets(tmp_path, demande):
+    job = jrn.create_job(tmp_path, kind="app", subject="monapp", request=demande)
+    assert jrn.read_job(tmp_path, job["id"])["request"] == demande
+
+
+@pytest.mark.parametrize("value", [
+    _FAKE_TOKEN,
+    _FAKE_FINE_TOKEN,
+    "ghs_" + "a" * 36,
+    "gho_" + "b" * 36,
+    "ghu_" + "c" * 36,
+    "ghr_" + "d" * 36,
+    "ghp_" + "e" * 20,            # borne basse : 20 caractères après le préfixe
+    f"Bearer {_FAKE_TOKEN}",      # incrusté dans une chaîne plus longue
+])
+def test_create_job_refuses_github_token_shaped_value(tmp_path, value):
+    with pytest.raises(ValueError):
+        jrn.create_job(tmp_path, kind="app", subject="monapp",
+                       request={"identity": {"note": value}})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_create_job_refuses_token_shaped_value_inside_a_list(tmp_path):
+    with pytest.raises(ValueError):
+        jrn.create_job(tmp_path, kind="app", subject="monapp",
+                       request={"identity": {"notes": ["rien", _FAKE_TOKEN]}})
+
+
+@pytest.mark.parametrize("value", [
+    "ghp_" + "e" * 19,            # sous la borne de 20 caractères
+    "ghx_" + "e" * 36,            # préfixe non reconnu
+    "ghp_",                       # préfixe seul
+])
+def test_create_job_accepts_values_that_only_look_like_tokens(tmp_path, value):
+    job = jrn.create_job(tmp_path, kind="app", subject="monapp",
+                         request={"identity": {"note": value}})
+    assert job["request"] == {"identity": {"note": value}}
+
+
+@pytest.mark.parametrize("value", [
+    _FAKE_URL,
+    "https://us3r:chut-ne-pas-echo@example.invalid",     # sans chemin
+    "ssh://git@example.invalid/org/depot.git",           # userinfo sans mot de passe
+    "postgresql://app_user:chut-ne-pas-echo@db:5432/app_db",
+    f"voir {_FAKE_URL}",                                 # incrustée dans un texte
+])
+def test_create_job_refuses_url_with_userinfo(tmp_path, value):
+    with pytest.raises(ValueError):
+        jrn.create_job(tmp_path, kind="app", subject="monapp",
+                       request={"identity": {"remote_url": value}})
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", [
+    "https://example.invalid/org/depot.git",   # URL normale : pas de userinfo
+    "git@example.invalid:org/depot.git",       # forme scp : pas de « :// »
+    "https://example.invalid/utilisateurs/a@b",  # « @ » dans le chemin
+])
+def test_create_job_accepts_urls_without_userinfo(tmp_path, value):
+    job = jrn.create_job(tmp_path, kind="app", subject="monapp",
+                         request={"identity": {"remote_url": value}})
+    assert job["request"] == {"identity": {"remote_url": value}}
+
+
+def test_create_job_refuses_a_secret_used_as_key_name(tmp_path):
+    """Un jeton placé en NOM de clé ne doit pas plus finir dans job.json — et
+    le message ne le recopie pas."""
+    with pytest.raises(ValueError) as excinfo:
+        jrn.create_job(tmp_path, kind="app", subject="monapp",
+                       request={"identity": {_FAKE_TOKEN: "x"}})
+    assert _FAKE_TOKEN not in str(excinfo.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_secret_refusal_reports_the_first_offence_in_document_order(tmp_path):
+    """Parcours préfixe dans l'ordre du document : la PREMIÈRE faute est
+    signalée (reproductible, donc compréhensible par l'appelant)."""
+    with pytest.raises(ValueError) as excinfo:
+        jrn.create_job(tmp_path, kind="app", subject="monapp",
+                       request={"identity": {"note": _FAKE_TOKEN}, "token": "x"})
+    assert "'identity.note'" in str(excinfo.value)
+    with pytest.raises(ValueError) as excinfo:
+        jrn.create_job(tmp_path, kind="app", subject="monapp",
+                       request={"pat": "x", "token": "y"})
+    assert "'pat'" in str(excinfo.value)
+
+
+def test_secret_refusal_names_the_nested_key_and_never_the_value(tmp_path):
+    """Le refus dit OÙ est le secret (chemin de la clé, jamais la valeur) et
+    rappelle où vit le jeton."""
+    cases = {
+        "values.POSTGRES_PASSWORD": {"values": {"POSTGRES_PASSWORD": "chut-ne-pas-echo"}},
+        "identity.note": {"identity": {"note": _FAKE_TOKEN}},
+        "identity.remote_url": {"identity": {"remote_url": _FAKE_URL}},
+    }
+    for key_path, request in cases.items():
+        with pytest.raises(ValueError) as excinfo:
+            jrn.create_job(tmp_path, kind="app", subject="monapp", request=request)
+        message = str(excinfo.value)
+        assert repr(key_path) in message
+        assert "chut-ne-pas-echo" not in message
+        assert _FAKE_TOKEN not in message and "us3r" not in message
+        assert "~/.config/hubctl" in message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_secret_guard_survives_deep_nesting_and_odd_types():
+    """Parcours itératif : une demande très profonde ne lève pas de
+    RecursionError, les types quelconques (nombres, booléens, null) ne lèvent
+    pas — et un secret au fond reste refusé."""
+    clean: dict = {"feuille": "rien"}
+    dirty: dict = {"feuille": {"GITHUB_TOKEN": "x"}}
+    for _ in range(5000):
+        clean = {"niveau": [clean]}
+        dirty = {"niveau": [dirty]}
+    jrn._refuse_secrets(clean)
+    jrn._refuse_secrets({"x": [{"y": [1, 2.5, True, None]}]})
+    with pytest.raises(ValueError):
+        jrn._refuse_secrets(dirty)
 
 
 def test_purge_never_removes_a_non_terminal_job(tmp_path):

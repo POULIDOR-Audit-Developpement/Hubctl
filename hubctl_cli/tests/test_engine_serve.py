@@ -18,7 +18,10 @@ run <id>``), l'état vit SUR DISQUE (``~/.config/hubctl/journal/<id>/``) :
 - l'ouvrier unique lance le plus ancien job exécutable, l'attend SANS
   aucun timeout global (les budgets vivent DANS le job) et balaye ;
 - routes ``/jobs*`` (même auth X-Atelier-Token que ``/update/*``) et
-  ``GET /health`` qui annonce la version du moteur et l'activité.
+  ``GET /health`` qui annonce la version du moteur et l'activité ;
+- jobs ``kind=app`` (Livraison 2, tâche 10) : la soumission porte une demande
+  (``mode``, ``identity``, ``values``) fusionnée avec les drapeaux ; un job
+  ``hub`` garde une demande strictement inchangée (seuls les drapeaux).
 
 Dans ces tests, ``server.engine_spawn`` est un FAUX qui pose lui-même
 l'état terminal : le vrai sous-processus écrit son verdict dans le
@@ -39,6 +42,13 @@ from hubctl_cli import engine_journal as jrn
 from hubctl_cli import update_serve as serve
 
 TEST_TOKEN = "tok-test-123"
+# Faux jeton de test (préfixe réel + caractère répété : forme reconnue par la
+# garde du journal, valeur invraisemblable) et hôte de domaine réservé.
+_FAKE_TOKEN = "ghp_" + "A1" * 18
+# Identité d'une app fictive, telle que la CLI la résout à la soumission.
+_APP_IDENTITY = {"folder": "monapp", "compose_project": "monapp",
+                 "remote_url": "https://example.invalid/org/monapp.git",
+                 "app_slug": "monapp", "path": "/opt/parc/APPS/monapp"}
 
 
 class _FakeProc:
@@ -147,11 +157,179 @@ def test_second_job_is_refused_while_a_runner_is_alive(tmp_path, server):
 
 
 def test_create_job_refuses_unmanaged_kind_or_subject(server):
-    code, payload = serve.create_job(server.journal_root, kind="app", subject="monapp")
+    code, payload = serve.create_job(server.journal_root, kind="autre", subject="monapp")
     assert code == 400
     assert payload == {"erreur": "non géré par cette livraison"}
     code, payload = serve.create_job(server.journal_root, kind="hub", subject="monapp")
     assert code == 400
+
+
+# ── Jobs kind=app : soumission, fusion de la demande, garde secrets ─────────
+
+
+def test_app_job_is_accepted_and_queued(tmp_path, server):
+    code, payload = serve.create_job(server.journal_root, kind="app", subject="monapp",
+                                     request={"mode": "update", "identity": {"folder": "monapp"}})
+    assert code == 202 and payload["job"]["kind"] == "app"
+    # en file, pris par la sélection de l'ouvrier (RUNNABLE_STATES inchangé) ;
+    # la demande voyage complète dans job.json, drapeaux compris
+    job = payload["job"]
+    assert job["state"] == "queued" and job["subject"] == "monapp"
+    assert job["id"].count("-app-monapp-") == 1
+    assert job["request"] == {"mode": "update", "identity": {"folder": "monapp"},
+                              "dry_run": False, "auto_approve": False}
+    assert jrn.read_job(server.journal_root, job["id"])["request"] == job["request"]
+    assert serve._next_runnable_job(server.journal_root)["id"] == job["id"]
+
+
+def test_app_job_without_subject_is_refused(tmp_path, server):
+    assert serve.create_job(server.journal_root, kind="app", subject="")[0] == 400
+    assert serve.create_job(server.journal_root, kind="app", subject="hub")[0] == 400
+    assert jrn.list_jobs(server.journal_root) == []  # rien d'écrit
+    # le refus dit pourquoi (un sujet d'app manque), ce n'est pas « non géré »
+    payload = serve.create_job(server.journal_root, kind="app", subject="")[1]
+    assert "subject" in payload["erreur"]
+
+
+@pytest.mark.parametrize("subject", ["mon/app", "mon\\app", None, 5, ["monapp"]])
+def test_app_job_with_invalid_subject_is_refused(server, subject):
+    """Le sujet sert de nom de dossier au journal : un séparateur de chemin
+    est refusé proprement (400, pas en 500 depuis ``job_dir``), de même
+    qu'un sujet qui n'est pas une chaîne (la route en force déjà le type)."""
+    code, payload = serve.create_job(server.journal_root, kind="app", subject=subject)
+    assert code == 400 and "subject" in payload["erreur"]
+    assert jrn.list_jobs(server.journal_root) == []
+
+
+def test_app_job_flags_are_stored_after_the_request(server):
+    """Les drapeaux explicites font foi sur toute clé homonyme de la demande
+    (un ``auto_approve`` embarqué ne contourne pas l'argument, défaut False)
+    — rangés au premier niveau de la demande, comme ``_is_runnable`` et
+    ``execute`` les lisent."""
+    code, payload = serve.create_job(
+        server.journal_root, kind="app", subject="monapp",
+        request={"mode": "update", "auto_approve": True, "dry_run": False},
+        dry_run=True, auto_approve=False)
+    assert code == 202
+    assert payload["job"]["request"] == {"mode": "update", "dry_run": True,
+                                         "auto_approve": False}
+
+
+def test_app_job_does_not_show_in_legacy_view(server, port):
+    """L'interface legacy (GET /update/job) ne lit que les jobs ``hub`` : un
+    job d'app en file la laisse à l'état neutre."""
+    code, _ = serve.create_job(server.journal_root, kind="app", subject="monapp",
+                               request={"mode": "update", "identity": _APP_IDENTITY})
+    assert code == 202
+    assert _request(port, "GET", "/update/job")[1] == {"state": "idle"}
+
+
+def test_route_app_job_carries_mode_identity_values(server, port):
+    """Un body d'app par la route HTTP réelle : 202, job ``kind="app"`` dont
+    la demande porte mode/identity/values tels qu'envoyés, plus les drapeaux."""
+    body = {"kind": "app", "subject": "monapp", "mode": "install",
+            "identity": _APP_IDENTITY,
+            "values": {"APP_NAME": "Mon app", "API_PORT": "9101"},
+            "dry_run": True}
+    code, payload = _request(port, "POST", "/jobs", body=body)
+    assert code == 202, payload
+    job = payload["job"]
+    assert job["kind"] == "app" and job["subject"] == "monapp"
+    assert job["state"] == "queued"
+    expected = {"mode": "install", "identity": _APP_IDENTITY,
+                "values": {"APP_NAME": "Mon app", "API_PORT": "9101"},
+                "dry_run": True, "auto_approve": False}
+    assert job["request"] == expected
+    # relu du disque (source de vérité) : identique, par la route et le journal
+    assert _request(port, "GET", f"/jobs/{job['id']}")[1]["request"] == expected
+    assert jrn.read_job(server.journal_root, job["id"])["request"] == expected
+
+
+def test_route_app_job_mode_defaults_to_update(server, port):
+    """``mode`` absent → ``update`` ; ``identity``/``values`` absents ne sont
+    pas inventés."""
+    code, payload = _request(port, "POST", "/jobs",
+                             body={"kind": "app", "subject": "monapp",
+                                   "identity": {"folder": "monapp"}})
+    assert code == 202, payload
+    assert payload["job"]["request"] == {
+        "mode": "update", "identity": {"folder": "monapp"},
+        "dry_run": False, "auto_approve": False}
+
+
+@pytest.mark.parametrize("mode", ["zap", "", None, 3, ["update"]])
+def test_route_rejects_unknown_mode(server, port, mode):
+    code, payload = _request(port, "POST", "/jobs",
+                             body={"kind": "app", "subject": "monapp", "mode": mode})
+    assert code == 400
+    assert "mode" in payload["erreur"]
+    assert jrn.list_jobs(server.journal_root) == []  # rien d'écrit
+
+
+@pytest.mark.parametrize("champ", [
+    {"identity": "monapp"}, {"identity": ["monapp"]}, {"identity": None},
+    {"values": "x"}, {"values": {"API_PORT": 9101}}, {"values": {"NOTE": None}},
+    {"values": None},
+])
+def test_route_rejects_malformed_identity_or_values(server, port, champ):
+    """``identity`` doit être un objet, ``values`` un objet de chaînes :
+    sinon 400 (jamais un job qui échouerait plus loin dans le sous-processus)."""
+    champ_nom = next(iter(champ))
+    code, payload = _request(port, "POST", "/jobs",
+                             body={"kind": "app", "subject": "monapp", **champ})
+    assert code == 400
+    assert champ_nom in payload["erreur"]
+    assert jrn.list_jobs(server.journal_root) == []
+
+
+def test_route_refuses_secret_in_app_request_before_any_write(server, port):
+    """La garde du journal s'applique à la soumission HTTP : 400 (pas 500),
+    la valeur sensible n'est jamais recopiée, et RIEN n'est écrit ni annulé
+    (une demande d'attente du même sujet survit au refus)."""
+    stale = jrn.create_job(server.journal_root, kind="app", subject="monapp",
+                           request={})
+    jrn.set_state(server.journal_root, stale["id"], "awaiting_approval")
+    for body in ({"values": {"POSTGRES_PASSWORD": "chut-ne-pas-echo"}},
+                 {"identity": {"note": _FAKE_TOKEN}},
+                 {"identity": {"remote_url": "https://us3r:chut-ne-pas-echo@example.invalid/x"}}):
+        code, payload = _request(port, "POST", "/jobs",
+                                 body={"kind": "app", "subject": "monapp", **body})
+        assert code == 400, payload
+        assert "chut-ne-pas-echo" not in payload["erreur"]
+        assert _FAKE_TOKEN not in payload["erreur"] and "us3r" not in payload["erreur"]
+        assert "~/.config/hubctl" in payload["erreur"]
+    assert [job["id"] for job in jrn.list_jobs(server.journal_root)] == [stale["id"]]
+    assert jrn.read_job(server.journal_root, stale["id"])["state"] == "awaiting_approval"
+
+
+def test_route_hub_job_with_original_body_is_unchanged(server, port):
+    """Régression : le body d'origine (interface de la livraison 1) donne
+    EXACTEMENT le même job qu'avant — seuls les drapeaux dans la demande —
+    et l'ouvrier, inchangé, le mène à son terme."""
+    code, payload = _request(port, "POST", "/jobs",
+                             body={"kind": "hub", "subject": "hub"})
+    assert code == 202
+    job = payload["job"]
+    assert job["kind"] == "hub" and job["state"] == "queued"
+    assert job["id"].count("-hub-hub-") == 1
+    assert job["request"] == {"dry_run": False, "auto_approve": False}
+    assert jrn.read_job(server.journal_root, job["id"])["request"] == {"dry_run": False, "auto_approve": False}
+    assert _request(port, "GET", "/update/job")[1]["state"] == "running"
+
+    stop = serve.start_workers(server)
+    try:
+        view = _wait_state(port, job["id"], "succeeded")
+    finally:
+        stop.set()
+    assert view["kind"] == "hub" and view["request"] == {"dry_run": False, "auto_approve": False}
+    assert _request(port, "GET", "/update/job")[1]["state"] == "success"
+
+    # même body avec les drapeaux : portés tels quels, rien d'autre
+    code, payload = _request(port, "POST", "/jobs",
+                             body={"kind": "hub", "subject": "hub",
+                                   "dry_run": True, "auto_approve": True})
+    assert code == 202
+    assert payload["job"]["request"] == {"dry_run": True, "auto_approve": True}
 
 
 def test_new_job_cancels_stale_waiting_jobs_of_same_subject(server):
@@ -262,7 +440,7 @@ def test_routes_jobs_crud_and_transitions(server, port):
 
     # 400 pour un kind non géré par cette livraison
     code, payload = _request(port, "POST", "/jobs",
-                             body={"kind": "app", "subject": "monapp"})
+                             body={"kind": "autre", "subject": "monapp"})
     assert code == 400 and payload["erreur"] == "non géré par cette livraison"
 
     # création
@@ -341,6 +519,22 @@ def test_cancel_of_running_job_is_409(server, port):
     code, payload = _request(port, "POST", f"/jobs/{job['id']}/cancel", body={})
     assert code == 409
     assert jrn.read_job(server.journal_root, job["id"])["state"] == "running"
+
+
+def test_approve_refuses_token_shaped_value(server, port):
+    """L'approbation utilise LA MÊME garde que la soumission (revue I4) : une
+    valeur à forme de jeton — GitHub, ou URL avec identifiants — y est
+    refusée elle aussi : 400, rien d'écrit, la valeur jamais recopiée."""
+    job = jrn.create_job(server.journal_root, kind="hub", subject="hub", request={})
+    for values in ({"NOTE": _FAKE_TOKEN},
+                   {"LIEN": "https://us3r:chut-ne-pas-echo@example.invalid/x"}):
+        code, payload = _request(port, "POST", f"/jobs/{job['id']}/approve",
+                                 body={"values": values})
+        assert code == 400
+        assert _FAKE_TOKEN not in payload["erreur"]
+        assert "chut-ne-pas-echo" not in payload["erreur"]
+        stored = jrn.read_job(server.journal_root, job["id"]).get("request") or {}
+        assert not stored.get("values") and not stored.get("approved")
 
 
 # ── /health annonce le moteur, /repair cède devant un job vivant ────────────
