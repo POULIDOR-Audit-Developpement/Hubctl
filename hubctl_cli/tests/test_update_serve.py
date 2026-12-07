@@ -128,7 +128,7 @@ def _reset_update_serve_state():
     yield
     update_serve._STATUS_CACHE = None
     update_serve._STATUS_TS = 0.0
-    update_serve._REPAIR_RUNNING = False  # aucun état mémoire résiduel
+    update_serve._REPAIR_RUNNING.clear()  # aucun état mémoire résiduel (garde par dossier)
 
 
 # ── Collecte du statut ──────────────────────────────────────────────────────
@@ -997,3 +997,72 @@ def test_repair_apply_executes_whitelisted_action(tmp_path, monkeypatch):
         assert fid in state["applied_ids"]
         assert any(r.get("id") == fid and r.get("status") == "applied"
                    for r in state["results"])
+
+
+# ── Garde du cycle repair : l'état disque fait foi (flake des suites complètes) ──
+# Constat 07/12 (trois suites complètes rouges sur le même test, vert isolé) :
+# le second POST /repair/run arrivait dans la fenêtre « verdict déjà écrit sur
+# disque, worker encore occupé de fusionner son journal » et recevait un 409
+# injustifié — le drapeau global était levé pour un cycle déjà terminé.
+
+
+def test_repair_second_cycle_accepted_while_first_worker_finishes_its_log(
+        tmp_path, monkeypatch):
+    parc, _sub, _sub_origin = _make_parc(tmp_path)
+    merge_started = threading.Event()
+    merge_go = threading.Event()
+    merges: list = []
+    real_merge = update_serve._merge_repair_log
+
+    def slow_merge(repair_state_dir, log_path, generated_at):
+        merges.append(generated_at)
+        if len(merges) == 1:          # seul le PREMIER cycle est retardé
+            merge_started.set()
+            assert merge_go.wait(20), "le test n'a pas libéré la fusion"
+        return real_merge(repair_state_dir, log_path, generated_at)
+
+    monkeypatch.setattr(update_serve, "_merge_repair_log", slow_merge)
+    with _running_server(tmp_path, parc=parc) as srv:
+        port = srv["port"]
+        code, _payload = _request(port, "POST", "/repair/run")
+        assert code == 202
+        _wait_repair_cycle(port)                  # verdict « success » sur disque
+        assert merge_started.wait(10), "le worker du 1er cycle doit être en fusion"
+        # Le worker du premier cycle est TOUJOURS en fin de course : le second
+        # cycle n'en est pas moins accepté (le verdict du premier est écrit).
+        code, payload = _request(port, "POST", "/repair/run")
+        merge_go.set()
+        assert code == 202, payload
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(merges) < 2:
+            time.sleep(0.05)
+        assert len(merges) == 2, "le second cycle doit aller jusqu'à son verdict"
+        code, state = _request(port, "GET", "/repair/status")
+        assert code == 200 and state.get("cycle_state") == "success"
+
+
+def test_repair_guard_is_per_state_dir(tmp_path, monkeypatch):
+    """Un cycle engagé sur un dossier d'état n'occupe pas les autres (deux
+    serveurs dans un même processus — cas des suites de tests ; en production
+    il n'y a qu'un dossier)."""
+    blocked = threading.Event()
+    release = threading.Event()
+    real_run = repair_engine.run_repair
+
+    def run_repair(parc_root, assume_yes=False, state_dir=None, **kw):
+        if Path(state_dir) == tmp_path / "A":
+            blocked.set()
+            assert release.wait(20)
+        return real_run(parc_root, assume_yes=True, state_dir=state_dir, **kw)
+
+    monkeypatch.setattr(repair_engine, "run_repair", run_repair)
+    (tmp_path / "parc").mkdir()
+    parc, _sub, _sub_origin = _make_parc(tmp_path / "parc")
+    kw = dict(parc_root=parc, log_dir=tmp_path / "logs")
+    try:
+        assert update_serve.start_repair(repair_state_dir=tmp_path / "A", **kw)[0] == 202
+        assert blocked.wait(10)
+        code, payload = update_serve.start_repair(repair_state_dir=tmp_path / "B", **kw)
+        assert code == 202, payload
+    finally:
+        release.set()

@@ -107,7 +107,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -163,7 +163,21 @@ RUNNABLE_STATES = frozenset(
 # — la source de vérité de l'état est le fichier sur disque.
 _EXECUTOR = ThreadPoolExecutor(max_workers=1)
 _REPAIR_LOCK = threading.Lock()
-_REPAIR_RUNNING: bool = False
+# Dossier d'état de réparation → instant de démarrage du cycle que le worker
+# exécute encore. Par dossier (pas un booléen global) : deux serveurs dans un
+# même processus — cas des suites de tests — ne se bloquent pas mutuellement ;
+# en production il n'y a qu'un dossier.
+_REPAIR_RUNNING: dict[str, datetime] = {}
+
+
+def _parse_iso(value) -> datetime | None:
+    """ISO8601 → datetime conscient (tz locale si absent) ; valeur absente ou
+    illisible → ``None``. Jamais d'exception."""
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed.astimezone() if parsed.tzinfo is None else parsed
 
 
 def _read_version(repo: Path, ref: str = "HEAD") -> str | None:
@@ -825,7 +839,7 @@ def _merge_repair_log(repair_state_dir: Path, log_path: Path,
 
 
 def _run_repair_job(parc_root: Path, repair_state_dir: Path,
-                    log_path: Path) -> None:
+                    log_path: Path, started: datetime) -> None:
     """Thread worker (:func:`start_repair`) : exécute UN cycle
     ``repair_engine.run_repair`` (``assume_yes=True`` — un daemon ne
     demande jamais confirmation) et finalise le journal de job.
@@ -867,7 +881,11 @@ def _run_repair_job(parc_root: Path, repair_state_dir: Path,
                   # source de vérité (le cycle a tourné avant toute écriture)
     finally:
         with _REPAIR_LOCK:
-            _REPAIR_RUNNING = False
+            # Seul le cycle porté par CE worker libère sa place : un cycle
+            # accepté pendant sa fin de course (verdict déjà écrit) garde la sienne.
+            key = str(Path(repair_state_dir))
+            if _REPAIR_RUNNING.get(key) == started:
+                _REPAIR_RUNNING.pop(key, None)
 
 
 def start_repair(*, parc_root: Path, repair_state_dir: Path,
@@ -904,9 +922,24 @@ def start_repair(*, parc_root: Path, repair_state_dir: Path,
         if repair_state.get("cycle_state") == "running":
             return 409, {"detail": "cycle de reparation deja en cours",
                          "repair": repair_state}
-        if _REPAIR_RUNNING:
-            return 409, {"detail": "un job update ou repair est deja en cours"}
-        _REPAIR_RUNNING = True
+        key = str(Path(repair_state_dir))
+        worker_started = _REPAIR_RUNNING.get(key)
+        if worker_started is not None:
+            # Worker encore engagé sur CE dossier. Occupation réelle seulement
+            # s'il n'a pas encore posé de verdict : un état disque « verdict »
+            # postérieur à son démarrage signifie que SON cycle est fini (il ne
+            # lui reste que la fusion du journal) et un nouveau cycle est
+            # accepté. Flake constaté le 07/12 (trois suites complètes) : le
+            # second POST arrivait entre l'écriture du verdict et la levée de
+            # la garde et recevait un 409 injustifié. Marge d'une seconde : les
+            # horodatages du moteur sont à la seconde près.
+            verdict_at = _parse_iso(repair_state.get("generated_at"))
+            floor = worker_started.replace(microsecond=0) - timedelta(seconds=1)
+            if (repair_state.get("cycle_state") not in ("success", "failed")
+                    or verdict_at is None or verdict_at < floor):
+                return 409, {"detail": "un job update ou repair est deja en cours"}
+        started = datetime.now().astimezone()
+        _REPAIR_RUNNING[key] = started
     try:
         log_dir = Path(log_dir)
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -915,10 +948,11 @@ def start_repair(*, parc_root: Path, repair_state_dir: Path,
                "log_path": str(log_path)}
     except Exception:
         with _REPAIR_LOCK:
-            _REPAIR_RUNNING = False
+            if _REPAIR_RUNNING.get(key) == started:
+                _REPAIR_RUNNING.pop(key, None)
         raise
     _EXECUTOR.submit(_run_repair_job, Path(parc_root),
-                     Path(repair_state_dir), log_path)
+                     Path(repair_state_dir), log_path, started)
     return 202, {"job": job}
 
 
