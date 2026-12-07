@@ -1899,15 +1899,18 @@ def _reset_approval_if_target_moved(tx: BaseTx, approved_plan: dict) -> None:
     : l'admin a approuvé un plan, pas un autre (spéc §7-2 — « la
     confirmation de l'admin qui lance la suite »). Appelée APRÈS la nouvelle
     préparation d'un job repris (``interrupted`` + ``resume``) avec le plan
-    qui était approuvé : si le job est en ``awaiting_approval`` sur une
-    cible différente et que sa demande porte encore ``approved``, le drapeau
-    revient à faux — persisté, le job attend une nouvelle confirmation — et
-    l'événement ``approval_reset`` journalise l'ancienne et la nouvelle
-    cible. ``auto_approve`` n'est pas retiré : consentement explicite à
-    exécuter sans confirmation. Cible inchangée, ou préparation finie
-    autrement qu'en attente (``failed``, ``blocked_host_step``, déjà à
-    jour) : rien ne bouge."""
-    if str(tx.job.get("state") or "") != "awaiting_approval":
+    qui était approuvé : si la préparation propose un plan dont la cible
+    diffère — état ``awaiting_approval`` ou ``blocked_host_step`` — et que
+    la demande porte encore ``approved``, le drapeau revient à faux
+    (persisté, l'état ne change pas) et l'événement ``approval_reset``
+    journalise l'ancienne et la nouvelle cible. Derrière une étape hôte,
+    l'approbation est donc déjà retirée quand « recontrôler » (détection
+    vide) ramène le job en ``awaiting_approval`` : il attend un clic au lieu
+    de s'exécuter. ``auto_approve`` n'est pas retiré : consentement explicite
+    à exécuter sans confirmation. Cible inchangée, ou préparation finie sans
+    plan à approuver (``failed``, déjà à jour) : rien ne bouge."""
+    state = str(tx.job.get("state") or "")
+    if state not in ("awaiting_approval", "blocked_host_step"):
         return
     plan = dict(tx.job.get("plan") or {})
     target_sha = plan.get("target_sha")
@@ -1917,7 +1920,7 @@ def _reset_approval_if_target_moved(tx: BaseTx, approved_plan: dict) -> None:
     if not request.get("approved"):
         return
     request["approved"] = False
-    _save(tx, "awaiting_approval", request=request)
+    _save(tx, state, request=request)
     engine_journal.append_event(
         tx.journal_root, str(tx.job["id"]), "approval_reset",
         previous_target_sha=approved_plan.get("target_sha"),

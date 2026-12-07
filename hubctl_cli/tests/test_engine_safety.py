@@ -71,14 +71,31 @@ _VERSIONS = {"hub": ("3.100.0", "3.101.0", "3.102.0"),
              "app": ("4.10.0", "4.11.0", "4.12.0")}
 
 
+def _runner_of(kind):
+    """Exécuteur factice du kind (l'app a besoin de son docker en service)."""
+    return helpers.HybridRunner(
+        script={"docker": app_tests._app_docker()} if kind == "app" else None)
+
+
+def _tx_of(kind, fx, runner, job_id, *, version):
+    """Transaction d'un job EXISTANT du journal, sonde saine sur ``version``,
+    porte de santé courte et veille instantanée."""
+    if kind == "hub":
+        return hub_tests._tx(fx, runner, job_id=job_id,
+                             probe=hub_tests._healthy(version),
+                             budgets=proc.Budgets(health=0.5), sleep=hub_tests._instant)
+    return app_tests._app_tx_of(fx, runner, job_id, version=version)
+
+
 def _approved_job_interrupted(tmp_path, kind, *, move, **flags):
     """(fixture, exécuteur, transaction, SHA approuvé, SHA de la cible) d'un
     job APPROUVÉ dont le premier plan est prêt (``awaiting_approval``,
     ``request.approved`` vrai), coupé avant la borne (``interrupted``) avec
     reprise demandée (``request.resume``) ; ``flags`` s'ajoutent à la
-    demande. La source a publié une release de plus si ``move`` (la cible a
-    changé), rien sinon. La sonde est saine sur la version visée : sans
-    garde, le job repris irait jusqu'à son terme."""
+    demande (``approved=False`` : job non approuvé). La source a publié une
+    release de plus si ``move`` (la cible a changé), rien sinon. La sonde
+    est saine sur la version visée : sans garde, le job repris irait jusqu'à
+    son terme."""
     _live, approved, later = _VERSIONS[kind]
     if kind == "hub":
         fx, _runner, tx = hub_tests._ready_to_approve(tmp_path, version=approved)
@@ -99,15 +116,9 @@ def _approved_job_interrupted(tmp_path, kind, *, move, **flags):
                   request={**tx.job["request"], "resume": True, **flags})
     target_sha = publish() if move else approved_sha
     version = later if move else approved
-    runner = helpers.HybridRunner(
-        script={"docker": app_tests._app_docker()} if kind == "app" else None)
-    if kind == "hub":
-        tx = hub_tests._tx(fx, runner, job_id=job_id,
-                           probe=hub_tests._healthy(version),
-                           budgets=proc.Budgets(health=0.5), sleep=hub_tests._instant)
-    else:
-        tx = app_tests._app_tx_of(fx, runner, job_id, version=version)
-    return fx, runner, tx, approved_sha, target_sha
+    runner = _runner_of(kind)
+    return fx, runner, _tx_of(kind, fx, runner, job_id, version=version), \
+        approved_sha, target_sha
 
 
 def _assert_single_reset(fx, job_id, *, previous, target) -> None:
@@ -212,6 +223,74 @@ def test_hub_resume_after_target_change_keeps_auto_approve(tmp_path):
     _assert_single_reset(fx, job_id, previous=(old_sha, "3.101.0"),
                          target=(new_sha, "3.102.0"))
     assert (fx.hub_dir / "VERSION").read_text().strip() == "3.102.0"
+
+
+# ── Complément A : la garde vaut aussi derrière une étape hôte ───────────────
+
+# Une étape hôte requise par la cible (gabarit d'unité systemd modifié).
+_HOST_STEP = [{"id": "unit:hubctl-update.service", "detail": "gabarit modifié"}]
+
+
+def _execute_of(kind):
+    """La machine à états du kind."""
+    return txmod.execute if kind == "hub" else txmod.execute_app
+
+
+def _live_dir(kind, fx):
+    """Dossier vivant du composant (``VERSION``, ``.env``)."""
+    return fx.hub_dir if kind == "hub" else fx.app_dir
+
+
+def _assert_resume_with_host_steps_requires_new_approval(tmp_path, kind):
+    """Étapes du scénario, pour un kind : reprise sur une cible changée qui
+    exige une étape hôte → ``blocked_host_step``, approbation retirée ;
+    « recontrôler » (détection vide) → ``awaiting_approval`` sans rien
+    exécuter ; l'approbation du nouveau plan lance la transaction."""
+    live, approved, later = _VERSIONS[kind]
+    execute = _execute_of(kind)
+    fx, runner, tx, old_sha, new_sha = _approved_job_interrupted(
+        tmp_path, kind, move=True)
+    tx.host_check = lambda *a, **kw: list(_HOST_STEP)   # la nouvelle cible exige une étape hôte
+    job_id = tx.job["id"]
+    assert execute(tx) == 1
+    assert tx.job["state"] == "blocked_host_step"
+    job = jrn.read_job(fx.journal_root, job_id)
+    assert job["plan"]["target_sha"] == new_sha != old_sha
+    assert job["request"]["approved"] is False          # retirée dès maintenant, persistée
+    _assert_single_reset(fx, job_id, previous=(old_sha, approved),
+                         target=(new_sha, later))
+    assert _live_mutations(runner) == []
+    # « recontrôler » une fois l'étape hôte faite : la détection vide ramène
+    # le job en attente et il n'exécute RIEN — il attend un clic
+    jrn.set_state(fx.journal_root, job_id, "blocked_host_step",
+                  request={**job["request"], "recheck": True})
+    runner = _runner_of(kind)
+    assert execute(_tx_of(kind, fx, runner, job_id, version=later)) == 1
+    job = jrn.read_job(fx.journal_root, job_id)
+    assert job["state"] == "awaiting_approval"
+    assert job["request"]["approved"] is False
+    assert _live_mutations(runner) == []
+    assert (_live_dir(kind, fx) / "VERSION").read_text().strip() == live
+    # l'approbation du NOUVEAU plan le lance : la transaction va à son terme
+    jrn.set_state(fx.journal_root, job_id, "awaiting_approval",
+                  request={**job["request"], "approved": True})
+    runner = _runner_of(kind)
+    assert execute(_tx_of(kind, fx, runner, job_id, version=later)) == 0
+    assert (_live_dir(kind, fx) / "VERSION").read_text().strip() == later
+
+
+def test_hub_resume_target_change_with_host_steps_requires_new_approval(tmp_path):
+    """Complément du correctif 1 : la cible a changé ET elle exige une étape
+    hôte. L'approbation de l'ancien plan est retirée dès la reprise finie en
+    ``blocked_host_step`` ; après « recontrôler » (détection vide), le job
+    revient en ``awaiting_approval`` et attend un clic au lieu de s'exécuter
+    sur un plan que l'admin n'a jamais approuvé."""
+    _assert_resume_with_host_steps_requires_new_approval(tmp_path, "hub")
+
+
+def test_app_resume_target_change_with_host_steps_requires_new_approval(tmp_path):
+    """Même garde pour un job app (voir le test Hub)."""
+    _assert_resume_with_host_steps_requires_new_approval(tmp_path, "app")
 
 
 # ── Correctif 2 : les images sont re-vérifiées AVANT le point de restauration ──
