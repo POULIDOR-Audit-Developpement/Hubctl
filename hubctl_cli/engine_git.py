@@ -33,6 +33,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from hubctl_cli import engine_journal
+
 
 class SourceError(Exception):
     """Source git inutilisable (fetch impossible, clone illisible…)."""
@@ -130,7 +132,8 @@ def git_out(run, *args: str, cwd: Path, log_path: Path,
             env: dict | None = None) -> str:
     """Sortie dépouillée d'une commande git en lecture ; ``SourceError`` si
     la commande échoue."""
-    result = run(["git", *args], cwd=cwd, log_path=log_path, env=_git_env(env))
+    result = run(["git", *args], cwd=cwd, log_path=log_path, env=_git_env(env),
+                 capture=True)
     if result.returncode != 0:
         raise SourceError(
             f"git {' '.join(args)} a échoué (code {result.returncode})")
@@ -337,18 +340,12 @@ class SourceConfig:
     pat: str | None = None
 
 
-def _state_root() -> Path:
-    """Racine d'état hubctl — ``HUBCTL_STATE_DIR`` ou ``~/.config/hubctl``
-    (même règle que ``engine_journal.state_root``, tâche 2)."""
-    return Path(os.environ.get("HUBCTL_STATE_DIR")
-                or Path.home() / ".config" / "hubctl")
-
-
 def load_source_config(state_root: Path | None = None) -> SourceConfig:
     """Lit ``update_source.json`` (``{"url": …}``) et ``update_source.pat``
     (mode 0600) sous la racine d'état ; fichier absent ou illisible →
     champ ``None`` (dépôt public : usage anonyme, rien n'est envoyé)."""
-    root = Path(state_root) if state_root is not None else _state_root()
+    root = Path(state_root) if state_root is not None \
+        else engine_journal.state_root()
     url = None
     try:
         data = json.loads(

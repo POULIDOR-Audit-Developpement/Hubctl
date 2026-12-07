@@ -38,11 +38,17 @@ _BUDGET_KEYS: Mapping[str, str] = {
 
 @dataclass(frozen=True)
 class CmdResult:
-    """Résultat d'une commande : returncode vaut None quand le groupe a été tué."""
+    """Résultat d'une commande : returncode vaut None quand le groupe a été tué.
+
+    ``stdout`` n'est peuplé que si ``run(capture=True)`` : sortie combinée
+    décodée telle que produite par la commande (en mémoire, jamais re-journalisée)
+    — consommé par ``engine_git.git_out`` (intégration tâches 1×3, ruling 07/12).
+    """
 
     returncode: int | None
     timed_out: bool = False
     duration: float = 0.0
+    stdout: str = ""
 
 
 @dataclass(frozen=True)
@@ -92,7 +98,7 @@ def redact(text: str, secrets: Iterable[str]) -> str:
 def run(cmd: list[str], *, log_path: Path, cwd: Path | None = None,
         env: dict[str, str] | None = None, timeout: float = 600.0,
         stdin_path: Path | None = None, secrets: tuple[str, ...] = (),
-        stdout_path: Path | None = None) -> CmdResult:
+        stdout_path: Path | None = None, capture: bool = False) -> CmdResult:
     """Exécute cmd dans son propre groupe de processus et journalise la sortie.
 
     stdout (ou les octets bruts de stdout_path) et stderr sont capturés ; le
@@ -132,10 +138,16 @@ def run(cmd: list[str], *, log_path: Path, cwd: Path | None = None,
             _kill_group(process)
         stdout_bytes = b"" if stdout_path is not None else _drain(stdout_handle)
         _write_log(log_path, stdout_bytes, _drain(stderr_handle), secrets)
+        captured = ""
+        if capture:
+            raw = stdout_bytes if stdout_path is None \
+                else Path(stdout_path).read_bytes()
+            captured = raw.decode("utf-8", errors="replace")
         return CmdResult(
             returncode=None if timed_out else process.returncode,
             timed_out=timed_out,
             duration=time.monotonic() - start,
+            stdout=captured,
         )
     finally:
         for handle in (stdin_handle, stdout_handle, stderr_handle):

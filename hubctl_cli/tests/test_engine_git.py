@@ -276,3 +276,27 @@ def test_load_source_config_reads_url_and_pat(tmp_path):
     cfg = git.load_source_config(tmp_path)
     assert cfg.url == "https://github.com/org/repo.git"
     assert cfg.pat == "ghpXYZ"
+
+
+# ── Intégration tâche 3 × 1 : git_out sur le VRAI exécuteur ─────────────────
+
+
+def test_git_out_with_real_runner_captures_stdout(tmp_path):
+    """Après fusion des tâches 1 et 3 : ``git_out`` doit lire la sortie via
+    ``CmdResult.stdout`` du vrai exécuteur (capture), pas seulement le
+    journal rédigé (ruling d'intégration du 07/12/2026)."""
+    from hubctl_cli import engine_proc as proc
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    base = ["git", "-C", str(repo)]
+    subprocess.run([*base, "init", "-q", "-b", "main"], check=True)
+    (repo / "f.txt").write_text("x\n")
+    subprocess.run([*base, "add", "."], check=True)
+    subprocess.run([*base, "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-qm", "integration"], check=True)
+    sha = subprocess.run([*base, "rev-parse", "HEAD"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    out = git.git_out(proc.run, "rev-parse", "HEAD", cwd=repo,
+                      log_path=tmp_path / "l.log")
+    assert out == sha
