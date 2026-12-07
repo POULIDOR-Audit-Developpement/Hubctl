@@ -1174,6 +1174,15 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 return self._send_json(
                     400, {"erreur": "body JSON invalide : "
                                     "{\"values\": {...}} attendu"})
+            # revue I4 : jamais de secret dans les valeurs d'approbation —
+            # même garde que create_job (_refuse_secrets), refus AVANT
+            # toute écriture (job.json ne transporte pas de clé
+            # pat/password/token/secret non vide)
+            try:
+                engine_journal._refuse_secrets(
+                    {str(key): value for key, value in values.items()})
+            except ValueError as error:
+                return self._send_json(400, {"erreur": str(error)})
             merged = {str(k): str(v) for k, v in
                       dict(request.get("values") or {}).items()}
             merged.update({str(k): str(v) for k, v in values.items()})
@@ -1189,6 +1198,13 @@ class UpdateHandler(BaseHTTPRequestHandler):
         updated = engine_journal.set_state(journal, job_id,
                                            str(job.get("state")),
                                            request=request)
+        if action == "approve" and request.get("values"):
+            # revue I4 : job.json porte request.values en clair → 0600.
+            # La vue (job_view) continue d'exposer request.values : le
+            # fichier n'est lisible que par le moteur, et aucun secret n'y
+            # entre (refus ci-dessus, cohérent avec create_job).
+            os.chmod(engine_journal.job_dir(journal, job_id)
+                     / engine_journal.JOB_FILE, 0o600)
         return self._send_json(200, job_view(updated, journal_root=journal))
 
     def do_GET(self) -> None:  # noqa: N802 (API http.server)

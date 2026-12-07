@@ -459,6 +459,46 @@ def test_legacy_run_returns_202_then_409(tmp_path):
                                        dry_run=False)[0] == 409
 
 
+def test_approve_refuses_secret_values(tmp_path):
+    """Revue I4 (a) : POST /jobs/<id>/approve avec une clé
+    token/pat/password/secret non vide → 400, cohérent avec
+    ``_refuse_secrets`` de ``create_job`` — job.json ne porte JAMAIS un
+    secret, rien n'est écrit."""
+    with _running_server(tmp_path) as srv:
+        job = jrn.create_job(srv["journal_root"], kind="hub", subject="hub",
+                             request={})
+        for key in ("token", "pat", "password", "secret"):
+            code, payload = _request(
+                srv["port"], "POST", f"/jobs/{job['id']}/approve",
+                body={"values": {key: "valeur-sensible"}})
+            assert code == 400, (key, code, payload)
+        stored = jrn.read_job(srv["journal_root"], job["id"])
+        assert not (stored.get("request") or {}).get("values")
+
+
+def test_approve_values_written_0600(tmp_path):
+    """Revue I4 (b) : POST /jobs/<id>/approve avec des valeurs non sensibles
+    → 200 ; ``job.json`` (qui porte ``request.values`` en clair) repassé en
+    0600, quelle que soit l'umask."""
+    with _running_server(tmp_path) as srv:
+        job = jrn.create_job(srv["journal_root"], kind="hub", subject="hub",
+                             request={})
+        code, payload = _request(
+            srv["port"], "POST", f"/jobs/{job['id']}/approve",
+            body={"values": {"HUB_API_PORT": "8001"}})
+        assert code == 200
+        job_path = srv["journal_root"] / job["id"] / "job.json"
+        old_umask = os.umask(0o022)
+        try:
+            code, _payload = _request(
+                srv["port"], "POST", f"/jobs/{job['id']}/approve",
+                body={"values": {"BRAND_NEW": "x"}})
+        finally:
+            os.umask(old_umask)
+        assert code == 200
+        assert os.stat(job_path).st_mode & 0o777 == 0o600
+
+
 def test_read_job_state_idle_when_missing(tmp_path):
     """Fichier absent OU JSON corrompu → {"state": "idle"}, jamais
     d'exception (lecture legacy de ``update_state.json`` — consommée par
