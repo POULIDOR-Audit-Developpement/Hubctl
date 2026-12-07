@@ -125,7 +125,8 @@ def apply_values(text: str, values: dict[str, str]) -> str:
 
 # Secrets générés PAR LEUR NOM à l'installation : aucun compose ne les déclare
 # en ``${VAR:-défaut}`` (ruling T3) — la lecture du compose ne les attraperait
-# pas. C'est ce que fait le CLI (``_write_app_env``), porté dans le moteur.
+# pas. C'est ce que le CLI faisait à l'installation, porté dans le moteur
+# (``engine_tx._render_install_env``) ; la CLI n'écrit plus de ``.env``.
 INSTALL_GENERATED_SECRETS = ("POSTGRES_PASSWORD", "SECRETS_ENCRYPTION_KEY")
 # Port HTTPS du frontend : port HTTP + 1 (convention du template, ce que
 # ``make sync-env`` écrivait).

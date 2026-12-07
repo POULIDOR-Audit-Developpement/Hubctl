@@ -307,21 +307,34 @@ def build_parser() -> argparse.ArgumentParser:
     app_sub = app_parser.add_subparsers(dest="app_command", metavar="COMMANDE")
     install_parser = app_sub.add_parser(
         "install", add_help=False,
-        help="Installer une application et ses dépendances : clone, .env, build, "
-             "approbation, démarrage",
+        help="Installer une application et ses dépendances par le moteur de mise à "
+             "jour : fiche approuvée, job d'installation, certificat",
         description=(
             "Installation d'une application du parc en une commande.\n\n"
-            "Pour chaque URL git : clone dans APPS/, .env généré (secrets par défaut "
-            "neutralisés), images du socle garanties, make sync-env, make build, app "
-            "pré-créée APPROUVÉE au registre du Hub, make up, health check, certificat "
-            "signé par la CA du Hub. Les dépendances déclarées dans depends.yaml sont "
-            "installées d'abord : leur URL est résolue au registre du Hub (jeton "
-            "admin).\n\n"
-            "Mot de passe admin du Hub (approbation) : HUBCTL_ADMIN_PASSWORD, sinon "
-            "ADMIN_PASSWORD de HUB_base/.env, sinon saisie masquée (terminal interactif). "
-            "Sans mot de passe l'installation continue : l'app reste « en attente "
-            "d'approbation » dans le Hub.\n\n"
-            "Code de sortie : 0 si toutes les apps demandées répondent, 1 sinon."),
+            "Pour chaque URL git, dans cet ordre :\n"
+            "1. Côté Hub : ports alloués, puis fiche créée et approuvée au registre "
+            "du Hub.\n"
+            "2. Côté moteur : un job du moteur de mise à jour — clone de la source, "
+            ".env généré (secrets générés par le moteur, jamais demandés ni "
+            "affichés), images du socle garanties, construction, démarrage, porte de "
+            "santé. Le plan est affiché, puis confirmé.\n"
+            "3. Après le verdict : certificat signé par la CA du Hub, synchronisation "
+            "du coffre.\n\n"
+            "Les dépendances déclarées dans depends.yaml sont installées d'abord, "
+            "chacun par son propre job (leur URL est résolue au registre du Hub, "
+            "jeton admin).\n\n"
+            "Mot de passe admin du Hub : HUBCTL_ADMIN_PASSWORD, sinon ADMIN_PASSWORD "
+            "de HUB_base/.env, sinon saisie masquée (terminal interactif). Sans mot de "
+            "passe, l'installation s'arrête avant toute fiche.\n\n"
+            "--dry-run (option globale : hubctl --dry-run app install …) : simulation "
+            "pure — aucun clone, aucune fiche, aucun job.\n\n"
+            "Un échec après le démarrage défait l'installation (conteneurs arrêtés, "
+            "volumes conservés, dossier retiré) : il n'y a pas d'état antérieur à "
+            "restaurer."),
+        epilog=(
+            "Code de sortie : 0 si toutes les apps demandées répondent ; 1 échec "
+            "(Hub, job ou dépendance) ; 2 confirmation refusée ; 4 moteur injoignable "
+            "(ou ancien démon)."),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     _aide_fr(install_parser)
     install_parser.add_argument(

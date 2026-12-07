@@ -802,6 +802,29 @@ def test_app_help_en_francais(capsys):
     assert "hubctl app install <url-git>" in out and "show this help" not in out
 
 
+def test_app_install_help_decrit_le_flux_reel(capsys):
+    """`hubctl app install --help` décrit le flux réel (livraison 2, tâche 13) :
+    ops Hub, puis un job du moteur, puis certificat et coffre — plus aucune
+    étape `make` de l'ancien déploiement in-process — et les quatre codes de
+    sortie."""
+    with pytest.raises(SystemExit) as e:
+        build_parser().parse_args(["app", "install", "--help"])
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    for ancien in ("make sync-env", "make build", "make up", "clone dans APPS/"):
+        assert ancien not in out, ancien
+    for attendu in ("moteur de mise à jour", "ports alloués",
+                    "fiche créée et approuvée au registre du Hub",
+                    "secrets générés par le moteur, jamais demandés ni affichés",
+                    "certificat signé par la CA du Hub", "synchronisation du coffre",
+                    "chacun par son propre job",
+                    "simulation pure — aucun clone, aucune fiche, aucun job"):
+        assert attendu in out, attendu
+    assert out[out.index("Code de sortie"):].strip().endswith(
+        "0 si toutes les apps demandées répondent ; 1 échec (Hub, job ou dépendance) ; "
+        "2 confirmation refusée ; 4 moteur injoignable (ou ancien démon).")
+
+
 def _install_kwargs(**kw):
     base = {"no_deps": False, "yes": True, "dry_run": False,
             "prompt_password": None, "confirm": None}
