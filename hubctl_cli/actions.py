@@ -3372,10 +3372,11 @@ def action_update(console=None, targets: list[str] | None = None, *,
     son remède, retour 1. Sans cible, lève ValueError (le CLI affiche l'usage
     sans rien exécuter : hub, app <slug>, apps-scan).
 
-    Retourne le code du moteur pour la cible hub (0/1/2/3/4) ; pour les
-    apps, le nombre d'échecs — ou tel quel un code 2 (confirmation
-    impossible) ou 4 (moteur injoignable), qui arrêtent la série : leur
-    cause ne s'améliore pas pour les apps suivantes.
+    Retourne le code du moteur pour la cible hub (0/1/2/3/4) et pour une
+    app SEULE (même contrat : 3 = retour arrière) ; pour plusieurs apps, le
+    nombre d'échecs — ou tel quel un code 2 (confirmation impossible) ou 4
+    (moteur injoignable), qui arrêtent la série : leur cause ne s'améliore
+    pas pour les apps suivantes.
     """
     con = console or _console
     if not targets:
@@ -3433,6 +3434,11 @@ def action_update(console=None, targets: list[str] | None = None, *,
         if rc in (2, 4):
             # confirmation impossible ou moteur injoignable : la cause ne
             # s'améliore pas pour les apps suivantes — on s'arrête net.
+            return rc
+        if len(slugs) == 1:
+            # Une cible app SEULE rend le code du moteur, comme ``update hub``
+            # (décision du mainteneur, 08/12) : un retour arrière (3) doit se
+            # distinguer d'un échec sec (1) pour le script d'un admin.
             return rc
         failures += int(rc != 0)
     return failures

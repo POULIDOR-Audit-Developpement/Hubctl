@@ -820,6 +820,54 @@ def test_update_counts_app_failures_and_continues(tmp_path, monkeypatch):
     assert _subjects(sent) == ["monapp", "mon-app"]
 
 
+@pytest.mark.parametrize("terminal, expected", [
+    ("succeeded", 0), ("failed", 1), ("rolled_back", 3)])
+def test_update_single_app_returns_the_engine_code(tmp_path, monkeypatch, terminal, expected):
+    """Une cible app SEULE rend le code du moteur, comme ``update hub`` —
+    décision du mainteneur (08/12) : un retour arrière (3) doit se
+    distinguer d'un échec sec (1) pour le script d'un admin. Héritée de
+    l'ancienne CLI, la réduction en « nombre d'échecs » masquait le retour
+    arrière ; la doc de la livraison 2 décrivait déjà l'alignement."""
+    fx = _two_app_park(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    fake = _spy_client([])
+    _engine(monkeypatch, fake)
+
+    def scripted(job_id):
+        job = _SpyClient.get_job(fake, job_id)
+        if job["state"] == "succeeded":
+            job["state"] = terminal
+        return job
+
+    monkeypatch.setattr(fake, "get_job", scripted)
+    assert actions.action_update(_console(), ["monapp"], yes=True) == expected
+
+
+def test_update_single_app_keeps_engine_codes_that_stop_the_series(tmp_path, monkeypatch):
+    """Les codes qui arrêtent la série (2 confirmation impossible, 4 moteur
+    injoignable) passent tels quels, cible unique ou non."""
+    fx = _two_app_park(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    for code in (2, 4):
+        monkeypatch.setattr(actions, "action_update_app_via_engine",
+                            lambda *a, **kw: code)
+        assert actions.action_update(_console(), ["monapp"], yes=True) == code
+
+
+def test_update_several_apps_still_count_failures(tmp_path, monkeypatch):
+    """Plusieurs cibles : le NOMBRE d'échecs (contrat hérité, inchangé) — un
+    retour arrière compte pour un échec, la série continue."""
+    monkeypatch.setattr(actions, "resolve_app_update_identity", lambda slug: slug)
+    monkeypatch.setattr(actions, "disk_guard", lambda con: True)
+    monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **kw: None)
+    codes = iter([3, 0, 1])
+    monkeypatch.setattr(actions, "action_update_app_via_engine",
+                        lambda *a, **kw: next(codes))
+    assert actions.action_update(_console(), ["a", "b", "c"], yes=True) == 2
+
+
 @pytest.mark.parametrize("joker", ["*", "all"])
 def test_update_all_uses_scan_managed(tmp_path, monkeypatch, joker):
     """``update *`` (alias ``all``) : le Hub passe une fois par le moteur,
