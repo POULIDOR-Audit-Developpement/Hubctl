@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-"""Fixture de parc temporaire pour les tests du moteur (tâche 5 du plan
-« refonte du système de mise à jour »).
+"""Fixtures de parc temporaire pour les tests du moteur (tâche 5 du plan
+« refonte du système de mise à jour » ; tâche 2 de sa livraison 2 pour la
+fixture d'app).
 
 Monte dans ``tmp_path`` une forme réduite mais fidèle d'un déploiement du
 parc : deux dépôts nus (``remote/meta.git`` et ``remote/hub_base.git``), un
@@ -11,6 +12,14 @@ détaché (état normal d'un déploiement, règle du 26/11 — le méta vivant,
 lui, reste sur ``main`` comme l'exige ``meta.branch`` des pré-checks), les
 scripts factices ``hubctl`` et ``install.sh``, un ``.env`` vivant en 0600
 et une racine d'état moteur séparée (:data:`ParcFixture.state_root`).
+
+Pour les jobs ``kind=app``, :func:`make_app_parc` suit le même patron dans
+le même layout : une app gérée (dépôt nu ``remote/apps/<dossier>.git``,
+clone vivant ``parc/APPS/<dossier>/`` sur ``main`` attaché et propre — le
+``.env`` vivant, en 0600, est ignoré par le dépôt, jamais suivi) et le
+socle du parc (dépôt nu ``remote/socle.git`` à deux versions, clone vivant
+``parc/HUBsocle/`` à la tête). Même racine d'état séparée
+(:data:`AppFixture.state_root`).
 
 :class:`HybridRunner` est l'exécuteur des tests : les commandes ``git``
 passent par le VRAI ``engine_proc.run`` (``-c protocol.file.allow=always``
@@ -28,6 +37,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from hubctl_cli import engine_env
 from hubctl_cli import engine_journal
 from hubctl_cli import engine_proc
 
@@ -50,6 +60,63 @@ DEFAULT_COMPOSE = """services:
 """
 _DOCKERFILE = "FROM debian:bookworm-slim\n"
 
+# App de test (jobs kind=app) : version de départ de l'app, versions
+# publiées du socle (la dernière = tête du socle vivant et pin de son .env),
+# exemple et compose réduits du template d'app.
+_APP_VERSION = "4.10.0\n"
+_SOCLE_VERSIONS = ("2.45.1", "2.46.0")
+APP_ENV_EXAMPLE = "API_PORT=\nPOSTGRES_PASSWORD=change\nNEW_KEY=\n"
+APP_COMPOSE = """services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: ${APP_SLUG:-mon-app}-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-app_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app_password}
+      POSTGRES_DB: ${POSTGRES_DB:-app_db}
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: ${APP_SLUG:-mon-app}-api
+    environment:
+      - API_PORT=${API_PORT}
+      - POSTGRES_HOST=${POSTGRES_HOST}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    ports:
+      - "${API_PORT:-9045}:8000"
+    depends_on:
+      - postgres
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: ${APP_SLUG:-mon-app}-frontend
+    environment:
+      - APP_SLUG=${APP_SLUG:-mon-app}
+      - FRONTEND_PORT=${FRONTEND_PORT:-4250}
+    ports:
+      - "${FRONTEND_PORT:-4250}:80"
+    depends_on:
+      - api
+networks:
+  app-network:
+    name: ${APP_SLUG:-mon-app}-network
+"""
+_APP_MAKEFILE = """.PHONY: build up
+build:
+\t@echo "build factice"
+up:
+\t@echo "up factice"
+"""
+_APP_UPDATE_ENV = '''#!/usr/bin/env python3
+"""Factice de test : ne fusionne rien (stand-in de scripts/update_env.py)."""
+if __name__ == "__main__":
+    raise SystemExit(0)
+'''
+
 
 @dataclass(frozen=True)
 class ParcFixture:
@@ -61,6 +128,21 @@ class ParcFixture:
     hub_dir: Path
     state_root: Path
     journal_root: Path
+
+
+@dataclass(frozen=True)
+class AppFixture:
+    """Parc de test d'une app : racine du parc, racine d'état du moteur
+    (séparée du parc, même convention que :class:`ParcFixture`), dépôts nus
+    de l'app et du socle, clones vivants de l'app et du socle."""
+
+    parc: Path
+    state_root: Path
+    journal_root: Path
+    remote_app: Path
+    remote_socle: Path
+    app_dir: Path
+    socle_dir: Path
 
 
 # ── Bas niveau git (chemins locaux, jamais le réseau) ────────────────────────
@@ -96,8 +178,25 @@ def _write_script(path: Path, body: str) -> None:
     os.chmod(path, 0o755)
 
 
-def _scratch(fx: ParcFixture, name: str) -> Path:
-    """Clone de travail derrière un dépôt nu (layout posé par make_hub_parc)."""
+def _publish_bare(source: Path, bare: Path) -> None:
+    """Publie un dépôt source vers un dépôt nu (le remote ``origin`` du
+    source pointe sur le nu : les releases s'y poussent ensuite)."""
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    _git("clone", "--bare", str(source), str(bare), cwd=bare.parent)
+    _git("remote", "add", "origin", str(bare), cwd=source)
+
+
+def _live_clone(bare: Path, live: Path) -> None:
+    """Clone vivant d'un dépôt nu : branche par défaut attachée, configuration
+    locale neutre."""
+    live.parent.mkdir(parents=True, exist_ok=True)
+    _git("clone", str(bare), str(live), cwd=live.parent)
+    _configure(live)
+
+
+def _scratch(fx: ParcFixture | AppFixture, name: str) -> Path:
+    """Clone de travail derrière un dépôt nu (layout posé par make_hub_parc
+    et make_app_parc)."""
     return fx.parc.parent / "scratch" / name
 
 
@@ -240,6 +339,139 @@ def _is_detached(repo: Path) -> bool:
     return result.stdout.strip() in ("", "HEAD")
 
 
+# ── Fixture d'app et de socle (jobs kind=app) ───────────────────────────────
+
+
+def _live_app_env(folder: str, slug: str) -> str:
+    """``.env`` vivant d'une app de test : les valeurs décisionnelles d'un
+    déploiement (slug, ports, pin socle, base, hôte du Hub, sous-réseau)."""
+    return (
+        f"APP_SLUG={slug}\n"
+        "API_PORT=9101\n"
+        "FRONTEND_PORT=4201\n"
+        f"APP_SOCLE_VERSION={_SOCLE_VERSIONS[-1]}\n"
+        f"POSTGRES_HOST={folder}-postgres\n"
+        "POSTGRES_USER=app_user\n"
+        "POSTGRES_DB=app_db\n"
+        "POSTGRES_PASSWORD=secret\n"
+        "HUB_HOST=10.0.2.2\n"
+        "APP_SUBNET=172.30.10.0/24\n"
+    )
+
+
+def make_app_parc(tmp_path: Path, *, folder: str = "monapp",
+                  slug: str = "monapp") -> AppFixture:
+    """Monte un parc de test avec une app gérée et le socle, et retourne ses
+    chemins (:class:`AppFixture`).
+
+    ``folder`` est le dossier réel de l'app (``parc/APPS/<folder>/``, dépôt
+    nu ``remote/apps/<folder>.git``) et ``slug`` la valeur de ``APP_SLUG`` de
+    son ``.env`` vivant — les deux peuvent diverger, comme dans le parc.
+    """
+    tmp_path = Path(tmp_path)
+    remote = tmp_path / "remote"
+    parc = tmp_path / "parc"
+    remote_app = remote / "apps" / f"{folder}.git"
+    remote_socle = remote / "socle.git"
+
+    # l'app : la forme minimale d'une app gérée (VERSION, .env.example, compose
+    # avec deux services construits par build:, Makefile, script de fusion).
+    # Comme le vrai template, son .gitignore ignore le .env : le .env vivant
+    # non suivi ne salit jamais l'arbre du clone.
+    app_src = _init_repo(tmp_path / "scratch" / "app")
+    (app_src / "VERSION").write_text(_APP_VERSION)
+    (app_src / ".env.example").write_text(APP_ENV_EXAMPLE)
+    (app_src / ".gitignore").write_text(".env\n.env.pre-*\n")
+    (app_src / "docker-compose.yml").write_text(APP_COMPOSE)
+    (app_src / "Dockerfile.backend").write_text(_DOCKERFILE)
+    (app_src / "Dockerfile.frontend").write_text(_DOCKERFILE)
+    (app_src / "Makefile").write_text(_APP_MAKEFILE)
+    (app_src / "scripts").mkdir()
+    (app_src / "scripts" / "update_env.py").write_text(_APP_UPDATE_ENV)
+    _git("add", "-A", cwd=app_src)
+    _git("commit", "-m", "app initiale", cwd=app_src)
+    _publish_bare(app_src, remote_app)
+
+    # le socle : une version publiée par commit, sur main.
+    socle_src = _init_repo(tmp_path / "scratch" / "socle")
+    for version in _SOCLE_VERSIONS:
+        (socle_src / "VERSION").write_text(f"{version}\n")
+        _git("add", "-A", cwd=socle_src)
+        _git("commit", "-m", f"socle {version}", cwd=socle_src)
+    _publish_bare(socle_src, remote_socle)
+
+    # le parc vivant : clones des dépôts nus, sur main attaché.
+    app_dir = parc / "APPS" / folder
+    _live_clone(remote_app, app_dir)
+    socle_dir = parc / "HUBsocle"
+    _live_clone(remote_socle, socle_dir)
+
+    env_path = app_dir / ".env"
+    env_path.write_text(_live_app_env(folder, slug), encoding="utf-8")
+    os.chmod(env_path, 0o600)
+
+    state_root = tmp_path / "state"
+    return AppFixture(
+        parc=parc,
+        state_root=state_root,
+        journal_root=state_root / "journal",
+        remote_app=remote_app,
+        remote_socle=remote_socle,
+        app_dir=app_dir,
+        socle_dir=socle_dir,
+    )
+
+
+def publish_app_release(fx: AppFixture, version: str, *,
+                        env_example: str | None = None,
+                        compose: str | None = None) -> str:
+    """Commite une release sur ``main`` du dépôt nu de l'app (VERSION et
+    fichiers fournis) et retourne son SHA. Le parc vivant reste en arrière —
+    c'est le scénario de mise à jour ; sur ``main`` attaché et propre, il le
+    rattrape d'un seul ``git pull --ff-only``."""
+    app_src = _scratch(fx, "app")
+    (app_src / "VERSION").write_text(f"{version}\n")
+    if env_example is not None:
+        (app_src / ".env.example").write_text(env_example)
+    if compose is not None:
+        (app_src / "docker-compose.yml").write_text(compose)
+    _git("add", "-A", cwd=app_src)
+    _git("commit", "-m", f"release app {version}", cwd=app_src)
+    _git("push", "origin", "main", cwd=app_src)
+    return _git("rev-parse", "HEAD", cwd=app_src).strip()
+
+
+def app_head(fx: AppFixture) -> str:
+    """SHA de HEAD du clone vivant de l'app (l'état déployé, pas la source)."""
+    return _git("rev-parse", "HEAD", cwd=fx.app_dir).strip()
+
+
+def identity_request_of(fx: AppFixture, *, folder: str | None = None,
+                        slug: str | None = None) -> dict:
+    """Dict d'identité minimal pour les tests : ce que la CLI embarque dans
+    la requête d'un job ``app`` (dossier réel, projet compose, source, slug,
+    chemin).
+
+    Sans ``folder``, celui de la fixture ; sans ``slug``, la valeur
+    ``APP_SLUG`` du ``.env`` vivant — ou le dossier si le ``.env`` est absent
+    (installation : l'app n'existe pas encore en vivant).
+    """
+    name = folder or fx.app_dir.name
+    if not slug:
+        try:
+            live_env = (fx.app_dir / ".env").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            live_env = ""
+        slug = engine_env.parse_env(live_env).get("APP_SLUG") or name
+    return {
+        "folder": name,
+        "compose_project": name.lower(),
+        "remote_url": str(fx.remote_app),
+        "app_slug": slug,
+        "path": str(fx.app_dir),
+    }
+
+
 # ── Exécuteur hybride ────────────────────────────────────────────────────────
 
 
@@ -263,6 +495,15 @@ class HybridRunner:
     def __call__(self, cmd: list[str], **kw):
         recorded = (list(cmd), dict(kw))
         self.calls.append(recorded)
+        # Sémantique du vrai ``docker exec`` : sans ``-i``, l'entrée standard
+        # n'est PAS transmise au conteneur — un replay de dump (« psql … »
+        # avec ``stdin_path``) serait un no-op SILENCIEUX qui rend 0 (recette
+        # VM du 08/12 : base vide après un retour arrière « réussi »).
+        if (cmd[:2] == ["docker", "exec"] and kw.get("stdin_path")
+                and "-i" not in cmd[2:4]):
+            raise AssertionError(
+                "docker exec sans -i ignore stdin_path : le replay serait un "
+                "no-op silencieux — " + " ".join(map(str, cmd)))
         if self.before_call is not None:
             self.before_call(recorded[0], recorded[1])
         if cmd and cmd[0] == "git":

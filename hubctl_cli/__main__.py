@@ -14,6 +14,7 @@ from hubctl_cli.actions import (
     action_start_all, action_stop_all, action_restart, action_update_all, action_update,
     action_atelier, action_atelier_close_all, action_bootstrap, action_vpn,
     action_doctor, action_repair, action_uninstall, action_app_install, action_app_remove,
+    action_apps_scan,
 )
 from hubctl_cli.canvas import Canvas
 from hubctl_cli.coffre import Vault
@@ -56,9 +57,24 @@ def build_parser() -> argparse.ArgumentParser:
     # update — mise à jour ciblée
     update_parser = sub.add_parser(
         "update",
-        help="Mise a jour ciblee : hub, une ou plusieurs apps, ou tout (git pull + rebuild)")
+        help="Mise à jour ciblée par le moteur de jobs : hub, app <slug>, "
+             "plusieurs apps, tout (\"*\"/all), ou apps-scan (adoption du parc)",
+        description=(
+            "Mise à jour ciblée — un seul chemin de code : le moteur de jobs.\n"
+            "\n"
+            "Formes :\n"
+            "  hubctl update hub                  # Hub seul\n"
+            "  hubctl update app <slug> [--yes]   # une app (slug APP_SLUG)\n"
+            "  hubctl update <slug> [<slug>…]     # plusieurs apps, l'une après l'autre\n"
+            "  hubctl update hub <slug>           # le Hub, puis les apps\n"
+            "  hubctl update \"*\"                  # Hub + toutes les apps gérées (alias : all)\n"
+            "  hubctl update apps-scan            # rapport d'adoption du parc (lecture seule)\n"
+            "\n"
+            "--dry-run est une option globale de hubctl (avant la commande)."),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     update_parser.add_argument("targets", nargs="*", metavar="CIBLE",
-                               help='hub | <slug app> | "*" ou all (Hub + toutes les apps)')
+                               help='hub | app <slug> | <slug app> | "*" ou all '
+                                    '(Hub + toutes les apps gérées) | apps-scan')
     update_parser.add_argument("--serve", action="store_true", dest="update_serve", default=False,
                                help="Lancer le serveur hôte de mise à jour (bind 127.0.0.1 par défaut, cf. --host) : "
                                     "GET /health, GET /update/status, POST /update/run, "
@@ -291,21 +307,34 @@ def build_parser() -> argparse.ArgumentParser:
     app_sub = app_parser.add_subparsers(dest="app_command", metavar="COMMANDE")
     install_parser = app_sub.add_parser(
         "install", add_help=False,
-        help="Installer une application et ses dépendances : clone, .env, build, "
-             "approbation, démarrage",
+        help="Installer une application et ses dépendances par le moteur de mise à "
+             "jour : fiche approuvée, job d'installation, certificat",
         description=(
             "Installation d'une application du parc en une commande.\n\n"
-            "Pour chaque URL git : clone dans APPS/, .env généré (secrets par défaut "
-            "neutralisés), images du socle garanties, make sync-env, make build, app "
-            "pré-créée APPROUVÉE au registre du Hub, make up, health check, certificat "
-            "signé par la CA du Hub. Les dépendances déclarées dans depends.yaml sont "
-            "installées d'abord : leur URL est résolue au registre du Hub (jeton "
-            "admin).\n\n"
-            "Mot de passe admin du Hub (approbation) : HUBCTL_ADMIN_PASSWORD, sinon "
-            "ADMIN_PASSWORD de HUB_base/.env, sinon saisie masquée (terminal interactif). "
-            "Sans mot de passe l'installation continue : l'app reste « en attente "
-            "d'approbation » dans le Hub.\n\n"
-            "Code de sortie : 0 si toutes les apps demandées répondent, 1 sinon."),
+            "Pour chaque URL git, dans cet ordre :\n"
+            "1. Côté Hub : ports alloués, puis fiche créée et approuvée au registre "
+            "du Hub.\n"
+            "2. Côté moteur : un job du moteur de mise à jour — clone de la source, "
+            ".env généré (secrets générés par le moteur, jamais demandés ni "
+            "affichés), images du socle garanties, construction, démarrage, porte de "
+            "santé. Le plan est affiché, puis confirmé.\n"
+            "3. Après le verdict : certificat signé par la CA du Hub, synchronisation "
+            "du coffre.\n\n"
+            "Les dépendances déclarées dans depends.yaml sont installées d'abord, "
+            "chacun par son propre job (leur URL est résolue au registre du Hub, "
+            "jeton admin).\n\n"
+            "Mot de passe admin du Hub : HUBCTL_ADMIN_PASSWORD, sinon ADMIN_PASSWORD "
+            "de HUB_base/.env, sinon saisie masquée (terminal interactif). Sans mot de "
+            "passe, l'installation s'arrête avant toute fiche.\n\n"
+            "--dry-run (option globale : hubctl --dry-run app install …) : simulation "
+            "pure — aucun clone, aucune fiche, aucun job.\n\n"
+            "Un échec après le démarrage défait l'installation (conteneurs arrêtés, "
+            "volumes conservés, dossier retiré) : il n'y a pas d'état antérieur à "
+            "restaurer."),
+        epilog=(
+            "Code de sortie : 0 si toutes les apps demandées répondent ; 1 échec "
+            "(Hub, job ou dépendance) ; 2 confirmation refusée ; 4 moteur injoignable "
+            "(ou ancien démon)."),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     _aide_fr(install_parser)
     install_parser.add_argument(
@@ -422,10 +451,12 @@ def _print_update_usage(console) -> None:
     """`hubctl update` sans cible : affiche l'usage, n'exécute rien."""
     console.print("[yellow]hubctl update requiert au moins une cible — rien n'a été exécuté.[/yellow]")
     console.print("[bold]Usage :[/bold]")
-    console.print("  hubctl update hub             # Hub seul")
-    console.print("  hubctl update app-exemple     # une app (slug)")
-    console.print("  hubctl update hub app-exemple # plusieurs cibles")
-    console.print('  hubctl update "*"             # Hub + toutes les apps (alias : all)')
+    console.print("  hubctl update hub               # Hub seul (moteur de jobs)")
+    console.print("  hubctl update app <slug>        # une app (slug APP_SLUG), par le moteur")
+    console.print("  hubctl update monapp autreapp   # plusieurs cibles, l'une après l'autre")
+    console.print("  hubctl update hub monapp        # le Hub, puis les apps")
+    console.print('  hubctl update "*"               # Hub + toutes les apps gérées (alias : all)')
+    console.print("  hubctl update apps-scan         # rapport d'adoption du parc (lecture seule)")
 
 
 def _poll_quit() -> bool:
@@ -600,10 +631,29 @@ def _run(args) -> int:
                 show=args.update_show_source)
         hub_state.set_mode(_update_mode(args))
         try:
-            if not args.targets:
+            targets = list(args.targets or [])
+            # Formes de la livraison 2 : « apps-scan » (rapport d'adoption) et
+            # « app <slug> » ne sont des mots-clé qu'en TÊTE de commande — un
+            # slug ne peut pas les ouvrir (mots réservés).
+            if targets[:1] == ["apps-scan"]:
+                if len(targets) > 1:
+                    print("❌ usage : hubctl update apps-scan — sans autre cible.")
+                    return 2
+                return action_apps_scan(console=console)
+            if targets[:1] == ["app"]:
+                if len(targets) == 1:
+                    print("❌ usage : hubctl update app <slug> — le slug de l'app manque "
+                          "(hubctl update apps-scan les liste).")
+                    return 2
+                if len(targets) > 2:
+                    print("❌ usage : hubctl update app <slug> — une seule app par "
+                          "commande (plusieurs : hubctl update <slug> <slug>).")
+                    return 2
+                targets = [targets[1]]
+            if not targets:
                 _print_update_usage(console)
                 return 1
-            return action_update(console=console, targets=args.targets,
+            return action_update(console=console, targets=targets,
                                  dry_run=global_dry_run, yes=args.update_yes)
         except Exception as e:
             print(f"❌ update a echoue : {e}")

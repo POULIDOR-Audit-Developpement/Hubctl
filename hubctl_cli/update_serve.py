@@ -56,6 +56,9 @@ et engine_tx) :
   le job) qui écrit son verdict au journal ;
 - :func:`create_job` (POST /jobs) : file série globale — 409 tant qu'un
   exécutant vit, demandes d'attente dépassées du même sujet annulées ;
+  jobs ``hub`` et ``app`` (Livraison 2, tâche 10) : la demande d'une
+  transaction d'app (``mode``, ``identity``, ``values``) voyage dans
+  ``request``, sous la garde secrets récursive du journal ;
 - :func:`recover_jobs` : reprise après coupure au démarrage et à chaque
   balayage (60 s) — bascule attestée → retour arrière, sinon
   ``interrupted`` ; attentes expirées (24 h) → ``cancelled`` ;
@@ -156,6 +159,23 @@ _STALE_WAITING_STATES = frozenset(
 RUNNABLE_STATES = frozenset(
     {"queued", "awaiting_approval", "blocked_host_step", "interrupted",
      "rolling_back"})
+
+# Transitions d'attente : pour chaque drapeau de reprise, l'état EXACT où il
+# a un sens et le nom de l'action dans le refus. Ailleurs, il ne serait
+# consommé qu'à la prochaine interruption du job (le job le consomme UNE
+# fois, en reprenant) : un double clic dans la fenêtre de consommation en
+# posait un périmé — la route n'accepte le clic que dans cet état (409 sinon).
+_WAITING_STATES = {"resume": ("interrupted", "reprise"),
+                   "recheck": ("blocked_host_step", "recontrôle")}
+
+# Refus d'un sujet de job d'app à la soumission (démon) : validation
+# minimale, la vraie validation de l'identité vit dans le job.
+_APP_SUBJECT_ERROR = (
+    "subject invalide : un job d'app exige un subject non vide, différent "
+    'de "hub" et sans séparateur de chemin')
+
+# Modes de transaction d'app lus par POST /jobs (défaut `update`).
+_APP_MODES = ("update", "install")
 
 # Recette atelier_serve (vault/backup) : worker UNIQUE + verrou du CYCLE
 # REPAIR (les jobs de mise à jour relèvent de la file du moteur, tâche 13).
@@ -595,12 +615,24 @@ def _is_runnable(job: dict) -> bool:
 
 
 def create_job(journal_root: Path, *, kind: str, subject: str,
-               dry_run: bool = False,
-               auto_approve: bool = False) -> tuple[int, dict]:
+               dry_run: bool = False, auto_approve: bool = False,
+               request: dict | None = None) -> tuple[int, dict]:
     """Soumission d'un job → ``(code, payload)`` (routes POST /jobs).
 
-    - ``kind`` ou ``subject`` autre que ``hub`` → ``(400, {"erreur":
-      "non géré par cette livraison"})`` (lot 1 = mise à jour du Hub) ;
+    - ``kind`` ∈ ``{"hub", "app"}``, autre nature → ``(400, {"erreur":
+      "non géré par cette livraison"})`` ; un job ``hub`` exige
+      ``subject == "hub"`` (même 400 sinon) ; un job ``app`` exige un
+      ``subject`` non vide, différent de ``"hub"`` et sans séparateur de
+      chemin (il sert de nom au dossier du job) → ``(400, {"erreur":
+      "subject invalide…"})`` — validation MINIMALE : la vraie validation
+      de l'identité d'une app vit dans le job ;
+    - ``request`` (demande de transaction d'app : ``mode``, ``identity``,
+      ``values``…) est fusionné avec les drapeaux, qui sont rangés AU PREMIER
+      NIVEAU de la demande et font foi sur toute clé homonyme — c'est là que
+      les lisent ``_is_runnable`` (``RUNNABLE_STATES``) et ``execute`` ;
+    - une demande qui transporterait un secret (garde récursive du journal,
+      :func:`engine_journal._refuse_secrets`) → ``(400, {"erreur": …})``,
+      refus AVANT toute écriture ;
     - un exécutant vivant → ``(409, {"detail": "un job est déjà en
       cours", "job": <vue>})`` — file série globale ;
     - un cycle de réparation ``running`` FRAIS sur le disque (one-shot
@@ -612,13 +644,24 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
     - sinon, toute demande d'attente dépassée du même sujet (``queued``,
       ``awaiting_approval``, ``blocked_host_step``, ``interrupted``) est
       ``cancelled`` et son espace de travail supprimé ;
-    - le job est créé (``queued``), la demande (dry_run, auto_approve)
-      voyage dans ``request`` — le payload du job doit tout porter (spec
-      §7-0) ; retour ``(202, {"job": job_view(...)})`` immédiat : c'est
-      l'ouvrier qui lance l'exécutant.
+    - le job est créé (``queued``) ; le payload du job doit tout porter
+      (spec §7-0) ; retour ``(202, {"job": job_view(...)})`` immédiat :
+      c'est l'ouvrier qui lance l'exécutant.
     """
-    if kind != "hub" or subject != "hub":
+    if kind not in ("hub", "app"):
         return 400, {"erreur": "non géré par cette livraison"}
+    if kind == "hub":
+        if subject != "hub":
+            return 400, {"erreur": "non géré par cette livraison"}
+    elif (not isinstance(subject, str) or not subject or subject == "hub"
+          or "/" in subject or "\\" in subject):
+        return 400, {"erreur": _APP_SUBJECT_ERROR}
+    request = {**dict(request or {}),
+               "dry_run": bool(dry_run), "auto_approve": bool(auto_approve)}
+    try:
+        engine_journal._refuse_secrets(request)
+    except ValueError as error:  # même garde que le journal, en 400 propre
+        return 400, {"erreur": str(error)}
     root = Path(journal_root)
     busy = _active_runner_job(root)
     if busy is not None:
@@ -633,13 +676,49 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
         if (str(stale.get("subject") or "") == subject
                 and str(stale.get("state") or "") in _STALE_WAITING_STATES):
             stale_id = str(stale.get("id") or "")
+            _undo_prepare_tags(root, stale_id)
             engine_journal.set_state(root, stale_id, "cancelled",
                                      error="remplacé par une nouvelle demande")
             shutil.rmtree(work_root / stale_id, ignore_errors=True)
     job = engine_journal.create_job(
-        root, kind=kind, subject=subject,
-        request={"dry_run": bool(dry_run), "auto_approve": bool(auto_approve)})
+        root, kind=kind, subject=subject, request=request)
     return 202, {"job": job_view(job, journal_root=root)}
+
+
+def _app_request(body: dict) -> tuple[dict | None, str | None]:
+    """Champs de transaction d'app du body de POST /jobs → ``(request,
+    None)``, ou ``(None, erreur)`` quand l'enveloppe est mal formée.
+
+    - ``mode`` : ``"update"`` (défaut, posé explicitement dans la demande)
+      ou ``"install"`` ; toute autre valeur, absente du domaine ou d'un
+      autre type → erreur ;
+    - ``identity`` : objet, repris tel quel ;
+    - ``values`` : objet de chaînes, repris tel quel.
+
+    Absents, ``identity`` et ``values`` ne sont pas inventés ; présents et
+    d'un autre type que leur contrat (``null`` compris) → erreur. Aucune
+    transformation : la garde secrets du journal s'applique à la soumission
+    (:func:`create_job`) et la vraie validation de l'identité vit dans le
+    job. Retourne le message d'erreur seul — la route le pose en
+    ``{"erreur": …}`` avec un 400."""
+    mode = body.get("mode", "update")
+    if not isinstance(mode, str) or mode not in _APP_MODES:
+        return None, ('body JSON invalide : {"mode": "update"|"install"} '
+                      "attendu")
+    request: dict = {"mode": mode}
+    if "identity" in body:
+        identity = body["identity"]
+        if not isinstance(identity, dict):
+            return None, 'body JSON invalide : {"identity": {...}} attendu'
+        request["identity"] = identity
+    if "values" in body:
+        values = body["values"]
+        if not isinstance(values, dict) or not all(
+                isinstance(value, str) for value in values.values()):
+            return None, ('body JSON invalide : {"values": {"CLÉ": "valeur", '
+                          "...}} attendu")
+        request["values"] = values
+    return request, None
 
 
 def job_view(job: dict, *, journal_root: Path,
@@ -721,11 +800,26 @@ def recover_jobs(journal_root: Path) -> list[str]:
             if updated is None:
                 continue
             if (now - updated).total_seconds() > _JOB_EXPIRE_AFTER:
+                _undo_prepare_tags(root, job_id)
                 engine_journal.set_state(root, job_id, "cancelled",
                                          error="expiré après 24 h d'attente")
                 shutil.rmtree(work_root / job_id, ignore_errors=True)
                 handled.append(job_id)
     return handled
+
+
+def _undo_prepare_tags(journal_root: Path, job_id: str) -> None:
+    """Job annulé ou expiré SANS avoir été appliqué : sa préparation a pu
+    poser des étiquettes de retour arrière — et ``:latest`` désigner un build
+    non approuvé. Le démon les défait (au mieux : jamais une annulation en
+    échec pour une étiquette). Un job qui a atteint son point de restauration
+    n'est pas touché (:func:`engine_tx.undo_rollback_tags`)."""
+    try:
+        pat = engine_git.load_source_config(Path(journal_root).parent).pat
+        engine_tx.undo_rollback_tags(Path(journal_root), job_id,
+                                     secrets=(pat,) if pat else ())
+    except Exception:
+        pass
 
 
 def _next_runnable_job(journal_root: Path) -> dict | None:
@@ -1177,7 +1271,18 @@ class UpdateHandler(BaseHTTPRequestHandler):
 
     def _jobs_post(self, route: str) -> None:
         """POST /jobs (soumission) et /jobs/<id>/{approve,recheck,resume,
-        cancel} (transitions d'attente) — même auth que /update/*."""
+        cancel} (transitions d'attente) — même auth que /update/*.
+
+        ``resume`` n'est accepté que sur un job ``interrupted``, ``recheck``
+        que sur un job ``blocked_host_step`` : ailleurs 409 (le détail dit
+        l'état courant et l'état attendu), rien n'est écrit — posé hors de
+        son état d'attente, le drapeau resterait sans consommateur jusqu'à la
+        prochaine interruption du job.
+
+        Soumission d'un job d'app : le body porte en plus ``mode``,
+        ``identity`` et ``values`` (:func:`_app_request`), repris tels quels
+        dans la demande du job. Un job ``hub`` ne les lit pas — sa demande
+        reste exactement celle de la livraison 1 (les drapeaux seuls)."""
         parts = [part for part in route.split("/") if part]
         journal = self.server.journal_root
         if len(parts) == 1:
@@ -1185,12 +1290,19 @@ class UpdateHandler(BaseHTTPRequestHandler):
             if body is None:
                 return self._send_json(
                     400, {"erreur": "body JSON invalide : objet attendu"})
+            kind = str(body.get("kind") or "")
+            request: dict | None = None
+            if kind == "app":
+                request, erreur = _app_request(body)
+                if erreur is not None:
+                    return self._send_json(400, {"erreur": erreur})
             code, payload = create_job(
                 journal,
-                kind=str(body.get("kind") or ""),
+                kind=kind,
                 subject=str(body.get("subject") or ""),
                 dry_run=bool(body.get("dry_run", False)),
-                auto_approve=bool(body.get("auto_approve", False)))
+                auto_approve=bool(body.get("auto_approve", False)),
+                request=request)
             return self._send_json(code, payload)
         action = parts[2] if len(parts) > 2 else ""
         if action not in ("approve", "recheck", "resume", "cancel"):
@@ -1206,10 +1318,21 @@ class UpdateHandler(BaseHTTPRequestHandler):
             # jamais l'arrêt d'un exécutant vivant : le job seul décide
             if str(job.get("state")) in ("running", "rolling_back"):
                 return self._send_json(409, {"detail": "job en cours : annulation impossible"})
+            _undo_prepare_tags(journal, job_id)
             updated = engine_journal.set_state(journal, job_id, "cancelled",
                                                error="annulé")
             shutil.rmtree(self.server.work_root / job_id, ignore_errors=True)
             return self._send_json(200, job_view(updated, journal_root=journal))
+        if action in _WAITING_STATES:
+            # le clic n'a de sens que dans l'état d'attente de son drapeau :
+            # posé ailleurs, celui-ci resterait sans consommateur jusqu'à la
+            # prochaine interruption du job
+            expected, label = _WAITING_STATES[action]
+            state = str(job.get("state"))
+            if state != expected:
+                return self._send_json(
+                    409, {"detail": f"job en {state} : {label} impossible — "
+                                    f"le job doit être en {expected}"})
         body = self._read_json_object() or {}
         request = dict(job.get("request") or {})
         if action == "approve":
@@ -1220,8 +1343,9 @@ class UpdateHandler(BaseHTTPRequestHandler):
                                     "{\"values\": {...}} attendu"})
             # revue I4 : jamais de secret dans les valeurs d'approbation —
             # même garde que create_job (_refuse_secrets), refus AVANT
-            # toute écriture (job.json ne transporte pas de clé
-            # pat/password/token/secret non vide)
+            # toute écriture (job.json ne transporte ni clé
+            # pat/password/passwd/token/secret(s) non vide, ni valeur à
+            # forme de jeton — GitHub, ou URL avec identifiants)
             try:
                 engine_journal._refuse_secrets(
                     {str(key): value for key, value in values.items()})

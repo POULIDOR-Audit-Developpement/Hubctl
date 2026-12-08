@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
+import io
 import os
+import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
 from hubctl_cli import actions, env_manager
+from hubctl_cli import engine_client
+from hubctl_cli import engine_identity as ident
+from hubctl_cli import engine_proc
+from hubctl_cli.tests import engine_helpers as helpers
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +26,39 @@ def _stop_poll_worker():
     yield
     from hubctl_cli import menu
     menu.stop_poll_worker()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_engine(monkeypatch):
+    """Aucun test de ce fichier ne parle à un démon réel ni à Docker : la
+    découverte du démon (``connect()``) et l'exécuteur du moteur
+    (``engine_proc.run``) lèvent, sauf si le test leur substitue un client
+    espion (:func:`_engine`) ou le parc d'une fixture (:func:`_park`). Le
+    parc de développement peut avoir un démon vivant — jamais touché."""
+    def forbidden(what):
+        def fail(*_a, **_k):
+            raise AssertionError(f"{what} : rien de réel dans les tests "
+                                 "— substituez un espion (_engine, _park)")
+        return fail
+    monkeypatch.setattr(engine_client, "connect", forbidden("connect()"))
+    monkeypatch.setattr(engine_proc, "run", forbidden("engine_proc.run"))
+    monkeypatch.setattr(engine_proc, "probe_json", forbidden("engine_proc.probe_json"))
+
+
+def test_no_real_engine_guard_is_active(monkeypatch, tmp_path):
+    """La garde autouse de ce fichier est en place : sans substitution, un
+    appel réel à la découverte du démon ou à l'exécuteur du moteur lève —
+    jamais le démon vivant du parc de développement (jeton lisible sur
+    disque), jamais Docker.
+
+    Le test reste inoffensif si la garde manquait : la découverte s'arrête
+    avant toute sonde (``resolve_base_url`` ne renvoie aucun candidat) et la
+    commande est ``true``."""
+    monkeypatch.setattr(engine_client, "resolve_base_url", lambda **_kw: None)
+    with pytest.raises(AssertionError, match="rien de réel"):
+        engine_client.connect()
+    with pytest.raises(AssertionError, match="rien de réel"):
+        engine_proc.run(["true"], log_path=tmp_path / "run.log")
 
 
 
@@ -54,18 +94,6 @@ def test_app_make_passes_compose_progress_quiet():
     assert env["COMPOSE_PROGRESS"] == "quiet"
     # le reste de l'environnement est conservé (PATH, DOCKER_HOST, tokens…)
     assert set(os.environ) <= set(env)
-
-
-# ── Tâche 16 : le Hub ne passe plus par l'ancien chemin in-process ──────────
-
-
-def test_update_targets_never_handles_hub_in_process():
-    """`_update_targets_pool` recevant ["hub"] lève ValueError : le Hub est
-    mis à jour PAR le moteur (`action_update_hub_via_engine`, livraison 1),
-    jamais par l'ancien flux stop→pull→build→up in-process (le Hub ne passe
-    plus par ce chemin, spec §6 — un seul chemin de code)."""
-    with pytest.raises(ValueError):
-        actions._update_targets_pool(_mock_console(), ["hub"], dry_run=True)
 
 
 def test_disk_guard_blocks_when_critical():
@@ -322,94 +350,632 @@ def test_cleanup_orphan_tests_only_targets_hubctl_projects(monkeypatch):
     assert "integration-test" not in cleaned, "Le projet étranger integration-test ne doit PAS être nettoyé"
 
 
-# ── action_update (Lot 2 : flux séquentiel + rollback) ──
+# ── action_update : mise à jour par le moteur (tâche 12, livraison 2) ──
+
+# ── Plan d'app : render_app_plan (tâche 12, livraison 2) ──
+# Formateur pur du plan que le moteur attache à un job d'app. Les clés
+# spécifiques d'une app (identity, socle, warnings) sont celles que les
+# tâches 6 à 9 produisent ; toute section absente est simplement omise.
 
 
-# ── action_update : ciblage hub | <slug> | * / all ──
+def _app_plan(**overrides) -> dict:
+    """Plan d'app factice complet (versions, identité résolue, socle,
+    fusion du .env, étapes hôte) ; ``overrides`` remplacent une section."""
+    plan = {
+        "subject": "monapp", "from_version": "4.10.0", "to_version": "4.11.0",
+        "identity": {"folder": "Mon_App", "app_slug": "monapp",
+                     "compose_project": "mon_app",
+                     "remote_url": "https://exemple.test/org/monapp.git",
+                     "path": "/parc/APPS/Mon_App"},
+        "socle": {"pin": "2.46.0", "resolved": "2.46.0"},
+        "env": {"added": ["NEW_KEY"], "removed": ["OLD_KEY"],
+                "missing_required": []},
+        "host_steps": [{"id": "unit:exemple.service",
+                        "detail": "gabarit modifié"}],
+    }
+    plan.update(overrides)
+    return plan
 
 
-def _apps(*names):
-    return [
-        actions.hub_state.AppInfo(
-            name=n, path=Path(n), version="1.0.0", git_dirty=False, size_bytes=0)
-        for n in names
-    ]
+def test_render_app_plan_shows_identity_and_socle():
+    """Le plan d'app montre les versions de → à, l'identité résolue (dossier
+    réel signalé quand il diffère du slug, projet compose, source), le socle
+    (pin → résolu), la fusion du ``.env`` et les étapes hôte."""
+    env = {"added": ["NEW_KEY"], "removed": ["OLD_KEY"],
+           "missing_required": ["SMTP_HOST"]}
+    text = actions.render_app_plan(_app_plan(env=env))
+    assert text.splitlines()[0] == "plan : monapp — 4.10.0 → 4.11.0"
+    assert "APPS/Mon_App" in text and "diffère du slug" in text
+    assert "projet compose : mon_app" in text
+    assert "source : https://exemple.test/org/monapp.git" in text
+    assert "socle : pin 2.46.0" in text and "résolu" in text
+    assert ".env ajouté : NEW_KEY" in text
+    assert ".env retiré : OLD_KEY" in text
+    assert ".env obligatoire manquant : SMTP_HOST" in text
+    assert "étape hôte : unit:exemple.service — gabarit modifié" in text
 
 
-def test_resolve_update_targets_joker_selectionne_tout(monkeypatch):
-    monkeypatch.setattr(actions.hub_state, "get_active_apps",
-                        lambda: _apps("app-exemple", "suivi-exemple"))
-    resolved, all_requested = actions._resolve_update_targets(["*"])
-    assert resolved == ["hub", "app-exemple", "suivi-exemple"]
-    assert all_requested is True
+def test_render_app_plan_does_not_flag_folder_equal_to_slug():
+    """Dossier = slug : rien n'est signalé — l'écart ne s'affiche que s'il
+    existe (12 apps réelles concernées, Review Focus 1)."""
+    identity = {**_app_plan()["identity"], "folder": "monapp"}
+    text = actions.render_app_plan(_app_plan(identity=identity))
+    assert "APPS/monapp" in text and "diffère" not in text
 
 
-def test_resolve_update_targets_alias_all(monkeypatch):
-    monkeypatch.setattr(actions.hub_state, "get_active_apps", lambda: _apps("app-exemple"))
-    resolved, all_requested = actions._resolve_update_targets(["all"])
-    assert resolved == ["hub", "app-exemple"]
-    assert all_requested is True
+def test_render_app_plan_unresolved_socle_and_warnings():
+    """Socle non résolu et avertissements du moteur : affichés — la CLI ne
+    fait qu'afficher, le moteur (tâches 6 à 9) les produit."""
+    plan = _app_plan(socle={"pin": "2.46.0", "resolved": None},
+                     warnings=["base non couverte par la sauvegarde",
+                               {"code": "base_exotic", "detail": "port 5432 hors postgres"}],
+                     env={"added": [], "removed": [], "missing_required": []},
+                     host_steps=[])
+    text = actions.render_app_plan(plan)
+    assert "socle : pin 2.46.0" in text and "non résolu" in text
+    assert "Avertissements :" in text
+    assert "base non couverte par la sauvegarde" in text
+    assert "port 5432 hors postgres" in text
 
 
-def test_resolve_update_targets_melange_joker_et_cible(monkeypatch):
-    monkeypatch.setattr(actions.hub_state, "get_active_apps", lambda: _apps("app-exemple"))
-    resolved, all_requested = actions._resolve_update_targets(["hub", "*"])
-    assert resolved == ["hub", "app-exemple"]
-    assert all_requested is True
+def test_render_app_plan_tolerates_missing_sections():
+    """Un plan réduit (moteur ancien, court-circuit « déjà à jour ») ne lève
+    jamais : seules les sections présentes s'affichent."""
+    text = actions.render_app_plan({"from_version": "4.10.0",
+                                    "to_version": "4.10.0"})
+    assert text == "plan : ? — 4.10.0 → 4.10.0"
+    assert actions.render_app_plan({}) == "plan : ? — ? → ?"
 
 
-def test_resolve_update_targets_slug_et_hub_deduplique(monkeypatch):
-    monkeypatch.setattr(actions.hub_state, "get_active_apps",
-                        lambda: _apps("app-exemple", "suivi-exemple"))
-    resolved, all_requested = actions._resolve_update_targets(["app-exemple", "hub", "app-exemple"])
-    assert resolved == ["app-exemple", "hub"]
-    assert all_requested is False
+# ── action_update_app_via_engine ──
+# L'identité est résolue par la CLI à la soumission (lecture seule), le
+# marqueur d'atelier est refusé AVANT toute soumission, la demande du job
+# porte {mode, identity}. Le parc vient de helpers.make_app_parc ; docker
+# n'est jamais appelé (exécuteur factice), git tourne sur les dépôts locaux.
 
 
-def test_resolve_update_targets_inconnue_leve_erreur(monkeypatch):
-    monkeypatch.setattr(actions.hub_state, "get_active_apps", lambda: _apps("app-exemple"))
-    with pytest.raises(ValueError) as ei:
-        actions._resolve_update_targets(["nope"])
-    msg = str(ei.value)
-    assert "nope" in msg
-    assert "hub" in msg and "app-exemple" in msg  # cibles valides listées
-    assert '"*"' in msg  # astuce guillemets pour éviter l'expansion du glob
+def _console() -> Console:
+    """Console rich réelle capturée (aucun terminal) : le rendu du markup et
+    des tableaux est celui de la CLI."""
+    return Console(file=io.StringIO(), width=200, force_terminal=False)
+
+
+def _console_text(con: Console) -> str:
+    return con.file.getvalue()
+
+
+class _ParkRunner:
+    """Exécuteur de test (contrat ``engine_proc.run``) : ``git`` passe par un
+    vrai sous-processus sur les dépôts LOCAUX de la fixture, tout le reste
+    (docker…) est un succès factice à sortie programmée. Rien n'est
+    journalisé (``log_path`` ignoré)."""
+
+    def __init__(self, stdout: str = "") -> None:
+        self.stdout = stdout
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd, *, log_path, cwd=None, env=None, timeout=600.0,
+                 capture=False, **_kw):
+        self.calls.append(list(cmd))
+        if cmd and cmd[0] == "git":
+            result = subprocess.run(
+                cmd, cwd=str(cwd) if cwd is not None else None, env=env,
+                capture_output=True, text=True, timeout=30)
+            return engine_proc.CmdResult(returncode=result.returncode,
+                                         stdout=result.stdout)
+        return engine_proc.CmdResult(returncode=0, stdout=self.stdout)
+
+
+def _park(monkeypatch, fx, *, live: str = "") -> _ParkRunner:
+    """Pointe la CLI sur le parc de la fixture (racine du parc) et branche
+    l'exécuteur factice — ``live`` est la sortie de ``docker ps``."""
+    monkeypatch.setattr(actions.hub_state, "PARC_ROOT", fx.parc)
+    runner = _ParkRunner(stdout=live)
+    monkeypatch.setattr(engine_proc, "run", runner)
+    return runner
+
+
+class _SpyClient:
+    """Client espion du moteur (aucun réseau) : ``created`` est la liste des
+    demandes reçues par ``create_job`` ; ``calls`` journalise l'ordre des
+    appels (``create:<subject>``, ``get:<job>``…) ; le job mène au verdict
+    ``succeeded`` et sert ``plan`` à l'approbation."""
+
+    def __init__(self, sent: list | None = None, *, plan: dict | None = None,
+                 states: list | None = None) -> None:
+        self.created = sent if sent is not None else []
+        self.calls: list[str] = []
+        self.plan = plan if plan is not None else _app_plan()
+        self.states = list(states) if states is not None else [
+            "awaiting_approval", "running", "succeeded"]
+        self.approvals: list[dict] = []
+        self.approved = False
+
+    def create_job(self, kind, subject, *, dry_run=False, auto_approve=False,
+                   request=None):
+        self.created.append({"kind": kind, "subject": subject,
+                             "dry_run": dry_run, "auto_approve": auto_approve,
+                             "request": request})
+        job_id = f"job-{len(self.created)}"
+        self.calls.append(f"create:{subject}")
+        return 202, {"job": {"id": job_id, "state": "queued",
+                             "plan": None, "request": {}}}
+
+    def get_job(self, job_id):
+        self.calls.append(f"get:{job_id}")
+        state = self.states.pop(0) if self.states else "succeeded"
+        return {"id": job_id, "state": state, "plan": self.plan,
+                "request": {}, "verdict": {"detail": f"verdict : {state}"}}
+
+    def events(self, job_id, *, after=0):     # le journal avance : pas de veille
+        return [{"seq": after + 1, "type": "state_changed", "state": None,
+                 "step": None}]
+
+    def approve(self, job_id, values):
+        self.approved = True
+        self.approvals.append(dict(values))
+        return 200, {"id": job_id}
+
+    def cancel(self, job_id):
+        return 200, {"id": job_id}
+
+
+def _spy_client(sent: list, **kw) -> _SpyClient:
+    """Client espion : enregistre dans ``sent`` les requêtes soumises, pose
+    un verdict ``succeeded``."""
+    return _SpyClient(sent, **kw)
+
+
+def _fake_client(plan: dict | None = None, **kw) -> _SpyClient:
+    """Client espion servant ``plan`` ; ``created`` = requêtes reçues."""
+    return _SpyClient(None, plan=plan, **kw)
+
+
+def test_update_app_workshop_refused_before_submission(tmp_path, monkeypatch):
+    """Un atelier actif (marqueur ``.workshop.env``) sur la cible : refus
+    AVANT soumission, retour 1, remède — le moteur n'est jamais sollicité."""
+    fx = helpers.make_app_parc(tmp_path)
+    (fx.app_dir / ".workshop.env").write_text("X=1\n")
+    _park(monkeypatch, fx)
+    sent = []
+    out = _console()
+    rc = actions.action_update_app_via_engine(out, "monapp",
+                                              client=_spy_client(sent), yes=True)
+    assert rc == 1 and sent == [] and "atelier" in _console_text(out)
+    assert "hubctl atelier --close-all" in _console_text(out)   # le remède est donné
+
+
+def test_update_app_unknown_slug_prints_detail_and_remedy(tmp_path, monkeypatch):
+    """Slug inconnu : l':class:`ident.IdentityError` devient un message
+    lisible (``detail``) avec son ``remedy`` ; retour 1, RIEN de soumis."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    sent = []
+    out = _console()
+    rc = actions.action_update_app_via_engine(out, "absente",
+                                              client=_spy_client(sent), yes=True)
+    text = _console_text(out)
+    assert rc == 1 and sent == []
+    assert "APP_SLUG=absente" in text                  # le détail
+    assert "hubctl update apps-scan" in text           # le remède
+
+
+def test_update_app_submits_the_resolved_identity(tmp_path, monkeypatch):
+    """La demande du job porte ``mode=update`` et l'identité RÉSOLUE (dossier
+    réel, projet compose, source, slug, chemin) — les cinq clés que le moteur
+    valide ; le job est ``kind=app`` pour le slug demandé."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    sent = []
+    out = _console()
+    rc = actions.action_update_app_via_engine(out, "monapp",
+                                              client=_spy_client(sent), yes=True)
+    assert rc == 0
+    assert len(sent) == 1
+    assert sent[0]["kind"] == "app" and sent[0]["subject"] == "monapp"
+    assert sent[0]["dry_run"] is False and sent[0]["auto_approve"] is False
+    assert sent[0]["request"]["mode"] == "update"
+    assert sent[0]["request"]["identity"] == helpers.identity_request_of(fx)
+    assert set(sent[0]["request"]["identity"]) == set(ident.REQUEST_KEYS)
+    out_text = _console_text(out)
+    assert "4.10.0 → 4.11.0" in out_text             # le plan d'app s'affiche
+    assert "APPS/Mon_App" in out_text               # … avec l'identité résolue
+
+
+def test_update_app_divergent_folder_submits_real_folder(tmp_path, monkeypatch):
+    """Dossier ≠ slug : la demande nomme le VRAI dossier et le VRAI projet
+    compose (le conteneur vivant), jamais un projet déduit du slug."""
+    fx = helpers.make_app_parc(tmp_path, folder="Mon_App", slug="mon-app")
+    _park(monkeypatch, fx, live=json.dumps(
+        {"Labels": "com.docker.compose.project=projet-reel,"
+                   "com.docker.compose.project.working_dir=" + str(fx.app_dir)}))
+    sent = []
+    rc = actions.action_update_app_via_engine(_console(), "mon-app",
+                                              client=_spy_client(sent), yes=True)
+    assert rc == 0
+    identity = sent[0]["request"]["identity"]
+    assert sent[0]["subject"] == "mon-app"
+    assert (identity["folder"], identity["compose_project"]) == ("Mon_App", "projet-reel")
+    assert identity["app_slug"] == "mon-app"
+
+
+def test_update_app_dry_run_auto_approves(tmp_path, monkeypatch):
+    """``--dry-run`` : le job part en auto-approbation (rien ne sera touché),
+    exactement comme pour le Hub."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    fake = _fake_client(states=["preparing", "succeeded"])
+    assert actions.action_update_app_via_engine(
+        _console(), "monapp", dry_run=True, client=fake, yes=False,
+        isatty=lambda: False) == 0
+    assert fake.created[0]["dry_run"] is True
+    assert fake.created[0]["auto_approve"] is True and fake.approved is False
+
+
+# ── action_apps_scan : rapport d'adoption du parc ──
+
+
+def _tree(root: Path) -> dict[str, tuple[int, int]]:
+    """Empreinte d'un arbre : {chemin relatif: (taille, mode)} de chaque
+    fichier — pour prouver qu'un scan n'écrit rien."""
+    snapshot: dict[str, tuple[int, int]] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            stat = path.stat()
+            snapshot[str(path.relative_to(root))] = (stat.st_size, stat.st_mode)
+    return snapshot
+
+
+def test_apps_scan_prints_table_counts_and_manual_apps(tmp_path, monkeypatch):
+    """``hubctl update apps-scan`` : un dossier par app — ``dossier | slug |
+    projet compose | remote | atelier | arbre | état`` —, des compteurs, puis
+    les apps « à reprendre à la main » avec leur raison. Retour 0 : c'est un
+    rapport, une app non gérée n'est pas une erreur de la commande. Rien
+    n'est écrit (lecture seule)."""
+    fx = helpers.make_app_parc(tmp_path)
+    (fx.app_dir / ".workshop.env").write_text("X=1\n")        # atelier actif
+    apps = fx.app_dir.parent
+    legacy = apps / "legacyapp"                               # compose + Makefile, pas de .git
+    legacy.mkdir()
+    (legacy / "docker-compose.yml").write_text("services: {}\n")
+    (legacy / "Makefile").write_text("up:\n\t@echo up\n")
+    (apps / "docs").mkdir()                                   # ni compose ni Makefile
+    _park(monkeypatch, fx)
+    before = _tree(fx.parc)
+
+    out = _console()
+    rc = actions.action_apps_scan(out)
+    text = _console_text(out)
+
+    assert rc == 0
+    assert _tree(fx.parc) == before                           # rien n'est écrit
+    for column in ("dossier", "slug", "projet compose", "remote", "atelier",
+                   "arbre", "état"):
+        assert column in text
+    # l'app gérée : son identité résolue, l'atelier signalé, l'arbre propre
+    assert "monapp" in text and "gérée" in text
+    assert fx.remote_app.name in text                       # la source
+    # les apps à reprendre à la main, avec leur raison
+    assert "à reprendre à la main" in text
+    assert "legacyapp" in text and "pas de dépôt git" in text
+    assert "docs" in text and "pas une app" in text
+    # les compteurs
+    assert "3 dossiers" in text and "1 gérée" in text
+    assert "2 à reprendre à la main" in text and "1 en atelier" in text
+    assert "0 à l'arbre modifié" in text
+    # sur un terminal étroit, la source se replie mais n'est jamais tronquée
+    narrow = _console()
+    narrow.width = 100
+    assert actions.action_apps_scan(narrow) == 0
+    assert fx.remote_app.name in _console_text(narrow)
+    assert "…" not in _console_text(narrow)
+
+
+def test_apps_scan_flags_dirty_tree(tmp_path, monkeypatch):
+    """Un fichier SUIVI modifié signale l'arbre « modifié » (les non suivis,
+    comme le ``.env``, ne comptent pas) ; l'app reste gérée."""
+    fx = helpers.make_app_parc(tmp_path)
+    (fx.app_dir / "VERSION").write_text("0.0.1\n")           # suivi, modifié
+    _park(monkeypatch, fx)
+    out = _console()
+    assert actions.action_apps_scan(out) == 0
+    text = _console_text(out)
+    assert "modifié" in text and "gérée" in text
+    assert "propre" not in text
+
+
+def test_apps_scan_without_apps_dir_reports_nothing(tmp_path, monkeypatch):
+    """Parc sans dossier ``APPS/`` (clone neuf) : rapport vide, retour 0,
+    aucune erreur."""
+    _park(monkeypatch, SimpleNamespace(parc=tmp_path / "parc"))
+    out = _console()
+    assert actions.action_apps_scan(out) == 0
+    text = _console_text(out)
+    assert "Aucun dossier" in text and "0 dossier" in text
+
+
+# ── action_update : un seul chemin, par le moteur ──
+# Le Hub passe par le moteur (une fois, bloquant) ; toute autre cible est une
+# app soumise l'une après l'autre (le moteur est sériel) ; `*`/`all` prend
+# les apps gérées du scan d'adoption. L'ancien pool parallèle est retiré.
+
+
+def _two_app_park(tmp_path: Path):
+    """Un parc de test avec DEUX apps gérées (l'une à dossier ≠ slug) :
+    ``(première fixture, racine du parc)``."""
+    first = helpers.make_app_parc(tmp_path / "one", folder="monapp", slug="monapp")
+    second = helpers.make_app_parc(tmp_path / "two", folder="Mon_App", slug="mon-app")
+    shutil.move(str(second.app_dir), str(first.app_dir.parent / "Mon_App"))
+    return first
+
+
+def _no_host_checks(monkeypatch) -> None:
+    """Ni garde disque ni clés JWT : ces tests ne touchent qu'au dispatch."""
+    monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
+    monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
+
+
+def _engine(monkeypatch, fake) -> None:
+    """Le démon « découvert » est le client espion — aucun réseau."""
+    monkeypatch.setattr(engine_client, "connect", lambda: fake)
+
+
+def _hub_spy(monkeypatch, calls: list, rc: int = 0):
+    """Remplace la mise à jour du Hub par un espion (jamais de réseau)."""
+    def fake_engine(con, **kw):
+        calls.append(kw)
+        return rc
+    monkeypatch.setattr(actions, "action_update_hub_via_engine", fake_engine)
+
+
+def _subjects(sent: list[dict]) -> list[str]:
+    return [job["subject"] for job in sent]
+
+
+def test_legacy_parallel_path_is_gone():
+    """Un seul chemin de code : l'ancien chemin CLI de mise à jour des apps
+    n'existe plus — ni sa résolution des cibles, ni son pool parallèle, ni
+    le worker stop → pull → build → up in-process, ni ses utilitaires git,
+    son retour arrière et son choix de cible make, restés sans appelant. Le
+    retour manuel reviendra par un job ``kind=rollback`` (livraison
+    ultérieure), écrit depuis ses tests."""
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _update_targets_pool  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _resolve_update_targets  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _update_target  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _rollback  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _git_up_to_date  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _ensure_branch_attached  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _up_target_for  # noqa: F401
+
+
+def test_legacy_install_helpers_are_gone():
+    """Le déploiement d'une app passe par le moteur (livraison 2, tâche 13) :
+    les helpers d'installation restés sans appelant n'existent plus — ni la
+    garantie des images du socle ni le lien de contexte de build ``socle``
+    (le moteur a ses propres ``_ensure_socle_images`` et son work space
+    résout ``../../HUBsocle`` naturellement), ni leur sonde ``docker image
+    inspect`` et leur budget, ni le validateur de nom de l'ancienne
+    détection de configuration."""
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _ensure_socle_image  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _ensure_socle_context  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import _docker_image_exists  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import INSTALL_SOCLE_TIMEOUT  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import valid_app_name  # noqa: F401
+    with pytest.raises(ImportError):
+        from hubctl_cli.actions import APP_NAME_RE  # noqa: F401
+
+
+def test_update_multi_targets_runs_sequential_jobs(tmp_path, monkeypatch):
+    """Deux slugs → deux jobs ``app``, soumis L'UN APRÈS L'AUTRE (le moteur
+    est sériel : le second n'est soumis qu'après le verdict du premier),
+    dans l'ordre des cibles."""
+    fx = _two_app_park(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    sent: list[dict] = []
+    fake = _spy_client(sent)
+    _engine(monkeypatch, fake)
+    rc = actions.action_update(_console(), ["monapp", "mon-app"], yes=True)
+    assert rc == 0
+    assert _subjects(sent) == ["monapp", "mon-app"]
+    assert all(job["kind"] == "app" for job in sent)
+    second = fake.calls.index("create:mon-app")
+    last_of_first = max(i for i, call in enumerate(fake.calls)
+                        if call.startswith("get:job-1"))
+    assert last_of_first < second, "le 2e job attend le verdict du 1er"
+
+
+def test_update_counts_app_failures_and_continues(tmp_path, monkeypatch):
+    """Une app en échec ne bloque pas la suivante ; le retour est le nombre
+    d'échecs (comme l'ancien pool)."""
+    fx = _two_app_park(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    sent: list[dict] = []
+    fake = _spy_client(sent)
+    _engine(monkeypatch, fake)
+
+    def scripted(job_id):
+        """Le premier job échoue ; le second mène au verdict ``succeeded``."""
+        job = _SpyClient.get_job(fake, job_id)
+        if job_id == "job-1" and job["state"] == "succeeded":
+            job["state"] = "failed"
+        return job
+
+    monkeypatch.setattr(fake, "get_job", scripted)
+    rc = actions.action_update(_console(), ["monapp", "mon-app"], yes=True)
+    assert rc == 1
+    assert _subjects(sent) == ["monapp", "mon-app"]
+
+
+@pytest.mark.parametrize("terminal, expected", [
+    ("succeeded", 0), ("failed", 1), ("rolled_back", 3)])
+def test_update_single_app_returns_the_engine_code(tmp_path, monkeypatch, terminal, expected):
+    """Une cible app SEULE rend le code du moteur, comme ``update hub`` —
+    décision du mainteneur (08/12) : un retour arrière (3) doit se
+    distinguer d'un échec sec (1) pour le script d'un admin. Héritée de
+    l'ancienne CLI, la réduction en « nombre d'échecs » masquait le retour
+    arrière ; la doc de la livraison 2 décrivait déjà l'alignement."""
+    fx = _two_app_park(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    fake = _spy_client([])
+    _engine(monkeypatch, fake)
+
+    def scripted(job_id):
+        job = _SpyClient.get_job(fake, job_id)
+        if job["state"] == "succeeded":
+            job["state"] = terminal
+        return job
+
+    monkeypatch.setattr(fake, "get_job", scripted)
+    assert actions.action_update(_console(), ["monapp"], yes=True) == expected
+
+
+def test_update_single_app_keeps_engine_codes_that_stop_the_series(tmp_path, monkeypatch):
+    """Les codes qui arrêtent la série (2 confirmation impossible, 4 moteur
+    injoignable) passent tels quels, cible unique ou non."""
+    fx = _two_app_park(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    for code in (2, 4):
+        monkeypatch.setattr(actions, "action_update_app_via_engine",
+                            lambda *a, **kw: code)
+        assert actions.action_update(_console(), ["monapp"], yes=True) == code
+
+
+def test_update_several_apps_still_count_failures(tmp_path, monkeypatch):
+    """Plusieurs cibles : le NOMBRE d'échecs (contrat hérité, inchangé) — un
+    retour arrière compte pour un échec, la série continue."""
+    monkeypatch.setattr(actions, "resolve_app_update_identity", lambda slug: slug)
+    monkeypatch.setattr(actions, "disk_guard", lambda con: True)
+    monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **kw: None)
+    codes = iter([3, 0, 1])
+    monkeypatch.setattr(actions, "action_update_app_via_engine",
+                        lambda *a, **kw: next(codes))
+    assert actions.action_update(_console(), ["a", "b", "c"], yes=True) == 2
+
+
+@pytest.mark.parametrize("joker", ["*", "all"])
+def test_update_all_uses_scan_managed(tmp_path, monkeypatch, joker):
+    """``update *`` (alias ``all``) : le Hub passe une fois par le moteur,
+    puis les apps GÉRÉES du scan d'adoption — ni les non-apps, ni les apps à
+    reprendre à la main ; plus jamais ``hub_state.get_active_apps``."""
+    fx = _two_app_park(tmp_path)
+    apps = fx.app_dir.parent
+    (apps / "docs").mkdir()                                   # non-app
+    legacy = apps / "legacyapp"                               # sans .git
+    legacy.mkdir()
+    (legacy / "docker-compose.yml").write_text("services: {}\n")
+    (legacy / "Makefile").write_text("up:\n\t@echo up\n")
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+
+    def forbidden():
+        raise AssertionError("le joker ne lit plus hub_state.get_active_apps")
+
+    monkeypatch.setattr(actions.hub_state, "get_active_apps", forbidden)
+    hub_calls: list[dict] = []
+    _hub_spy(monkeypatch, hub_calls)
+    sent: list[dict] = []
+    _engine(monkeypatch, _spy_client(sent))
+    rc = actions.action_update(_console(), [joker], dry_run=False, yes=True)
+    assert rc == 0
+    assert len(hub_calls) == 1 and hub_calls[0]["yes"] is True
+    assert sorted(_subjects(sent)) == ["mon-app", "monapp"]
+    assert all(job["kind"] == "app" for job in sent)
+
+
+def test_update_hub_first_and_blocking(tmp_path, monkeypatch):
+    """Le Hub passe TOUJOURS en premier et reste bloquant : en échec, aucune
+    app n'est soumise — même quand il arrive en seconde position."""
+    fx = _two_app_park(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    hub_calls: list[dict] = []
+    _hub_spy(monkeypatch, hub_calls, rc=1)
+    sent: list[dict] = []
+    fake = _spy_client(sent)
+    _engine(monkeypatch, fake)
+    out = _console()
+    rc = actions.action_update(out, ["monapp", "hub"], yes=True)
+    assert rc == 1 and sent == [] and len(hub_calls) == 1
+    assert "apps non mises à jour" in _console_text(out)
+
+
+def test_update_hub_once_then_apps(tmp_path, monkeypatch):
+    """``hub monapp hub`` : le Hub n'est soumis qu'UNE fois, avant les apps."""
+    fx = _two_app_park(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    hub_calls: list[dict] = []
+    _hub_spy(monkeypatch, hub_calls)
+    sent: list[dict] = []
+    fake = _spy_client(sent)
+    _engine(monkeypatch, fake)
+    rc = actions.action_update(_console(), ["hub", "monapp", "hub", "monapp"],
+                               yes=True)
+    assert rc == 0
+    assert len(hub_calls) == 1 and _subjects(sent) == ["monapp"]
+
+
+def test_update_unknown_target_is_refused_before_any_submission(tmp_path, monkeypatch):
+    """Cible inconnue (faute de frappe) : refusée AVANT toute soumission — le
+    Hub compris — avec le détail et le remède de la résolution d'identité."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    hub_calls: list[dict] = []
+    _hub_spy(monkeypatch, hub_calls)
+    out = _console()
+    rc = actions.action_update(out, ["hub", "inconnue"], yes=True)
+    text = _console_text(out)
+    assert rc == 1 and hub_calls == []
+    assert "APP_SLUG=inconnue" in text and "hubctl update apps-scan" in text
+
+
+@pytest.mark.parametrize("code", [2, 4])
+def test_update_stops_on_confirmation_or_engine_loss(tmp_path, monkeypatch, code):
+    """Confirmation impossible (2) ou moteur injoignable (4) : les apps
+    suivantes ne sont pas soumises — la cause ne s'améliorera pas pour
+    elles ; le code du moteur est rendu tel quel."""
+    fx = _two_app_park(tmp_path)
+    _park(monkeypatch, fx)
+    _no_host_checks(monkeypatch)
+    submitted: list[str] = []
+
+    def fake_app(con, slug, **kw):
+        submitted.append(slug)
+        return code
+    monkeypatch.setattr(actions, "action_update_app_via_engine", fake_app)
+    rc = actions.action_update(_console(), ["monapp", "mon-app"], yes=False)
+    assert rc == code and submitted == ["monapp"]
+
+
+def test_update_without_target_lists_the_three_forms():
+    """Garde défensive : sans cible, l'erreur nomme les trois formes."""
+    with pytest.raises(ValueError) as caught:
+        actions.action_update(console=mock.MagicMock(), targets=[])
+    message = str(caught.value)
+    for form in ("hub", "app <slug>", "apps-scan"):
+        assert form in message
 
 
 def test_action_update_sans_cible_leve_erreur():
     with pytest.raises(ValueError):
         actions.action_update(console=mock.MagicMock(), targets=[])
-
-
-def test_action_update_compte_les_echecs(monkeypatch):
-    monkeypatch.setattr(actions.hub_state, "get_active_apps", lambda: _apps("a", "b"))
-    monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
-    monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
-    monkeypatch.setattr(actions, "_update_target",
-                        lambda con, name, *, dry_run: name != "b")
-    rc = actions.action_update(console=mock.MagicMock(), targets=["a", "b"])
-    assert rc == 1
-
-
-def test_action_update_joker_passe_par_le_mem_chemin(monkeypatch):
-    """`update *` : le hub passe par le moteur (tâche 15), les apps gardent
-    le chemin existant — un seul appel moteur, jamais l'ancien flux hub."""
-    seen = []
-    monkeypatch.setattr(actions.hub_state, "get_active_apps", lambda: _apps("app-exemple"))
-    monkeypatch.setattr(actions, "disk_guard", lambda con=None: True)
-    monkeypatch.setattr(actions, "_ensure_jwt_keys", lambda *a, **k: None)
-    engine_calls: list[dict] = []
-
-    def fake_engine(console, *, dry_run=False, yes=False, **kw):
-        engine_calls.append({"dry_run": dry_run, "yes": yes})
-        return 0
-    monkeypatch.setattr(actions, "action_update_hub_via_engine", fake_engine)
-    monkeypatch.setattr(actions, "_update_targets_pool",
-                        lambda con, names, *, dry_run: seen.extend(names) or 0)
-    rc = actions.action_update(console=mock.MagicMock(), targets=["*"])
-    assert rc == 0
-    assert engine_calls == [{"dry_run": False, "yes": False}]
-    assert seen == ["app-exemple"], "le hub ne passe plus par le pool d'apps"
 
 
 def test_action_update_all_menu_delegue(monkeypatch):
@@ -1116,63 +1682,11 @@ def test_sync_db_password_dry_run_no_docker(monkeypatch, tmp_path):
     assert len(calls) == 0
 
 
-# ── _clone_app ──
-
-
-
-
-
-
-
-# ── _validate_app_structure ──
-
-
-
-
-
-
-
-# ── _detect_app_config ──
-
-
-
-
-
-
-
-# ── _show_and_confirm_config ──
-
-
-
-
-
-# ── _write_app_env ──
-
-
-def test_write_app_env_https_enabled_true_si_absent(tmp_path):
-    """Spec 2026-09-19 : HTTPS par défaut — la clé absente du .env.example est ajoutée à true."""
-    (tmp_path / ".env.example").write_text("APP_SLUG=mon-app\nAPI_PORT=9000\nFRONTEND_PORT=4250\n")
-    config = {"slug": "mon-app", "api_port": 9000, "frontend_port": 4250,
-              "host_ip": "192.0.2.10", "postgres_password": "pw",
-              "fernet_key": "k", "hub_url": "http://192.0.2.10:8000",
-              "hub_host": "192.0.2.10"}
-    actions._write_app_env(None, tmp_path, config)
-    env = (tmp_path / ".env").read_text()
-    assert "HTTPS_ENABLED=true" in env
-
-
-def test_write_app_env_https_choice_app_respecte(tmp_path):
-    """Une app qui déclare HTTPS_ENABLED=false dans son .env.example n'est pas écrasée."""
-    (tmp_path / ".env.example").write_text("APP_SLUG=mon-app\nHTTPS_ENABLED=false\n")
-    config = {"slug": "mon-app", "api_port": 9000, "frontend_port": 4250,
-              "host_ip": "192.0.2.10", "postgres_password": "pw",
-              "fernet_key": "k", "hub_url": "http://192.0.2.10:8000",
-              "hub_host": "192.0.2.10"}
-    actions._write_app_env(None, tmp_path, config)
-    assert "HTTPS_ENABLED=false" in (tmp_path / ".env").read_text()
-
-
-
+# ── Fonctions d'installation d'app ──
+# Le déploiement d'une app passe par le moteur de jobs (livraison 2, tâche 13) :
+# le `.env` naît de `engine_env.render_app_env` (test_engine_env,
+# test_engine_tx_install) ; ce qui reste côté CLI — aperçu de la source, ops
+# Hub, soumission, certificat, coffre — est testé dans test_app_install.py.
 
 
 # ── Task 5: _build_and_start_app + _sync_app_coffre ──
@@ -1255,152 +1769,6 @@ def test_generate_dotenv_issuer_matches_api_port(monkeypatch, tmp_path):
     api_port_line = next(l for l in content.splitlines() if l.startswith("HUB_API_PORT="))
     port = api_port_line.split("=", 1)[1].strip()
     assert issuer_line == f"OIDC_ISSUER=http://192.0.2.7:{port}"
-
-
-# ── Tolérance detached HEAD lors de `hubctl update` ──
-# Un déploiement posé par copie/export (pas par clone) laisse HEAD détaché :
-# `git pull` y échoue avec « You are not currently on a branch » et tout le
-# cycle d'update part en rollback (incident prod 2026-09-14).
-
-
-def _mkrepo(tmp_path, name, *, bare=False):
-    repo = tmp_path / name
-    args = ["git", "init", "--quiet"]
-    if bare:
-        args.append("--bare")
-    args += ["-b", "main", str(repo)]
-    subprocess.run(args, check=True, capture_output=True)
-    return repo
-
-
-def _git_run(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
-
-
-def _git_out(repo, *args):
-    r = _git_run(repo, *args)
-    assert r.returncode == 0, r.stderr
-    return r.stdout.strip()
-
-
-def _commit(repo, filename, content, msg):
-    (repo / filename).write_text(content)
-    _git_run(repo, "add", ".")
-    r = _git_run(repo, "-c", "user.email=t@t", "-c", "user.name=t",
-                 "commit", "-qm", msg)
-    assert r.returncode == 0, r.stderr
-    return _git_out(repo, "rev-parse", "HEAD")
-
-
-def _init_remote_and_clone(tmp_path):
-    """Dépôt bare + source avec 1 commit sur main ; retourne (bare, src, sha)."""
-    bare = _mkrepo(tmp_path, "remote.git", bare=True)
-    src = _mkrepo(tmp_path, "src")
-    sha = _commit(src, "f.txt", "v1\n", "v1")
-    _git_run(src, "remote", "add", "origin", str(bare))
-    _git_run(src, "push", "-q", "origin", "main")
-    return bare, src, sha
-
-
-def test_ensure_branch_reattaches_detached_head(tmp_path):
-    bare, src, sha = _init_remote_and_clone(tmp_path)
-    repo = tmp_path / "deploy"
-    subprocess.run(["git", "clone", "--quiet", str(bare), str(repo)],
-                   check=True, capture_output=True)
-    _git_run(repo, "checkout", "--detach")   # état prod : HEAD détaché
-    _git_run(repo, "branch", "-D", "main")   # branche locale absente
-    assert _git_out(repo, "branch", "--show-current") == ""
-
-    actions._ensure_branch_attached(repo)
-
-    assert _git_out(repo, "branch", "--show-current") == "main"
-    assert _git_out(repo, "rev-parse", "HEAD") == sha  # le commit déployé fait foi
-
-
-def test_ensure_branch_noop_when_on_branch(tmp_path):
-    bare, src, sha = _init_remote_and_clone(tmp_path)
-    repo = tmp_path / "deploy"
-    subprocess.run(["git", "clone", "--quiet", str(bare), str(repo)],
-                   check=True, capture_output=True)
-    assert _git_out(repo, "branch", "--show-current") == "main"
-
-    actions._ensure_branch_attached(repo)
-
-    assert _git_out(repo, "branch", "--show-current") == "main"
-    assert _git_out(repo, "rev-parse", "HEAD") == sha
-
-
-def test_ensure_branch_sets_missing_upstream(tmp_path):
-    """Repo déployé SANS clone (init + fetch) : aucune config branch.main —
-    le helper doit la restaurer pour que le pull sache quoi tirer."""
-    bare, src, sha = _init_remote_and_clone(tmp_path)
-    repo = _mkrepo(tmp_path, "deploy")
-    _commit(repo, "f.txt", "v1\n", "v1")
-    _git_run(repo, "remote", "add", "origin", str(bare))
-    _git_run(repo, "fetch", "--quiet", "origin")
-    _git_run(repo, "checkout", "--detach")
-    assert _git_out(repo, "branch", "--show-current") == ""
-
-    actions._ensure_branch_attached(repo)
-
-    assert _git_out(repo, "branch", "--show-current") == "main"
-    assert _git_out(repo, "rev-parse", "--abbrev-ref",
-                    "--symbolic-full-name", "main@{u}") == "origin/main"
-
-
-def test_update_target_app_reattaches_detached_head_before_pull(tmp_path, monkeypatch):
-    """Chemin APP : branch attach avant pull (le hub, lui, passe par le
-    moteur depuis la livraison 1 — jamais par ce chemin)."""
-    app_dir = tmp_path / "app-exemple"
-    app_dir.mkdir()
-    (app_dir / "docker-compose.yml").write_text("services: {}\n")
-    order = []
-    monkeypatch.setattr(actions.hub_state, "active_apps_dir", lambda: tmp_path)
-    from hubctl_cli.park_checks import Finding
-    monkeypatch.setattr(actions.park_checks, "check_app_repo",
-                        lambda p: Finding(check="app.app-exemple", ok=True, detail="ok"))
-    monkeypatch.setattr(actions, "_git_up_to_date", lambda *a, **k: False)
-    monkeypatch.setattr(actions, "_git_previous_commit", lambda *a, **k: "abc123")
-    monkeypatch.setattr(actions, "_health_check", lambda *a, **k: True)
-
-    def fake_attach(path, console=None, **kw):
-        order.append("attach")
-        return "main"
-    monkeypatch.setattr(actions, "_ensure_branch_attached", fake_attach)
-
-    def fake_run_shell(cmd, **kwargs):
-        order.append("pull" if "pull" in cmd else "other")
-        return 0
-    monkeypatch.setattr(actions.utils, "run_shell", fake_run_shell)
-
-    assert actions._update_target(None, "app-exemple", dry_run=False) is True
-    assert "attach" in order
-    assert order.index("attach") < order.index("pull")
-
-
-def test_update_target_app_fails_clean_on_local_modifications(monkeypatch, tmp_path):
-    """I3 : une app sale échoue proprement AVANT tout stop/pull/rollback."""
-    from hubctl_cli.park_checks import Finding
-
-    app_dir = tmp_path / "app-exemple"
-    app_dir.mkdir()
-    (app_dir / "docker-compose.yml").write_text("services: {}\n")
-    monkeypatch.setattr(actions.hub_state, "active_apps_dir", lambda: tmp_path)
-    monkeypatch.setattr(
-        actions.park_checks, "check_app_repo",
-        lambda p: Finding(check="app.app-exemple", ok=False,
-                          detail="modifications locales non commitées",
-                          remedy=f"commit ou stash dans {p}"))
-    monkeypatch.setattr(actions, "_git_up_to_date", lambda *a, **k: False)
-    rollback = mock.Mock()
-    monkeypatch.setattr(actions, "_rollback", rollback)
-    calls: list[list[str]] = []
-    monkeypatch.setattr(actions.utils, "run_shell",
-                        lambda cmd, **kw: calls.append(list(cmd)) or 0)
-
-    assert actions._update_target(None, "app-exemple", dry_run=False) is False
-    rollback.assert_not_called()
-    assert not any(c[0] == "make" for c in calls), "aucun stop/build avant échec propre"
 
 
 # ── action_atelier_close_all (--close-all : fermeture en masse des ateliers) ──

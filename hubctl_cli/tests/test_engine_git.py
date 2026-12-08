@@ -2,7 +2,8 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 """Tests de engine_git — source git HTTPS+PAT, cible figée, worktrees
-(tâche 3 du plan « refonte du système de mise à jour », spéc §7-1 et §10).
+(tâche 3 du plan « refonte du système de mise à jour », spéc §7-1 et §10),
+puis fetch d'un SHA explicite, clone et résolution du pin socle (livraison 2).
 
 Chaque scénario monte des dépôts git LOCAUX (chemins de fichiers, jamais le
 réseau) : un dépôt bare sert d'origine, un clone vivant joue le dépôt du
@@ -22,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from hubctl_cli import engine_git as git
+from hubctl_cli.tests import engine_helpers as helpers
 
 
 # ── Exécuteur réel (contrat engine_proc.run) et helpers git ─────────────────
@@ -95,6 +97,45 @@ def _meta_with_submodule(tmp_path: Path) -> tuple[Path, Path]:
     _git("config", "protocol.file.allow", "always", cwd=meta)
     _git("commit", "-am", "add submodule", cwd=meta)
     return remote_sub, meta
+
+
+# Branche secondaire des dépôts nus de test (jamais « main »).
+_STRAY_BRANCH = "stray"
+
+
+def _commit_on_stray_branch(remote: Path) -> str:
+    """Commit d'un dépôt nu qui n'est PAS sur ``main`` : retourne son SHA, la
+    forme d'un gitlink « hors branche suivie » (commit d'une branche
+    secondaire, d'une PR mergée…). Deux commits sont posés sur
+    ``_STRAY_BRANCH`` et le PREMIER est retourné : il n'est même pas une
+    pointe de ref. Le dépôt nu ne sert un SHA hors pointes de refs que s'il y
+    est autorisé (``uploadpack.allowAnySHA1InWant``, activé sur GitHub) :
+    l'autorisation est posée ici."""
+    _git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=remote)
+    tree = _git("rev-parse", "main^{tree}", cwd=remote).strip()
+    parent = _head(remote)
+    shas: list[str] = []
+    for message in ("hors main 1", "hors main 2"):
+        shas.append(_git("-c", "user.name=test", "-c", "user.email=test@test.local",
+                         "commit-tree", tree, "-p", parent, "-m", message,
+                         cwd=remote).strip())
+        parent = shas[-1]
+    _git("update-ref", f"refs/heads/{_STRAY_BRANCH}", shas[-1], cwd=remote)
+    return shas[0]
+
+
+def _socle_repo_with_versions(tmp_path: Path, versions: list[str]) -> tuple[Path, str]:
+    """(dépôt, SHA du premier commit) : un commit de release par version sur
+    ``main``, ``VERSION`` posée à chaque fois — l'historique d'un socle."""
+    assert versions, "au moins une version"
+    repo = _init_repo(tmp_path / "socle")
+    first = ""
+    for version in versions:
+        (repo / "VERSION").write_text(f"{version}\n")
+        _git("add", "-A", cwd=repo)
+        _git("commit", "-m", f"release {version}", cwd=repo)
+        first = first or _head(repo)
+    return repo, first
 
 
 # ── Normalisation et source ──────────────────────────────────────────────────
@@ -195,6 +236,152 @@ def test_has_commit_current_branch_head_sha(tmp_path):
     # HEAD détaché = état normal d'un déploiement → None
     _git("checkout", "--detach", cwd=live)
     assert git.current_branch(real_run, live, log_path=tmp_path / "l.log") is None
+
+
+# ── SHA explicite, clone, pin socle (livraison 2, tâche 1) ───────────────────
+# Un gitlink peut figer un commit qui n'est PAS sur la branche suivie de la
+# source ; le socle se checkout au pin `APP_SOCLE_VERSION`, résolu dans
+# l'historique ; une installation clone l'app au lieu de la fetcher.
+
+
+def test_fetch_commit_retrieves_sha_absent_from_branch(tmp_path):
+    remote, live = _bare_with_commit(tmp_path)          # main = 1 commit
+    stray = _commit_on_stray_branch(remote)             # commit hors main
+    log_path = tmp_path / "l.log"
+    assert not git.has_commit(real_run, live, stray, log_path=log_path)   # absent du vivant
+    refs_before = _git("for-each-ref", cwd=live)
+    sha = git.fetch_commit(real_run, live, str(remote), stray, pat=None,
+                           log_path=log_path, timeout=60)
+    assert sha == stray and git.has_commit(real_run, live, stray, log_path=log_path)
+    # le commit est en cache dans le vivant, sans qu'aucune ref ne bouge
+    assert _git("for-each-ref", cwd=live) == refs_before
+
+
+def test_fetch_commit_source_error_on_failure(tmp_path):
+    remote, live = _bare_with_commit(tmp_path)
+    log_path = tmp_path / "l.log"
+    missing = "f" * 40                                  # objet inexistant côté source
+    with pytest.raises(git.SourceError):
+        git.fetch_commit(real_run, live, str(remote), missing, pat=None,
+                         log_path=log_path, timeout=60)
+    assert not git.has_commit(real_run, live, missing, log_path=log_path)
+    # source injoignable pour un commit que le vivant n'a pas
+    stray = _commit_on_stray_branch(remote)
+    with pytest.raises(git.SourceError):
+        git.fetch_commit(real_run, live, str(tmp_path / "absent.git"), stray,
+                         pat=None, log_path=log_path, timeout=60)
+
+
+def test_fetch_commit_never_passes_pat_in_argv(tmp_path):
+    remote, live = _bare_with_commit(tmp_path)
+    stray = _commit_on_stray_branch(remote)
+    log_path = tmp_path / "l.log"
+    calls = []
+
+    def spy(cmd, **kw):
+        calls.append((cmd, kw))
+        return real_run(cmd, **kw)
+
+    sha = git.fetch_commit(spy, live, str(remote), stray, pat="ghpXYZ",
+                           log_path=log_path, timeout=60)
+    assert sha == stray
+    assert all("ghpXYZ" not in " ".join(c) for c, _ in calls)          # jamais en argv
+    assert any("GIT_CONFIG_VALUE_0" in (kw.get("env") or {}) for _, kw in calls)
+    assert "ghpXYZ" not in log_path.read_text()                        # jamais dans le journal
+
+
+def test_fetch_commit_never_recurses_into_submodules(tmp_path):
+    """Le constat recette VM vaut pour un SHA brut : git enchaîne le fetch
+    « on-demand » des sous-modules dès que le commit apporté fige un gitlink
+    inconnu du sous-module vivant. Une origin morte ferait échouer la
+    récupération du commit lui-même."""
+    fx = helpers.make_hub_parc(tmp_path)
+    target_sha = helpers.publish_release(fx, "3.101.0")  # gitlink inconnu du vivant
+    dead = str(tmp_path / "mort.git")                    # origin morte du sous-module
+    _git("remote", "set-url", "origin", dead, cwd=fx.hub_dir)
+    _git("config", "submodule.HUB_base.url", dead, cwd=fx.parc)
+    log_path = tmp_path / "l.log"
+    assert not git.has_commit(real_run, fx.parc, target_sha, log_path=log_path)
+    sha = git.fetch_commit(real_run, fx.parc, str(fx.remote_meta), target_sha,
+                           pat=None, log_path=log_path, timeout=60)
+    assert sha == target_sha
+    assert git.has_commit(real_run, fx.parc, target_sha, log_path=log_path)
+
+
+def test_clone_repo_then_head(tmp_path):
+    remote, _live = _bare_with_commit(tmp_path)
+    log_path = tmp_path / "l.log"
+    dest = tmp_path / "clone"
+    sha = git.clone_repo(real_run, str(remote), dest, pat=None,
+                         log_path=log_path, timeout=60)
+    assert sha == _head(remote) and (dest / ".git").exists()
+    assert (dest / "VERSION").read_text() == "3.100.0\n"
+    # la branche suivie est un choix explicite : une branche secondaire aussi
+    _commit_on_stray_branch(remote)
+    tip = _git("rev-parse", _STRAY_BRANCH, cwd=remote).strip()
+    assert git.clone_repo(real_run, str(remote), tmp_path / "clone-stray", pat=None,
+                          branch=_STRAY_BRANCH, log_path=log_path, timeout=60) == tip
+
+
+def test_clone_repo_refuses_existing_dest(tmp_path):
+    remote, _live = _bare_with_commit(tmp_path)
+    log_path = tmp_path / "l.log"
+    # dossier VIDE : git l'accepterait — le moteur refuse et ne lance rien
+    dest = tmp_path / "clone"
+    dest.mkdir()
+    calls = []
+
+    def spy(cmd, **kw):
+        calls.append(cmd)
+        return real_run(cmd, **kw)
+
+    with pytest.raises(git.SourceError):
+        git.clone_repo(spy, str(remote), dest, pat=None,
+                       log_path=log_path, timeout=60)
+    assert calls == []
+    assert dest.is_dir() and list(dest.iterdir()) == []
+    # fichier existant : refus, contenu intact
+    existing = tmp_path / "existant"
+    existing.write_text("intact\n")
+    with pytest.raises(git.SourceError):
+        git.clone_repo(real_run, str(remote), existing, pat=None,
+                       log_path=log_path, timeout=60)
+    assert existing.read_text() == "intact\n"
+
+
+def test_socle_commit_for_version_walks_history(tmp_path):
+    socle, _first_sha = _socle_repo_with_versions(tmp_path, ["2.45.1", "2.46.0"])   # 2 commits sur main
+    log_path = tmp_path / "l.log"
+    assert git.socle_commit_for_version(real_run, socle, "2.45.1",
+                                        log_path=log_path) == _first_sha
+    assert git.socle_commit_for_version(real_run, socle, "9.9.9",
+                                        log_path=log_path) is None
+    # la tête se résout aussi ; comparaison exacte, jamais un préfixe
+    assert git.socle_commit_for_version(real_run, socle, "2.46.0",
+                                        log_path=log_path) == _head(socle)
+    assert git.socle_commit_for_version(real_run, socle, "2.45",
+                                        log_path=log_path) is None
+    # le pin est dépouillé comme le contenu du fichier VERSION
+    assert git.socle_commit_for_version(real_run, socle, " 2.45.1\n",
+                                        log_path=log_path) == _first_sha
+    # la fenêtre borne le parcours : la plus ancienne version en sort
+    assert git.socle_commit_for_version(real_run, socle, "2.45.1",
+                                        log_path=log_path, max_walk=1) is None
+
+
+def test_socle_commit_for_version_walks_a_given_ref(tmp_path):
+    """Un sous-module du parc n'a pas de branche locale ``main`` sur une
+    installation cliente (HEAD détaché) : le parcours suit le ref demandé —
+    celui que le moteur vient de fetcher sous ``refs/remotes/engine/``."""
+    socle, first_sha = _socle_repo_with_versions(tmp_path, ["2.45.1", "2.46.0"])
+    log_path = tmp_path / "l.log"
+    _git("update-ref", "refs/remotes/engine/main", _head(socle), cwd=socle)
+    _git("branch", "-m", "main", "release", cwd=socle)       # plus de « main » local
+    with pytest.raises(git.SourceError):
+        git.socle_commit_for_version(real_run, socle, "2.45.1", log_path=log_path)
+    assert git.socle_commit_for_version(real_run, socle, "2.45.1",
+                                        ref="refs/remotes/engine/main",
+                                        log_path=log_path) == first_sha
 
 
 # ── Sous-modules ─────────────────────────────────────────────────────────────

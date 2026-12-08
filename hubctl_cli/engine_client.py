@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-"""Client HTTP du moteur de jobs — `hubctl update hub` devient client
-(tâche 15 du plan « refonte du système de mise à jour », spec §6, §10, §19).
+"""Client HTTP du moteur de jobs — `hubctl update hub` et `hubctl update app`
+deviennent clients (tâche 15 du plan « refonte du système de mise à jour »,
+spec §6, §10, §19 ; tâche 12 de sa livraison 2 pour les apps).
 
-La CLI ne met JAMAIS le Hub à jour elle-même : elle soumet un job au démon
-(``hubctl update --serve``, :8778), affiche le plan, approuve après
+La CLI ne met JAMAIS le Hub ni une app à jour elle-même : elle soumet un job
+au démon (``hubctl update --serve``, :8778), affiche le plan, approuve après
 confirmation, suit les événements du journal et traduit l'état terminal en
 code de retour. Moteur injoignable → message d'état avec la consigne, jamais
 d'exécution locale parallèle (un seul chemin de code, spec §6).
+:func:`submit_and_follow` est ce chemin unique ; le Hub et les apps n'en
+diffèrent que par la demande du job et le formateur du plan.
+
+Un secret ne voyage jamais dans une demande de job : le démon répond 400.
+Pour un job d'app, la CLI l'annonce avant de solliciter le moteur et donne
+la consigne utile — la valeur vit dans le ``.env`` de l'app.
 
 Pendant la transition (ancien démon encore en service, nouveau code déjà sur
 disque), le client reconnaît l'ancien démon à son ``/health`` — sans clé
@@ -96,23 +103,29 @@ def _docker_gateway(run: Callable[..., engine_proc.CmdResult]) -> str | None:
 
 
 def resolve_base_url(*, environ: Mapping[str, str] | None = None,
-                     probe: Callable[..., object] = engine_proc.probe_json,
-                     run: Callable[..., engine_proc.CmdResult] = engine_proc.run,
+                     probe: Callable[..., object] | None = None,
+                     run: Callable[..., engine_proc.CmdResult] | None = None,
                      ) -> str | None:
     """URL de base du démon : ``HUBCTL_ENGINE_URL`` si posée (prise telle
     quelle), sinon le premier de ``http://127.0.0.1:8778`` puis
     ``http://<passerelle docker0>:8778`` dont ``/health`` répond. ``None``
-    si aucun — l'appelant affiche le remède, jamais d'exécution locale."""
+    si aucun — l'appelant affiche le remède, jamais d'exécution locale.
+
+    ``run`` et ``probe`` valent ``None`` : l'exécuteur et la sonde du moteur,
+    lus À L'APPEL — jamais capturés à la définition, pour qu'un test puisse
+    les substituer (aucun test ne touche Docker ni un démon réel)."""
+    runner = engine_proc.run if run is None else run
+    prober = engine_proc.probe_json if probe is None else probe
     source = os.environ if environ is None else environ
     explicit = source.get(ENGINE_URL_ENV)
     if explicit:
         return explicit
     candidates = [LOCAL_CANDIDATE]
-    gateway = _docker_gateway(run)
+    gateway = _docker_gateway(runner)
     if gateway:
         candidates.append(f"http://{gateway}:{DEFAULT_PORT}")
     for base in candidates:
-        if probe(f"{base}/health") is not None:
+        if prober(f"{base}/health") is not None:
             return base
     return None
 
@@ -184,10 +197,19 @@ class EngineClient:
         raise EngineError(status, body)
 
     def create_job(self, kind: str, subject: str, *, dry_run: bool = False,
-                   auto_approve: bool = False) -> tuple[int, dict]:
-        status, body = self._request("POST", "/jobs", payload={
-            "kind": kind, "subject": subject,
-            "dry_run": dry_run, "auto_approve": auto_approve})
+                   auto_approve: bool = False,
+                   request: dict | None = None) -> tuple[int, dict]:
+        """Soumission d'un job (POST /jobs) → ``(202, {job})`` ou ``(409, …)``.
+
+        ``request`` est la demande d'une transaction d'app (``mode``,
+        ``identity``, ``values``…) : ses clés partent AU PREMIER NIVEAU du
+        corps, là où la route les lit — jamais imbriquées. ``kind``,
+        ``subject`` et les drapeaux font foi sur toute clé homonyme (même
+        règle que le démon). Sans ``request`` — le job ``hub`` — le corps est
+        exactement celui de la livraison 1."""
+        payload = {**dict(request or {}), "kind": kind, "subject": subject,
+                   "dry_run": dry_run, "auto_approve": auto_approve}
+        status, body = self._request("POST", "/jobs", payload=payload)
         return self._action_result(status, body)
 
     def get_job(self, job_id: str) -> dict:
@@ -236,22 +258,30 @@ def connect() -> EngineClient:
     return client
 
 
-# ── L'action `update hub` ────────────────────────────────────────────────────
+# ── Suivi d'un job : `update hub` et `update app` ───────────────────────────
 
 
-def _show_plan(con, plan: dict) -> None:
-    """Le plan tel que l'admin le juge : versions de → à, clés ``.env``
-    ajoutées ou retirées, étapes hôte (les valeurs manquantes sont demandées
-    à l'approbation, jamais affichées comme si elles existaient)."""
-    con.print(f"plan : {plan.get('from_version') or '?'} → "
-              f"{plan.get('to_version') or '?'}")
+def render_hub_plan(plan: dict) -> str:
+    """Le plan du Hub tel que l'admin le juge : versions de → à, clés
+    ``.env`` ajoutées ou retirées, étapes hôte (les valeurs manquantes sont
+    demandées à l'approbation, jamais affichées comme si elles existaient).
+    Formateur pur : le texte, une ligne par élément."""
+    lines = [f"plan : {plan.get('from_version') or '?'} → "
+             f"{plan.get('to_version') or '?'}"]
     env = plan.get("env") or {}
-    for key in env.get("added") or []:
-        con.print(f"  .env ajouté : {key}")
-    for key in env.get("removed") or []:
-        con.print(f"  .env retiré : {key}")
-    for step in plan.get("host_steps") or []:
-        con.print(f"  étape hôte : {step.get('id')} — {step.get('detail')}")
+    lines += [f"  .env ajouté : {key}" for key in env.get("added") or []]
+    lines += [f"  .env retiré : {key}" for key in env.get("removed") or []]
+    lines += [f"  étape hôte : {step.get('id')} — {step.get('detail')}"
+              for step in plan.get("host_steps") or []]
+    return "\n".join(lines)
+
+
+def _print_plan(con, plan: dict,
+                render_plan: Callable[[dict], str] | None) -> None:
+    """Le plan du job, formaté par le formateur de sa transaction (Hub par
+    défaut) et imprimé ligne à ligne."""
+    for line in (render_plan or render_hub_plan)(plan).split("\n"):
+        con.print(line)
 
 
 def _show_host_step_block(con, plan: dict) -> None:
@@ -264,11 +294,98 @@ def _show_host_step_block(con, plan: dict) -> None:
     con.print("relancez ensuite la mise à jour — le job reprendra par un recheck.")
 
 
-def action_update_hub_via_engine(console, *, dry_run: bool = False,
-                                 yes: bool = False,
-                                 client: "EngineClient | None" = None,
-                                 isatty: Callable[[], bool] | None = None) -> int:
-    """``hubctl update hub`` — le client du moteur (contrat tâche 15).
+# ── Secrets d'app : jamais dans une demande de job ───────────────────────────
+# Le démon répond 400 à toute clé ou valeur secrète d'une demande (garde du
+# journal, à la soumission comme à l'approbation). Pour un job d'app, la CLI
+# anticipe ce refus et donne la consigne utile : la valeur vit dans le .env
+# de l'app. Même prédicat que le démon — la CLI et lui ne divergent jamais.
+
+
+def _app_folder(request: dict | None) -> str:
+    """Dossier réel de l'app ciblée (``request.identity.folder``), ``""``
+    sinon — lu à la soumission pour nommer son ``.env`` dans les consignes."""
+    identity = (request or {}).get("identity")
+    return str(identity.get("folder") or "") if isinstance(identity, dict) else ""
+
+
+def _missing_values(job: dict) -> list[str]:
+    """Noms des variables obligatoires manquantes du plan du job."""
+    plan = job.get("plan") or {}
+    return list((plan.get("env") or {}).get("missing_required") or [])
+
+
+def _secret_named(names: list[str]) -> list[str]:
+    """Les noms qui portent un mot de secret — le prédicat même de la garde
+    du démon (``engine_journal._is_secret_key`` : ``SMTP_PASSWORD`` oui,
+    ``SMTP_HOST`` non)."""
+    return [name for name in names if engine_journal._is_secret_key(name)]
+
+
+def _env_remedy(folder: str) -> str:
+    """La consigne d'un secret d'app : sa valeur vit dans le ``.env`` de
+    l'app, jamais dans une demande de job."""
+    where = f" (APPS/{folder}/.env)" if folder else ""
+    return (f"écrivez sa valeur dans le .env de l'app{where}, "
+            "puis relancez la mise à jour")
+
+
+def _refusal_message(error: EngineError) -> str:
+    """Un refus du démon en clair : la clé ``erreur`` de son corps JSON —
+    jamais le corps brut. Le remède générique du démon (le jeton du parc ne
+    vit qu'en ~/.config/hubctl) est retiré : il ne convient pas à un secret
+    d'app, dont la consigne est :func:`_env_remedy`."""
+    body = error.body
+    message = (str(body["erreur"]) if isinstance(body, dict) and body.get("erreur")
+               else str(error))
+    return message.replace(f" ; {engine_journal._REMEDY}", "")
+
+
+def _is_secret_refusal(message: str) -> bool:
+    """Vrai si le refus du démon porte sur un secret (garde du journal)."""
+    return "secret" in message.lower()
+
+
+def _show_engine_error(con, error: EngineError, lead: str, *, app: bool,
+                       folder: str = "") -> None:
+    """Un refus ou une erreur du démon. Job d'app : le message du démon en
+    clair et, pour un secret, la consigne du ``.env`` ; le Hub garde le
+    message de la livraison 1 à l'octet près."""
+    message = _refusal_message(error) if app else str(error)
+    con.print(f"✗ {lead} : {message}")
+    if app and _is_secret_refusal(message):
+        con.print(f"  consigne : {_env_remedy(folder)}")
+
+
+def _show_secret_named(con, blocked: list[str], missing: list[str],
+                       folder: str) -> None:
+    """Valeurs obligatoires manquantes à nom de secret : jamais demandées au
+    terminal ni soumises — le démon les refuserait. Rien n'est approuvé."""
+    con.print("✗ valeurs obligatoires manquantes à nom de secret : "
+              + ", ".join(blocked))
+    con.print("  un secret ne passe jamais dans une demande de job : le moteur "
+              "le refuse, à la soumission comme à l'approbation.")
+    others = [name for name in missing if name not in blocked]
+    if others:
+        con.print("  autres valeurs obligatoires manquantes, demandées au "
+                  "terminal à la relance : " + ", ".join(others))
+    con.print(f"  consigne : {_env_remedy(folder)}")
+
+
+def submit_and_follow(console, client: "EngineClient | None", *, kind: str,
+                      subject: str, request: dict | None,
+                      dry_run: bool, yes: bool,
+                      isatty: Callable[[], bool] | None = None,
+                      render_plan: Callable[[dict], str] | None = None
+                      ) -> int:
+    """Soumet un job au moteur et le suit jusqu'à son verdict — l'UNIQUE
+    chemin du client (contrat tâche 15, étendu aux apps en livraison 2).
+
+    ``kind``/``subject`` nomment le job ; ``request`` est la demande de la
+    transaction (``None`` pour le Hub : corps de soumission inchangé ;
+    ``mode``, ``identity``, ``values`` d'une app sinon, au premier niveau du
+    corps) ; ``render_plan`` formate le plan du job à l'approbation (le plan
+    Hub par défaut) ; ``client`` vaut ``None`` : le démon est découvert et
+    authentifié ici.
 
     Soumet un job (``auto_approve = dry_run``), affiche le plan à
     l'approbation, demande les valeurs manquantes une à une si terminal
@@ -280,6 +397,10 @@ def action_update_hub_via_engine(console, *, dry_run: bool = False,
     """
     con = console
     interactive = (isatty if isatty is not None else sys.stdin.isatty)()
+    # Le Hub garde le comportement de la livraison 1 à l'octet près ; les
+    # consignes propres aux secrets d'app ne s'appliquent qu'aux jobs d'app.
+    app = kind != "hub"
+    folder = _app_folder(request) if app else ""
     if client is None:
         try:
             client = connect()
@@ -296,14 +417,18 @@ def action_update_hub_via_engine(console, *, dry_run: bool = False,
             if RESTART_REMEDY not in str(error):
                 con.print(f"  consigne : {RESTART_REMEDY}")
             return 4
+    # Sans demande, le mot-clé n'est pas passé à create_job : le corps de
+    # soumission du Hub (et ses clients) reste celui de la livraison 1.
+    extra = {"request": request} if request else {}
     try:
-        code, payload = client.create_job("hub", "hub", dry_run=dry_run,
-                                          auto_approve=dry_run)
+        code, payload = client.create_job(kind, subject, dry_run=dry_run,
+                                          auto_approve=dry_run, **extra)
     except EngineUnreachable as error:
         con.print(f"✗ {error}")
         return 4
     except EngineError as error:
-        con.print(f"✗ soumission refusée par le démon : {error}")
+        _show_engine_error(con, error, "soumission refusée par le démon",
+                           app=app, folder=folder)
         return 1
     if code == 409:
         job = (payload.get("job") or {}) if isinstance(payload, dict) else {}
@@ -351,9 +476,15 @@ def action_update_hub_via_engine(console, *, dry_run: bool = False,
                     _show_host_step_block(con, current.get("plan") or {})
                     return 1
                 if state == "awaiting_approval" and not approved:
-                    request = dict(current.get("request") or {})
-                    if not request.get("auto_approve"):
-                        _show_plan(con, current.get("plan") or {})
+                    job_request = dict(current.get("request") or {})
+                    if not job_request.get("auto_approve"):
+                        _print_plan(con, current.get("plan") or {}, render_plan)
+                        if app:
+                            missing = _missing_values(current)
+                            blocked = _secret_named(missing)
+                            if blocked:
+                                _show_secret_named(con, blocked, missing, folder)
+                                return 2
                         values = _collect_missing_values(con, current, interactive)
                         if values is None:
                             return 2
@@ -375,7 +506,8 @@ def action_update_hub_via_engine(console, *, dry_run: bool = False,
         con.print(f"  consigne : {STATUS_REMEDY}")
         return 4
     except EngineError as error:
-        con.print(f"✗ erreur du moteur pendant le job : {error}")
+        _show_engine_error(con, error, "erreur du moteur pendant le job",
+                           app=app, folder=folder)
         return 1
 
     verdict = dict(current.get("verdict") or {})
@@ -389,11 +521,24 @@ def action_update_hub_via_engine(console, *, dry_run: bool = False,
     return 1
 
 
+def action_update_hub_via_engine(console, *, dry_run: bool = False,
+                                  yes: bool = False,
+                                  client: "EngineClient | None" = None,
+                                  isatty: Callable[[], bool] | None = None) -> int:
+    """``hubctl update hub`` — le client du moteur (contrat tâche 15).
+
+    Enveloppe de :func:`submit_and_follow` pour le job du Hub : sans demande
+    (``request=None`` — corps de soumission et suivi inchangés depuis la
+    livraison 1), plan formaté par :func:`render_hub_plan`."""
+    return submit_and_follow(console, client, kind="hub", subject="hub",
+                             request=None, dry_run=dry_run, yes=yes,
+                             isatty=isatty, render_plan=render_hub_plan)
+
+
 def _collect_missing_values(con, job: dict, interactive: bool) -> dict | None:
     """Les variables obligatoires manquantes du plan : demandées une à une
     si terminal, sinon échec avec message (``None`` → sortie 2)."""
-    plan = dict(job.get("plan") or {})
-    missing = list((plan.get("env") or {}).get("missing_required") or [])
+    missing = _missing_values(job)
     if not missing:
         return {}
     if not interactive:

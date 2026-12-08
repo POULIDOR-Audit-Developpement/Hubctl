@@ -136,6 +136,11 @@ tourne dans le même dossier via un 2e projet compose `-p X-ws`).
 
 Serveur HTTP que le Hub proxy pour le « Centre de mises à jour » :
 `GET /health`, `GET /update/status`, `POST /update/run`, `GET /update/job`.
+Depuis le moteur transactionnel, c'est lui aussi l'**API de jobs** :
+`POST /jobs` (`kind` = `hub` ou `app`), `GET /jobs[/<id>]`,
+`GET /jobs/<id>/events`, `/log`, et les transitions d'attente
+`POST /jobs/<id>/approve|recheck|resume|cancel` — les routes `/update/*`
+sont des adaptateurs pour l'interface actuelle du Hub.
 Même auth `X-Atelier-Token` que l'atelier — le token est **réutilisé**
 (`~/.config/hubctl/atelier_token`, rien à générer ni copier). Port par
 défaut `8778`, bind `127.0.0.1` ; `--host` permet de l'ouvrir au strict
@@ -175,13 +180,22 @@ journalctl -u hubctl-update -f      # suivi ; si le token est absent,
 
 L'unit durcit l'exécution comme l'atelier (`Restart=on-failure`,
 `NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp=true`), mais son
-`ReadWritePaths` est plus large : git/make écrivent dans tout le parc
-(pull méta + submodules, rebuild Hub + apps) et l'état du job + les logs
-vivent dans `~/.config/hubctl` (`update_state.json`, `update_logs/`).
-Prérequis identique : le venv `hubctl_cli/.venv` doit exister avant
+`ReadWritePaths` est plus large : git écrivent dans tout le parc
+(méta, sous-modules, apps) et le journal des jobs vit dans
+`~/.config/hubctl/journal/<id>/` (`job.json`, `events.jsonl`, `plan.json`,
+`logs/`, `restore/`). Prérequis identique : le venv `hubctl_cli/.venv` doit exister avant
 l'activation (créé par n'importe quel lancement de `./hubctl`).
 
 Toutes les confirmations sont des **choix** (Oui/Non), pas de la saisie libre.
+
+**Mettre à jour une app** : `./hubctl update app <slug>` (`--yes` hors terminal
+interactif) — même moteur et même transaction que le Hub : plan, point de
+restauration, bascule courte, porte de santé avec version attendue, retour
+arrière base comprise. `./hubctl update apps-scan` donne l'état du parc (apps
+gérées, non gérées avec leur raison, atelier actif, arbre suivi modifié) ;
+`./hubctl update "*"` fait le Hub puis les apps gérées, en série. Un atelier
+actif sur l'app (marqueur `.workshop.env`) refuse la mise à jour avant toute
+soumission.
 
 **Ajouter une app** : `./hubctl app install <url-git>` (une commande, l'app
 tourne — cf. ci-dessous). La retirer : `./hubctl app remove <slug>`
@@ -196,56 +210,56 @@ tourne — cf. ci-dessous). La retirer : `./hubctl app remove <slug>`
 
 Pour chaque URL git, dans l'ordre et sans étape cachée :
 
-1. **Prérequis** : Hub sain, Docker joignable, `APPS/` inscriptible.
-2. **Clone** dans `APPS/<slug>` (slug = nom du dépôt, validé par la règle du
-   registre Hub `^[a-z0-9-]{2,50}$`). Si l'app y est déjà : « déjà installée —
-   `./hubctl update <slug>` », on passe.
-3. **Dépendances d'abord** (`depends.yaml` → `depends_on: [{slug, note}]`) :
+1. **Prérequis** : Hub sain, Docker joignable, `APPS/` inscriptible ; le dépôt
+   doit être conforme au gabarit d'app (`docker-compose.yml`, `.env.example`,
+   `Makefile`, `VERSION`) — contrôlé avant toute fiche. Si l'app est déjà
+   installée : « déjà installée — `./hubctl update <slug>` », on passe.
+2. **Dépendances d'abord** (`depends.yaml` → `depends_on: [{slug, note}]`) :
    chaque dépendance absente du parc est installée avant l'app, dans l'ordre
-   déclaré, une seule fois. Son URL est résolue au registre du Hub
-   (`git_repo_url`, jeton admin).
-   Introuvable, cycle, ou dépendance en échec : l'app n'est pas installée
-   (clone retiré), les apps suivantes continuent. `--no-deps` les ignore avec
-   un avertissement.
-4. **`.env`** généré depuis `.env.example`, puis **secrets par défaut
-   neutralisés** : toute variable `${VAR:-défaut}` du `docker-compose.yml` dont
-   le nom désigne un secret et dont le défaut ressemble à un placeholder
-   (`changeme`, `admin123`, `password`…) reçoit une valeur aléatoire — jamais
-   une valeur déjà choisie, jamais un DSN, une URL ou un réglage.
-5. **Socle garanti** : si une image `poulidor/socle-{api,web}:<V>` manque
-   (`HUBsocle/VERSION`), `socle build` est lancé — `make sync-env` refuse sans
-   elle. Si le compose passe le contexte de build `socle` du frontend par un
-   lien `socle` local (lien de développement, gitignored, absent d'un clone
-   neuf), le lien est créé vers le `HUBsocle` du parc. Puis `make sync-env`,
-   `make build` (budget 1800 s).
-6. **Approbation** : une app auto-enregistrée naît « en attente » ; hubctl la
-   pré-crée **approuvée** au registre (`POST /api/apps/`, payload de l'UI : les
-   ports lus dans le `.env` après `sync-env`, le Hub en déduit `api_url`,
-   `frontend_url` et `callback_url`). Une entrée déjà présente n'est jamais
-   recréée ; un rejet d'administrateur n'est jamais modifié.
-7. **`make up`** (600 s) puis **health** (300 s), **certificat signé par la CA
-   du Hub** (relance de l'api, qui déclenche `cert_sync` au démarrage, puis du
-   frontend qui charge les certificats), sync du coffre.
-8. **Résumé** : app, état au Hub (approuvée / en attente), certificat (CA du
-   Hub / auto-signé), URL `https://<host>:<port_https>`, et le rappel du
-   certificat racine à installer sur les postes
+   déclaré, une seule fois, **chacune par son propre job**. Son URL est résolue
+   au registre du Hub (`git_repo_url`, jeton admin). Introuvable, cycle, ou
+   dépendance en échec : l'app n'est pas installée, les apps suivantes
+   continuent. `--no-deps` les ignore avec un avertissement.
+3. **Côté Hub** : ports alloués (`POST /api/apps/allocate-ports`), puis fiche
+   **créée et approuvée** au registre (`POST /api/apps/`, puis approbation) —
+   AVANT le job : le moteur ne parle jamais au Hub. Une entrée déjà présente
+   n'est jamais recréée ; un rejet d'administrateur n'est jamais modifié.
+4. **Côté moteur** — un job d'installation (`kind=app`, `mode=install`) :
+   clone de la source par HTTPS sur l'URL normalisée (le PAT hôte sert aux
+   dépôts privés), `.env` généré depuis `.env.example` — **les secrets sont
+   générés par le moteur, jamais demandés ni affichés** —, `APP_VERSION`
+   aligné sur `VERSION`, images du socle garanties (construites localement si
+   absentes), build, démarrage, porte de santé sur la version attendue. Le
+   plan est affiché, puis confirmé.
+5. **Après le verdict** : **certificat signé par la CA du Hub** (relance de
+   l'api, qui déclenche `cert_sync` au démarrage, puis du frontend qui charge
+   les certificats), sync du coffre.
+6. **Résumé** : app, état au Hub (approuvée), certificat (CA du Hub /
+   auto-signé), URL `https://<host>:<port_https>`, et le rappel du certificat
+   racine à installer sur les postes
    (`http://<host>:<port_api_hub>/api/pki/ca.crt`).
+
+Un échec **après le démarrage** défait l'installation : conteneurs arrêtés (les
+volumes sont conservés), dossier retiré — il n'y a pas d'état antérieur à
+restaurer. Ni le certificat ni le coffre ne sont traités sur un job en échec.
 
 **Mot de passe admin du Hub** (approbation) — jamais mémorisé, écrit ni
 journalisé : `HUBCTL_ADMIN_PASSWORD`, sinon `ADMIN_PASSWORD` de `HUB_base/.env`
 (périmé dès que l'admin l'a changé, ce qui est forcé à la première connexion),
 sinon saisie masquée (terminal interactif). Sans mot de passe, l'installation
-n'est **pas** bloquée : l'app tourne et reste « en attente d'approbation »
-(badge **En attente** dans le Hub) — la relancer avec `HUBCTL_ADMIN_PASSWORD`
-l'approuve, même déjà installée.
+s'arrête **avant toute fiche** (code 1) : la fiche doit exister et être
+approuvée avant le job.
 
 **Confirmations** : en terminal interactif, le plan (l'app et ses dépendances)
-est confirmé ; `--yes` les supprime (défaut effectif sans TTY). Un refus laisse
-l'app non installée (clone retiré, code 1). Le menu PROD (touche `5`) demande
-l'URL, un mot de passe admin facultatif, confirme, puis suit le même chemin.
+est confirmé, puis le plan du job de l'app demandée ; `--yes` les supprime
+(défaut effectif sans TTY). Un refus laisse l'app non installée (code 2). Le
+menu PROD (touche `5`) demande l'URL, un mot de passe admin facultatif,
+confirme, puis suit le même chemin.
 
-**Code de sortie** : 0 si toutes les apps demandées répondent, 1 si au moins un
-échec. `--dry-run` n'exécute rien, pas même une commande Docker en lecture.
+**Code de sortie** : 0 si toutes les apps demandées répondent ; 1 échec (Hub,
+job ou dépendance) ; 2 confirmation refusée ; 4 moteur injoignable (ou ancien
+démon). `--dry-run` (option globale : `./hubctl --dry-run app install …`) est
+une simulation pure : aucun clone, aucune fiche, aucun job.
 
 ## Raccourcis clavier
 

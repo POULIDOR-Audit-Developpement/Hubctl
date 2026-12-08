@@ -2,6 +2,7 @@
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 from __future__ import annotations
+import contextlib
 import datetime
 import ipaddress
 import json
@@ -11,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -22,14 +24,20 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from hubctl_cli import hub_state, utils, env_manager, socle
+from hubctl_cli import hub_state, utils, env_manager
 from hubctl_cli import dependencies, ws_groups
 from hubctl_cli import repair_engine
+from hubctl_cli import app_secrets
+from hubctl_cli import engine_git
+from hubctl_cli import engine_identity as ident
+from hubctl_cli import engine_proc
 from hubctl_cli.docker_pools import docker0_gateway, network_prune
 from hubctl_cli import park_checks
 from hubctl_cli.engine_client import (
+    EngineClient,
     action_update_hub_via_engine,
     action_update_source,
+    submit_and_follow,
 )
 
 import string as _string_module
@@ -949,13 +957,8 @@ def action_bootstrap(console, *, force: bool = False, dry_run: bool = False) -> 
     return 0
 
 
-APP_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _console = Console()
-
-
-def valid_app_name(name: str) -> bool:
-    return bool(APP_NAME_RE.match(name))
 
 
 def repo_name_from_url(url: str) -> str | None:
@@ -971,24 +974,56 @@ def repo_name_from_url(url: str) -> str | None:
     return name
 
 
-def _clone_app(console, url, dest, *, dry_run: bool = False) -> bool:
-    """Clone un dépôt git vers dest. Retourne True si succès."""
-    con = console or _console
-    if dest.exists():
-        con.print(f"[red]✗ L'app existe déjà : {dest}[/red]")
-        return False
-    con.print(f"[cyan]→ Clonage de {url}...[/cyan]")
-    rc = utils.run_shell(["git", "clone", url, str(dest)], dry_run=dry_run, console=con)
-    if rc != 0:
-        con.print(f"[red]✗ Échec du clone : {url}[/red]")
-        return False
-    return True
+def _peek_root() -> Path:
+    """Dossier parent des aperçus de source (clone superficiel jetable de
+    `app install`) : le dossier temporaire du système — jamais le parc,
+    jamais APPS/."""
+    return Path(tempfile.gettempdir())
+
+
+@contextlib.contextmanager
+def _source_peek(con, slug: str, url: str):
+    """Aperçu jetable de la source d'une app à installer.
+    ``with _source_peek(…) as source`` donne le dossier d'un clone
+    superficiel (``--depth 1``) de la branche ``main`` — celle que le moteur
+    installera —, ou ``None`` si la source est illisible (clone en échec) ; le
+    dossier est toujours retiré en sortie de bloc.
+
+    Le clone d'INSTALLATION vit dans le moteur (``engine_git.clone_repo``) :
+    la CLI n'a besoin, AVANT de soumettre, que de fichiers de la source —
+    ``depends.yaml`` (dépendances à installer d'abord, chacune par son propre
+    job) et ``.env.example`` (HTTPS de l'app, pour sa fiche au Hub). Rien de
+    ce que la CLI lit ne devient l'app vivante. La source est lue avec les
+    moyens de l'opérateur (clé SSH, assistant d'identifiants), comme le clone
+    d'installation d'autrefois ; le moteur, lui, clone en HTTPS avec le PAT
+    du fichier hôte.
+    """
+    root_dir = _peek_root()
+    root_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix=f"hubctl-peek-{slug}-", dir=root_dir))
+    dest = root / slug
+    con.print(f"[cyan]→ Lecture de la source {escape(url)} (branche main : dépendances, HTTPS)…[/cyan]")
+    rc = utils.run_shell(["git", "clone", "--depth", "1", "--branch", "main", "--",
+                          url, str(dest)], dry_run=False, console=con)
+    try:
+        if rc != 0:
+            con.print(f"[red]✗ Échec du clone : {escape(url)} — rien n'est soumis.[/red]")
+            yield None
+        else:
+            yield dest
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def _validate_app_structure(console, dest, *, dry_run: bool = False) -> bool:
-    """Vérifie la structure template POULIDOR. Supprime dest si invalide."""
+    """Vérifie la structure template POULIDOR. Supprime dest si invalide.
+
+    Les mêmes fichiers requis que le moteur pour une installation
+    (``engine_tx._INSTALL_REQUIRED_FILES``) : le contrôle porte sur l'aperçu de
+    la source, AVANT la fiche au Hub et la soumission — une source que le
+    moteur refuserait ne laisse jamais de fiche orpheline."""
     con = console or _console
-    required = ["docker-compose.yml", "Makefile", ".env.example"]
+    required = ["docker-compose.yml", "Makefile", ".env.example", "VERSION"]
     missing = [f for f in required if not (dest / f).exists()]
     if missing:
         con.print(f"[red]✗ Cette app ne suit pas le template POULIDOR.[/red]")
@@ -1050,19 +1085,39 @@ def _find_free_port(start: int, end: int, used: set[int] | None = None) -> int |
     return None
 
 
-def _detect_app_config(name: str) -> dict:
-    """Auto-détecte slug, ports libres, secrets, Hub URL."""
-    import secrets as _secrets
-    import string as _string
-    from cryptography.fernet import Fernet as _Fernet
+def _allocate_ports_http(hub_host: str, hub_api_port: str, slug: str, host_ip: str) -> dict | None:
+    """Allocation officielle des ports d'une app par le Hub
+    (`POST /api/apps/allocate-ports`, corps `{slug, host}`) : ports préservés
+    par slug+host — registre partagé, aucune collision entre instances — et
+    sous-réseau (`subnet`) que les docker-compose récents exigent
+    (interpolation `APP_SUBNET`). ``None`` si le Hub est injoignable ou refuse.
 
-    # Slug : minuscules + underscores convertis en tirets.
-    # Le Hub exige ^[a-z0-9-]+$ (pas d'underscores), mais les noms de repos
-    # peuvent en contenir (ex: APP_EXEMPLE → app-exemple).
-    slug = name.lower().replace("_", "-")
-    if not valid_app_name(slug):
-        raise ValueError(f"Nom d'app invalide (doit matcher ^[a-z][a-z0-9_-]*$) : {slug}")
+    Par l'HÔTE du Hub (`HUB_HOST`), pas `localhost` : la route n'accepte que
+    les réseaux Docker et la whitelist (le LAN de l'hôte) — et pas de jeton.
+    """
+    import json as _json
+    import urllib.request as _ur
 
+    payload = _json.dumps({"slug": slug, "host": host_ip}).encode()
+    req = _ur.Request(
+        f"http://{hub_host}:{hub_api_port}/api/apps/allocate-ports",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with _ur.urlopen(req, timeout=10) as resp:
+        return _json.loads(resp.read())
+
+
+def _allocate_app_ports(slug: str) -> dict:
+    """Ports et sous-réseau d'une app à installer : allocation officielle du
+    Hub (:func:`_allocate_ports_http`), sinon les premiers ports libres des
+    plages de ``HUB_base/.env`` — repli local inchangé : silencieux quand le
+    Hub est injoignable. Retourne ``{api_port, frontend_port, app_subnet,
+    hub_host, hub_api_port, host_ip}``.
+
+    Lève ``RuntimeError`` si la plage locale est épuisée (aucun port à
+    proposer) et ``ValueError`` si une plage de ``.env`` est illisible.
+    """
     # Lire les plages de ports depuis HUB_base/.env
     api_start = int(_read_hub_env_value("APP_PORT_API_START", "9000"))
     api_end = int(_read_hub_env_value("APP_PORT_API_END", "9499"))
@@ -1094,12 +1149,6 @@ def _detect_app_config(name: str) -> dict:
     if frontend_port is None:
         raise RuntimeError(f"Aucun port frontend libre dans la plage {fe_start}-{fe_end}")
 
-    # Secrets
-    alphabet = _string.ascii_letters + _string.digits
-    pg_password = "".join(_secrets.choice(alphabet) for _ in range(16))
-    fernet_key = _Fernet.generate_key().decode()
-
-    # Hub
     hub_host = _read_hub_env_value("HUB_HOST", "localhost")
     hub_api_port = _read_hub_env_value("HUB_API_PORT", "8000")
     host_ip = _detect_host_ip()
@@ -1107,38 +1156,25 @@ def _detect_app_config(name: str) -> dict:
     # Allocation officielle auprès du Hub : ports préservés par slug+host
     # (registre partagé — évite les collisions entre instances) et
     # APP_SUBNET requis par les docker-compose récents. Fallback silencieux
-    # sur les ports locaux si le Hub est injoignable (le sync-env de l'app
-    # réinterrogera le Hub au build).
+    # sur les ports locaux si le Hub est injoignable.
     app_subnet = None
     try:
-        import json as _json
-        import urllib.request as _ur
-
-        payload = _json.dumps({"slug": slug, "host": host_ip}).encode()
-        req = _ur.Request(
-            f"http://{hub_host}:{hub_api_port}/api/apps/allocate-ports",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-        )
-        with _ur.urlopen(req, timeout=10) as resp:
-            alloc = _json.loads(resp.read())
+        alloc = _allocate_ports_http(hub_host, hub_api_port, slug, host_ip)
+    except Exception:
+        alloc = None                  # Hub injoignable : fallback local
+    if isinstance(alloc, dict):
         if alloc.get("api_port"):
             api_port = int(alloc["api_port"])
         if alloc.get("frontend_port"):
             frontend_port = int(alloc["frontend_port"])
         app_subnet = alloc.get("subnet") or None
-    except Exception:
-        pass  # Hub injoignable : fallback local, l'app retentera au build
 
     return {
-        "slug": slug,
         "api_port": api_port,
         "frontend_port": frontend_port,
         "app_subnet": app_subnet,
-        "postgres_password": pg_password,
-        "fernet_key": fernet_key,
         "hub_host": hub_host,
-        "hub_url": f"http://{hub_host}:{hub_api_port}",
+        "hub_api_port": hub_api_port,
         "host_ip": host_ip,
     }
 
@@ -1164,72 +1200,6 @@ def _show_and_confirm_config(console, config, dest) -> bool:
     except (EOFError, KeyboardInterrupt):
         return False
     return answer in ("", "o", "oui", "y", "yes")
-
-
-def _write_app_env(console, dest, config, *, dry_run: bool = False) -> None:
-    """Génère dest/.env depuis .env.example avec les valeurs détectées."""
-    con = console or _console
-    example = dest / ".env.example"
-    if not example.exists():
-        con.print("[yellow]⚠ .env.example introuvable — .env non généré[/yellow]")
-        return
-    content = example.read_text()
-
-    host_uid = str(os.getuid())
-    api_port = str(config["api_port"])
-    frontend_port = str(config["frontend_port"])
-
-    # Map de substitution : chaque clé = nom de variable dans .env.example.
-    # On couvre toutes les variantes utilisées par les apps réelles du parc :
-    #   - API_PORT (template canonique, APP_EXEMPLE, APP_EXEMPLE_E)
-    #   - APP_PORT / APP_PORT_API (variants historiques)
-    #   - APP_HOST (template canonique, APP_EXEMPLE_E)
-    #   - SERVER_IP (APP_EXEMPLE)
-    #   - HOST_IP (variant)
-    replacements = {
-        "APP_SLUG": config["slug"],
-        "APP_NAME": config["slug"],
-        # Ports — toutes les variantes connues
-        "API_PORT": api_port,
-        "APP_PORT": api_port,
-        "APP_PORT_API": api_port,
-        "FRONTEND_PORT": frontend_port,
-        "FRONTEND_HTTPS_PORT": str(config["frontend_port"] + 1),
-        # Host — toutes les variantes connues
-        "APP_HOST": config["host_ip"],
-        "SERVER_IP": config["host_ip"],
-        "HOST_IP": config["host_ip"],
-        # Secrets
-        "POSTGRES_PASSWORD": config["postgres_password"],
-        "SECRETS_ENCRYPTION_KEY": config["fernet_key"],
-        # Hub
-        "HUB_URL": config["hub_url"],
-        "HUB_HOST": config["hub_host"],
-        "HOST_UID": host_uid,
-    }
-    # Subnet alloué par le Hub — requis par les docker-compose récents
-    # (interpolation APP_SUBNET). Écrit dès la génération du .env : sans lui,
-    # `make build` échoue avant que le sync-env de l'app n'ait pu intervenir.
-    if config.get("app_subnet"):
-        replacements["APP_SUBNET"] = config["app_subnet"]
-
-    # Construire DATABASE_URL si présent dans le template
-    db_url = f"postgresql+asyncpg://app_user:{config['postgres_password']}@db:5432/app_db"
-    replacements["DATABASE_URL"] = db_url
-
-    for key, val in replacements.items():
-        content = re.sub(rf"^{key}=.*$", f"{key}={val}", content, flags=re.MULTILINE)
-
-    # HTTPS par défaut (spec 2026-09-19) : garantir HTTPS_ENABLED=true quand
-    # le .env.example de l'app ne définit pas la clé. Une app qui veut du
-    # HTTP le déclare explicitement (valeur respectée, jamais écrasée).
-    if not re.search(r"^HTTPS_ENABLED=.*$", content, flags=re.MULTILINE):
-        content = content.rstrip("\n") + "\nHTTPS_ENABLED=true\n"
-
-    env_path = dest / ".env"
-    env_path.write_text(content)
-    os.chmod(env_path, 0o600)
-    con.print("[green]✓ .env généré[/green]")
 
 
 # ── Budgets du premier démarrage (E2E VM 26/11) ──
@@ -1280,84 +1250,6 @@ def app_make(app_name: str, target: str, *, dry_run: bool, console=None, timeout
         dry_run=dry_run, console=console, timeout=timeout,
         env={**os.environ, "COMPOSE_PROGRESS": "quiet"},
     )
-
-
-# ── Budgets de démarrage d'une app (secondes) ──
-# Premier démarrage d'une app (`app install`) : build des images api +
-# frontend sans cache, migrations, auto-enregistrement. Même famille de
-# budget que le premier boot du Hub (_build_timeout) : sur une petite VM,
-# le seul build du Hub dépasse 120 s (E2E 26/11) — les anciens 600/120/60
-# ne laissaient aucune marge à un premier build d'app.
-INSTALL_BUILD_TIMEOUT = 1800
-INSTALL_UP_TIMEOUT = 600
-INSTALL_HEALTH_TIMEOUT = 300
-
-
-def _build_up_health(console, dest, *, dry_run: bool = False,
-                     build_timeout: int = INSTALL_BUILD_TIMEOUT,
-                     up_timeout: int = INSTALL_UP_TIMEOUT,
-                     health_timeout: int = INSTALL_HEALTH_TIMEOUT,
-                     before_up=None) -> tuple[bool, str]:
-    """Le chemin unique build → up → health d'une app. Retourne (ok, étape).
-
-    `étape` nomme celle qui a échoué (« build », « up », « health check »,
-    préfixée « timeout » quand le budget est épuisé) — « » si l'app est saine.
-    `before_up` : crochet exécuté entre le build et le démarrage (`app install`
-    y pré-crée l'app approuvée au registre du Hub : lancée avant, elle naîtrait
-    « en attente d'approbation »).
-
-    On ne peut pas faire seulement 'make up' car certains Makefiles n'ont
-    pas --build dans la cible up (template canonique). On ne fait pas non
-    plus 'make up --build' car la cible up peut avoir des pré-traitements
-    (sync-env, SSL) qui ne s'appliquent pas au build.
-    """
-    con = console or _console
-    app_name = dest.name
-
-    if dry_run:
-        con.print(f"[dim](dry-run) make -C {dest} build + up[/dim]")
-        return True, ""
-
-    con.print(f"[cyan]🔨 Build de {app_name}...[/cyan]")
-    rc = app_make(app_name, "build", dry_run=False, console=con, timeout=build_timeout)
-    if rc != 0:
-        if rc == 124:
-            con.print(f"[red]✗ Build de {app_name} toujours en cours après {build_timeout}s (budget épuisé).[/red]")
-            con.print(f"[dim]Le travail continue côté Docker — suivez `docker compose logs -f` dans {dest}, "
-                      "puis relance `make up`.[/dim]")
-            return False, "timeout build"
-        con.print("[red]✗ Échec du build.[/red]")
-        return False, "build"
-
-    if before_up is not None:
-        before_up()
-
-    con.print(f"[cyan]🚀 Démarrage de {app_name}...[/cyan]")
-    rc = app_make(app_name, "up", dry_run=False, console=con, timeout=up_timeout)
-    if rc != 0:
-        if rc == 124:
-            con.print(f"[red]✗ Démarrage de {app_name} toujours en cours après {up_timeout}s (budget épuisé).[/red]")
-            return False, "timeout up"
-        con.print("[red]✗ Échec du démarrage.[/red]")
-        return False, "up"
-
-    con.print("[cyan]💚 Health check...[/cyan]")
-    ok = _health_check(app_name, console=con, timeout=health_timeout)
-    if not ok:
-        con.print("[yellow]⚠ L'app n'a pas passé le health check.[/yellow]")
-        con.print("[dim]Logs récents :[/dim]")
-        try:
-            result = subprocess.run(
-                ["docker", "compose", "logs", "api", "--tail", "20"],
-                capture_output=True, text=True, timeout=10, cwd=str(dest),
-            )
-            con.print(f"[dim]{result.stdout[-500:]}[/dim]")
-        except Exception:
-            pass
-        con.print(f"[yellow]L'app est clonée dans {dest} — corrige le .env et relance 'make up'.[/yellow]")
-        return False, "health check"
-
-    return True, ""
 
 
 def _get_vault():
@@ -1473,18 +1365,18 @@ def _hub_precheck(con) -> bool:
 # `hubctl app install <url-git>` — une commande, l'app tourne
 # ═════════════════════════════════════════════════════════════════════════════
 #
-# Installation d'une app neuve VRAIMENT en service : clone (fonctions partagées
-# _clone_app / _validate_app_structure / _detect_app_config / _write_app_env /
-# _build_up_health / coffre), dépendances installées d'abord, secrets par
-# défaut neutralisés, images du socle garanties (`make sync-env` refuse sans
-# elles), app pré-créée APPROUVÉE au registre (l'auto-enregistrement la fait
-# naître « en attente »), certificat signé par la CA du Hub, budgets de
-# premier démarrage.
+# Installation d'une app neuve VRAIMENT en service, PAR le moteur de jobs
+# (tâche 13, livraison 2) : la CLI lit la source (aperçu jetable : dépendances
+# d'abord, chacune par son propre job), fait les ops Hub en un point (ports,
+# fiche APPROUVÉE au registre — l'auto-enregistrement la ferait naître « en
+# attente »), soumet UN job `app` en mode `install` (clone, .env aux secrets
+# générés, build, démarrage, porte de santé : le travail du moteur) et, le
+# verdict réussi, pose le certificat signé par la CA du Hub puis le coffre.
 #
-# Contrat de sortie : 0 si toutes les apps demandées répondent, 1 sinon.
+# Contrat de sortie : 0 si toutes les apps demandées sont en service, 1 si un
+# échec (job ou Hub), 2 sur un refus de confirmation, 4 moteur injoignable.
 
-INSTALL_SOCLE_TIMEOUT = 1800       # build des images de base (api + web)
-INSTALL_SYNC_ENV_TIMEOUT = 300
+
 INSTALL_RESTART_TIMEOUT = 120      # relance api / frontend (certificat)
 INSTALL_RESTART_HEALTH_TIMEOUT = 120
 INSTALL_CERT_WAIT_TIMEOUT = 60     # cert_sync au démarrage de l'api
@@ -1974,35 +1866,9 @@ def _app_url(env: dict[str, str]) -> str:
 
 
 # ── Secrets par défaut neutralisés ────────────────────────────────────────────
-
-
-# Le NOM de la variable désigne un secret…
-_SECRET_NAME_RE = re.compile(
-    r"(?:^|_)(?:SECRET|SECRETS|PASSWORD|PASSWD|PASS|PWD|PASSPHRASE|TOKEN|CREDENTIAL|CREDENTIALS|SALT)(?:$|_)"
-    r"|(?:^|_)(?:PRIVATE|SIGNING|ENCRYPTION|ENCRYPT|API|FERNET|MASTER|SESSION|ACCESS|REFRESH|JWT|HMAC)_KEY(?:$|_)")
-# … sauf quand un affixant de configuration l'en détourne (AUTH_MODE, *_NAME,
-# *_URL, PUBLIC_KEY, PASSWORD_HASH_ITERATIONS…).
-_NOT_SECRET_NAME_RE = re.compile(
-    r"(?:^|_)(?:PUBLIC|KEYBOARD|PRIMARY|FOREIGN)(?:$|_)"
-    r"|_(?:NAMES?|PATHS?|FILES?|URL|URI|DIRS?|ENABLED|ALGORITHMS?|ALGO|MODE|HEADERS?|PROMPT|HINT|"
-    r"FIELDS?|IDS?|TTL|TIMEOUT|EXPIR(?:Y|ES|ATION)|ITERATIONS|ROUNDS|LENGTH|SIZE|SOURCE|TYPE|"
-    r"FORMAT|ENCODING|PREFIX|SUFFIX|MESSAGE|QUESTION|POLICY|RULES?|MIN|MAX|STRENGTH)(?:$|_)")
-# `${VAR:-défaut}` du docker-compose.yml.
-_COMPOSE_DEFAULT_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}")
-# Un défaut « jeton » : ni URL, ni DSN, ni liste, ni JSON — un simple mot de passe.
-_TOKEN_DEFAULT_RE = re.compile(r"^[A-Za-z0-9!@#$%^&*+\-_.~?]{1,48}$")
-# Défaut qui RESSEMBLE à un placeholder (insensible à la casse).
-_PLACEHOLDER_SUBSTRINGS = (
-    "changeme", "changeit", "change_me", "change-it", "admin123", "password", "passwd",
-    "passw0rd", "secret", "placeholder", "insecure", "qwerty", "letmein", "hunter2",
-    "example", "exemple", "tochange", "votre",
-)
-_PLACEHOLDER_WORDS = frozenset(
-    "change changer achanger replace remplace admin root toor test tests demo dummy "
-    "sample todo fixme please default x xx xxx xxxx".split())
-# Défaut purement numérique : placeholder seulement pour un nom qui FINIT par un
-# mot de secret (DB_PASS, *_KEY) — jamais PASSWORD_HASH_ITERATIONS.
-_TRAILING_SECRET_RE = re.compile(r"(?:^|_)(?:PASS|PASSWORD|PASSWD|PWD|SECRET|TOKEN|PASSPHRASE|KEY)$")
+#
+# Règle de sélection et génération : `app_secrets` (partagé avec le moteur de
+# mise à jour). Ici, seule la partie CLI : fichiers et console.
 
 
 def _is_placeholder_secret(name: str, default: str) -> bool:
@@ -2011,17 +1877,7 @@ def _is_placeholder_secret(name: str, default: str) -> bool:
     changeit…). Conservateur par construction : un faux négatif laisse un défaut
     faible (visible), un faux positif casserait l'app (DSN, mode d'auth…).
     """
-    value = (default or "").strip().strip("\"'")
-    if not value or not _TOKEN_DEFAULT_RE.match(value):
-        return False
-    if not _SECRET_NAME_RE.search(name) or _NOT_SECRET_NAME_RE.search(name):
-        return False
-    lowered = value.lower()
-    if any(s in lowered for s in _PLACEHOLDER_SUBSTRINGS):
-        return True
-    if any(w in _PLACEHOLDER_WORDS for w in re.split(r"[^a-z0-9]+", lowered)):
-        return True
-    return value.isdigit() and _TRAILING_SECRET_RE.search(name) is not None
+    return app_secrets.is_placeholder_secret(name, default)
 
 
 def _random_secret(name: str) -> str:
@@ -2029,12 +1885,7 @@ def _random_secret(name: str) -> str:
     chiffrement (format que l'app valide — cf. SECRETS_ENCRYPTION_KEY), sinon 32
     caractères alphanumériques (aucun caractère spécial : sûr dans un .env, une
     URL, un shell)."""
-    import secrets as _secrets
-    if "ENCRYPTION_KEY" in name or "FERNET_KEY" in name:
-        from cryptography.fernet import Fernet
-        return Fernet.generate_key().decode()
-    alphabet = _string_module.ascii_letters + _string_module.digits
-    return "".join(_secrets.choice(alphabet) for _ in range(32))
+    return app_secrets.random_secret(name)
 
 
 def _neutralize_default_secrets(con, dest: Path) -> list[str]:
@@ -2044,8 +1895,12 @@ def _neutralize_default_secrets(con, dest: Path) -> list[str]:
     défaut ressemble à un placeholder reçoit une valeur aléatoire dans le .env —
     avant `make build`, donc avant que le conteneur ne le voie. Une clé déjà
     renseignée avec autre chose que ce défaut n'est JAMAIS écrasée ; si elle
-    porte encore le défaut (recopié de .env.example par _write_app_env), elle est
-    neutralisée aussi. Annonce les clés par leur nom, jamais leur valeur.
+    porte encore le défaut (recopié de .env.example), elle est neutralisée
+    aussi. Annonce les clés par leur nom, jamais leur valeur.
+
+    Le déploiement d'une app passant par le moteur, la neutralisation d'une
+    installation vit dans ``engine_env.render_app_env`` ; cette fonction n'a
+    plus d'appelant dans le déploiement (conservée : ``test_app_secrets``).
     """
     compose, env_path = dest / "docker-compose.yml", dest / ".env"
     if not compose.exists() or not env_path.exists():
@@ -2054,140 +1909,12 @@ def _neutralize_default_secrets(con, dest: Path) -> list[str]:
         content = compose.read_text(errors="replace")
     except OSError:
         return []
-    env = env_manager.read_env(env_path)
-    updates: dict[str, str] = {}
-    for name, default in _COMPOSE_DEFAULT_RE.findall(content):
-        if name in updates or not _is_placeholder_secret(name, default):
-            continue
-        current = (env.get(name) or "").strip().strip("\"'")
-        if current and current.lower() != default.strip().strip("\"'").lower():
-            continue                  # valeur choisie : conservée
-        updates[name] = _random_secret(name)
+    updates = app_secrets.neutralization_updates(content, env_manager.read_env(env_path))
     if updates:
         env_manager.write_env(env_path, updates)
         con.print("[green]✓ Secrets par défaut neutralisés dans le .env : "
                   + escape(", ".join(updates)) + "[/green]")
     return list(updates)
-
-
-# ── Socle garanti ────────────────────────────────────────────────────────────
-
-
-def _docker_image_exists(tag: str) -> bool:
-    try:
-        r = subprocess.run(["docker", "image", "inspect", tag],
-                           capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return r.returncode == 0
-
-
-def _ensure_socle_image(console=None, *, dry_run: bool = False) -> bool:
-    """Garantit les images LOCALES du socle (poulidor/socle-api et socle-web, à
-    la version de HUBsocle/VERSION) : `make sync-env` d'une app socle refuse de
-    s'exécuter sans elles. Présentes → no-op silencieux ; absentes →
-    `socle build` (budget INSTALL_SOCLE_TIMEOUT). Appelé avant `make sync-env`.
-
-    Retourne False si le build échoue — sans bloquer : hubctl ne sait pas si
-    l'app dépend du socle, et l'app qui en dépend le dira à son sync-env.
-    """
-    con = console or _console
-    try:
-        version = socle.socle_version(socle.find_socle_dir())
-    except (FileNotFoundError, OSError):
-        con.print("[yellow]⚠ HUBsocle introuvable (méta-repo/HUBsocle) — images du socle non "
-                  "vérifiées ; une app qui en dépend le signalera à son `make sync-env`.[/yellow]")
-        return True
-    if not version:
-        con.print("[yellow]⚠ HUBsocle/VERSION illisible — images du socle non vérifiées.[/yellow]")
-        return True
-    tags = [f"{image}:{version}" for image in socle.PACKAGES.values()]
-    if dry_run:
-        # Contrôle pur : pas même un `docker image inspect` en dry-run.
-        con.print(f"[dim](dry-run) images du socle {', '.join(tags)} — `./hubctl socle build` "
-                  "si l'une manque[/dim]")
-        return True
-    if all(_docker_image_exists(tag) for tag in tags):
-        return True
-    con.print(f"[cyan]🧱 Socle {version} : image(s) locale(s) absente(s) — construction "
-              f"(budget {INSTALL_SOCLE_TIMEOUT} s, sortie ci-dessous)…[/cyan]")
-    rc = socle.socle_build(console=con, timeout=INSTALL_SOCLE_TIMEOUT)
-    if rc != 0:
-        con.print(f"[yellow]⚠ Build du socle {version} échoué (rc {rc}) — voir ci-dessus, "
-                  "ou lance `./hubctl socle build` puis `./hubctl update <slug>`.[/yellow]")
-        return False
-    return True
-
-
-def _ensure_socle_context(con, dest: Path) -> bool:
-    """Garantit le contexte de build `socle` du frontend (compose : additional_contexts).
-
-    Le gabarit pointe ce contexte directement vers `../../HUBsocle`, le socle
-    du parc. Une app héritée peut passer par un lien `socle` LOCAL — lien de
-    développement, gitignored, donc ABSENT d'un clone neuf : `make build`
-    échoue alors (« unable to prepare context »). Si la cible déclarée manque
-    (ou est un lien pendataire) et s'appelle `socle`, hubctl crée le lien,
-    relatif et calculé — relocalisable — vers le HUBsocle du parc.
-
-    Retourne False si le contexte manque toujours (avertissement affiché) :
-    le build de l'app le confirmera.
-    """
-    import yaml
-    try:
-        compose = yaml.safe_load((dest / "docker-compose.yml").read_text(errors="replace")) or {}
-    except (yaml.YAMLError, OSError, UnicodeError):
-        return True                      # compose illisible : le build le dira
-    services = compose.get("services") if isinstance(compose, dict) else None
-    if not isinstance(services, dict):
-        return True
-    manquants: list[str] = []
-    for service in services.values():
-        build = service.get("build") if isinstance(service, dict) else None
-        contexts = build.get("additional_contexts") if isinstance(build, dict) else None
-        if isinstance(contexts, dict):
-            items = list(contexts.items())
-        elif isinstance(contexts, list):
-            items = [tuple(str(c).replace(":", "=", 1).split("=", 1))
-                     if "=" in str(c) else (str(c), str(c)) for c in contexts]
-        else:
-            items = []
-        for name, value in items:
-            # Valeur interpolée (${HUBSOCLE_DIR:-…}) ou URL : hors de portée.
-            if (name == "socle" and isinstance(value, str)
-                    and "${" not in value and "://" not in value
-                    and not (dest / value).exists()):
-                manquants.append(value)
-    if not manquants:
-        return True
-    try:
-        socle_dir: Path | None = socle.find_socle_dir()
-    except (FileNotFoundError, OSError):
-        socle_dir = None
-    ok = True
-    for value in dict.fromkeys(manquants):
-        target = dest / value
-        lien = target.name == "socle" and socle_dir is not None
-        if lien and target.is_symlink():
-            target.unlink()                  # lien pendataire : on le refait
-        if lien:
-            try:
-                target.symlink_to(os.path.relpath(socle_dir, target.parent),
-                                  target_is_directory=True)
-            except OSError as e:
-                lien = False
-                con.print(f"[yellow]⚠ Impossible de créer le lien `socle` ({escape(str(e))}) — "
-                          "le build du frontend échouera ; à la main : "
-                          f"ln -s ../../HUBsocle {escape(value)}[/yellow]")
-                ok = False
-                continue
-            con.print(f"[green]✓ Lien « {escape(value)} » créé vers HUBsocle du parc — contexte "
-                      "de build du frontend (lien de développement, gitignored)[/green]")
-        else:
-            con.print(f"[yellow]⚠ Contexte de build `socle` introuvable ({escape(value)}) — le "
-                      "build du frontend échouera ; vérifie la présence de HUBsocle à la racine "
-                      "du parc.[/yellow]")
-            ok = False
-    return ok
 
 
 # ── Makefile / compose de l'app ──────────────────────────────────────────────
@@ -2345,11 +2072,18 @@ class _InstallResult:
     slug: str
     url: str
     is_dependency: bool = False
-    ok: bool = False          # l'app répond (ou : déjà installée)
+    ok: bool = False          # l'app est en service (ou : déjà installée)
     state: str = ""           # état au registre du Hub : approuvée / en attente / rejetée…
     cert: str = ""            # CA du Hub / auto-signé / …
     detail: str = ""          # installée / déjà installée / raison de l'échec
     app_url: str = ""
+    exit_code: int = 1        # code de la commande si l'app n'est pas en service : 1, 2 ou 4
+
+    @property
+    def code(self) -> int:
+        """Code de retour de cette app : 0 si elle est en service, sinon
+        1 (échec), 2 (refus de confirmation) ou 4 (moteur injoignable)."""
+        return 0 if self.ok else self.exit_code
 
 
 class _InstallRun:
@@ -2367,6 +2101,9 @@ class _InstallRun:
         self.failed: set[str] = set()               # slugs en échec plus tôt dans cette commande
         self.done: dict[str, _InstallResult] = {}   # installées avec succès dans cette commande
         self.results: list[_InstallResult] = []     # une ligne de résumé par app, dans l'ordre
+        self.examples: dict[str, dict[str, str]] = {}   # .env.example de chaque source aperçue
+        self.states: dict[str, str] = {}            # état de la fiche au Hub, par slug (_install_hub_ops)
+        self.halted: tuple[str, int] | None = None   # (raison, code) : plus aucune cible n'est tentée
         self._ca_pem: str | None = None
 
     def ca_pem(self) -> str | None:
@@ -2467,10 +2204,17 @@ def _install_plan(run: _InstallRun, res: _InstallResult, dest: Path) -> list[tup
 
 def _install_confirm(run: _InstallRun, res: _InstallResult, plan) -> bool:
     """Confirmation (terminal interactif, sans --yes) du plan d'installation :
-    l'app et les dépendances qu'elle va embarquer."""
-    if run.yes or run.confirm is None:
+    l'app et les dépendances qu'elle va embarquer — avant TOUTE soumission ; le
+    plan de chaque job a sa propre confirmation au moteur. Sans terminal
+    (aucun `confirm`) et sans --yes : refus (code 2), rien n'est soumis —
+    jamais une installation lancée sans que personne l'ait voulue."""
+    if run.yes:
         return True
     con = run.con
+    if run.confirm is None:
+        con.print("[red]✗ Confirmation impossible (terminal non interactif) : relancez avec "
+                  "--yes pour installer sans confirmation.[/red]")
+        return False
     con.print(f"Plan d'installation de « {escape(res.slug)} » :")
     con.print(f"  • {escape(res.slug)}  ({escape(res.url)})")
     for dep_slug, url, _note in plan:
@@ -2490,48 +2234,144 @@ def _install_confirm(run: _InstallRun, res: _InstallResult, plan) -> bool:
     return accepted
 
 
-def _install_provision(run: _InstallRun, res: _InstallResult, dest: Path) -> None:
-    """Configure et démarre l'app clonée (ses dépendances sont en service) :
-    .env → secrets par défaut neutralisés → socle → sync-env → build →
-    pré-création approuvée → up → health → certificat de la CA du Hub → coffre."""
+# Variantes historiques des clés du `.env`, déclarées par des apps héritées
+# (anciens gabarits) : `API_PORT` et `HOST_IP` sont les clés canoniques.
+_INSTALL_KEY_VARIANTS = {"APP_PORT": "API_PORT", "APP_PORT_API": "API_PORT",
+                         "APP_HOST": "HOST_IP", "SERVER_IP": "HOST_IP"}
+
+
+def _install_values(slug: str, alloc: dict, example: dict[str, str]) -> dict:
+    """Valeurs NON secrètes de la requête d'installation d'une app — les clés
+    que le moteur écrit dans le ``.env`` (il génère lui-même
+    ``POSTGRES_PASSWORD`` et ``SECRETS_ENCRYPTION_KEY`` : aucun secret ne part
+    jamais dans une demande de job, le démon le refuserait).
+    ``APP_SLUG`` vaut toujours le slug : le moteur refuse une valeur
+    divergente de l'identité. ``APP_SUBNET`` seulement quand le Hub en a
+    attribué un (une valeur vide écraserait celle de l'exemple).
+
+    ``example`` : clés du ``.env.example`` de la source. Les variantes
+    historiques (:data:`_INSTALL_KEY_VARIANTS`) que des apps héritées déclarent
+    partent avec la valeur de leur clé canonique — l'ancien ``.env`` de la CLI
+    les remplaçait —, et SEULEMENT quand l'exemple les porte : le moteur ajoute
+    au ``.env`` toute clé reçue, l'ancienne CLI ne remplaçait que les lignes
+    existantes.
+    """
+    host, port = alloc["hub_host"], alloc["hub_api_port"]
+    frontend = alloc["frontend_port"]
+    values = {
+        "APP_SLUG": slug,
+        "APP_NAME": slug,
+        "API_PORT": str(alloc["api_port"]),
+        "FRONTEND_PORT": str(frontend),
+        "FRONTEND_HTTPS_PORT": str(frontend + 1),       # convention du template
+        "HUB_HOST": host,
+        "HUB_URL": f"http://{host}:{port}",
+        "HOST_IP": alloc["host_ip"],
+        "HUB_API_PORT": port,
+        "HOST_UID": str(os.getuid()),
+    }
+    if alloc.get("app_subnet"):
+        values["APP_SUBNET"] = alloc["app_subnet"]
+    for variant, canonical in _INSTALL_KEY_VARIANTS.items():
+        if variant in example:
+            values[variant] = values[canonical]
+    return values
+
+
+def _install_sheet_payload(slug: str, values: dict, example: dict[str, str] | None) -> dict:
+    """Payload de création de la fiche (:func:`_precreate_payload`) depuis les
+    valeurs de la requête du job : mêmes lectures que sur l'ancien ``.env``
+    après ``sync-env`` (nom, ports, port HTTPS), et ``HTTPS_ENABLED`` de
+    l'exemple de la source — la seule clé de l'app que le Hub doit connaître
+    avant que le moteur ait généré le ``.env``."""
+    env = dict(values)
+    https = (example or {}).get("HTTPS_ENABLED")
+    if https is not None:
+        env["HTTPS_ENABLED"] = https
+    return _precreate_payload(slug, env)
+
+
+def _install_hub_ops(run: _InstallRun, slug: str, parsed_url) -> dict:
+    """Ops Hub de l'installation d'UNE app — l'unique point d'appel au Hub
+    AVANT la soumission du job (tâche 13, livraison 2) : login admin,
+    allocation des ports, fiche pré-créée et APPROUVÉE au registre. La fiche
+    existe et est approuvée quand le job part : fin de l'orchestration
+    retardée (le ``before_up`` entre build et ``up``) — le moteur, lui,
+    n'appelle jamais le Hub.
+
+    Retourne les valeurs NON secrètes de la requête du job
+    (:func:`_install_values`). L'état de la fiche (« approuvée », « en
+    attente », « rejetée ») est mémorisé dans ``run.states[slug]`` : sans
+    jeton admin, rien n'est bloqué, l'app s'auto-enregistre « en attente ».
+
+    ``parsed_url`` : URL git validée de la source (trace). Lève si aucun port
+    n'est proposable : sans ``API_PORT``, le moteur ne pourrait pas sonder
+    l'app — rien n'est soumis, et la fiche n'est pas créée.
+    """
     con = run.con
-    slug = res.slug
     # Jeton admin résolu MAINTENANT que l'opérateur vient de confirmer : la
-    # pré-création a lieu après le build (plusieurs minutes) — une saisie de
-    # mot de passe à cet instant-là surprendrait un opérateur parti. Sans mot
-    # de passe disponible : rien n'est affiché ici, la pré-création préviendra.
+    # soumission suit immédiatement — une saisie de mot de passe à cet instant
+    # surprendrait un opérateur parti. Sans mot de passe disponible : rien
+    # n'est affiché ici, la pré-création préviendra.
     run.admin.token()
-    config = _detect_app_config(slug)
-    _write_app_env(con, dest, config, dry_run=False)
-    _neutralize_default_secrets(con, dest)
-    _ensure_socle_image(con)
-    _ensure_socle_context(con, dest)
-    if _makefile_has_target(dest, "sync-env"):
-        con.print("[cyan]🔧 make sync-env (ports, host du Hub, version)…[/cyan]")
-        if app_make(slug, "sync-env", dry_run=False, console=con,
-                    timeout=INSTALL_SYNC_ENV_TIMEOUT) != 0:
-            raise RuntimeError("`make sync-env` a échoué — voir le message du gabarit ci-dessus")
-    else:
-        con.print("[dim]ℹ Pas de cible `sync-env` dans le Makefile — étape ignorée.[/dim]")
+    con.print(f"[cyan]♢ « {escape(slug)} » : ops Hub (ports, fiche approuvée) pour "
+              f"{escape(str(parsed_url))}…[/cyan]")
+    values = _install_values(slug, _allocate_app_ports(slug), run.examples.get(slug) or {})
+    # Fiche au registre : créée APPROUVÉE (l'auto-enregistrement la ferait
+    # naître « en attente d'approbation »), ou approuvée si elle y est déjà en
+    # attente. Jamais de création ni d'approbation sans jeton admin.
+    run.states[slug], _approved_now = _hub_ensure_approved(
+        con, run.admin, slug,
+        payload=_install_sheet_payload(slug, values, run.examples.get(slug)))
+    return values
+
+
+def _install_request(slug: str, url: str, values: dict) -> dict:
+    """La demande du job ``app`` d'installation : ``mode=install``, l'identité
+    CONSTRUITE par la CLI (dossier neuf = slug, projet compose = slug en
+    minuscules, source en HTTPS — décision du 07/12 : le moteur ne la résout
+    pas, il en contrôle la forme) et les valeurs non secrètes des ops Hub."""
+    return {"mode": "install",
+            "identity": {"folder": slug, "compose_project": slug.lower(),
+                         "remote_url": engine_git.normalize_git_url(url),
+                         "app_slug": slug, "path": str(hub_state.APPS_DIR / slug)},
+            "values": dict(values)}
+
+
+def _job_failure(rc: int) -> tuple[str, int]:
+    """(détail, code) d'un job qui n'a pas mis l'app en service — le suivi du
+    job a déjà imprimé le verdict ou le refus du moteur : 4 moteur
+    injoignable, 2 job non approuvé (confirmation, valeurs manquantes), 1
+    échec (``rolled_back`` compris : une installation n'a pas de retour
+    arrière, le moteur défait ce qu'il a créé)."""
+    if rc == 4:
+        return "moteur injoignable — rien n'a été installé", 4
+    if rc == 2:
+        return "job non approuvé — voir le message du moteur ci-dessus", 2
+    return "échec du job — voir le verdict du moteur ci-dessus", 1
+
+
+def _install_after_verdict(run: _InstallRun, res: _InstallResult, dest: Path) -> None:
+    """Étapes de la CLI APRÈS le verdict réussi d'un job d'installation (le
+    moteur a déplacé le clone dans ``APPS/<slug>`` et démarré l'app) : l'URL
+    de l'app, le certificat de la CA du Hub si l'app sert en HTTPS (relance de
+    l'api puis du frontend), puis le coffre. Un job en échec ne vient jamais
+    ici : le moteur a défait son installation, il ne reste rien à sécuriser.
+    Lève si le dossier de l'app manque (moteur et CLI ne voient pas le même
+    parc) : l'app n'est pas déclarée en service.
+    """
+    con = run.con
+    if not dest.is_dir():
+        raise RuntimeError(f"job réussi mais {dest} est absent")
     env = env_manager.read_env(dest / ".env")
     res.app_url = _app_url(env)
-    payload = _precreate_payload(slug, env)
-
-    def precreate() -> None:
-        res.state, _approved_now = _hub_ensure_approved(con, run.admin, slug, payload=payload)
-
-    ok, step = _build_up_health(con, dest, dry_run=False, before_up=precreate)
-    if not ok:
-        res.detail = f"échec {step}"
-        if step != "build" and step != "timeout build" and res.state == "en attente":
-            res.detail += " — l'app s'auto-enregistrera « en attente d'approbation »"
-        return
-    res.cert, api_ok = _restart_for_hub_cert(con, slug, dest, ca_pem=run.ca_pem())
-    if not api_ok:
-        res.detail = "l'api ne répond plus après la relance pour le certificat du Hub"
-        return
+    if _env_flag(env.get("HTTPS_ENABLED"), True):
+        res.cert, api_ok = _restart_for_hub_cert(con, res.slug, dest, ca_pem=run.ca_pem())
+        if not api_ok:
+            res.detail = "l'api ne répond plus après la relance pour le certificat du Hub"
+            return
     res.ok, res.detail = True, "installée"
-    _sync_app_coffre(con, slug, dry_run=False)
+    _sync_app_coffre(con, res.slug, dry_run=False)
 
 
 def _install_present(run: _InstallRun, res: _InstallResult, dest: Path) -> _InstallResult:
@@ -2564,14 +2404,18 @@ def _install_present(run: _InstallRun, res: _InstallResult, dest: Path) -> _Inst
     return res
 
 
-def _install_one(run: _InstallRun, url: str, slug: str, *, is_dependency: bool = False) -> _InstallResult:
-    """Installe UNE app (clone → dépendances → configuration → service). Ne lève jamais.
+def _install_one(run: _InstallRun, url: str, slug: str, *, is_dependency: bool = False,
+                 client: EngineClient | None = None) -> _InstallResult:
+    """Installe UNE app PAR le moteur. Ne lève jamais.
 
     - déjà présente dans APPS/ → saut (rattrapage d'approbation seul), rc ok ;
-    - clonée puis non installable (dépendance introuvable, cycle, annulation,
-      dépendance en échec) → le clone est retiré, l'app n'est PAS installée ;
-    - en échec plus tard (build, démarrage, health) → le dossier est CONSERVÉ
-      pour diagnostic (logs, .env).
+    - source illisible (clone, gabarit non conforme), cycle, annulation,
+      dépendance en échec → rien n'est soumis, l'app n'est PAS installée (le
+      parc est intact : l'aperçu de la source vit hors du parc) ;
+    - sinon : dépendances d'abord (chacune par son propre job), ops Hub, UN
+      job ``app`` en mode ``install`` suivi jusqu'à son verdict, puis — verdict
+      réussi seulement — le certificat de la CA du Hub et le coffre. Un échec
+      du job ne lance ni l'un ni l'autre : le moteur a défait l'installation.
     """
     con = run.con
     if slug in run.done:                      # déjà installée pendant cette commande
@@ -2581,46 +2425,66 @@ def _install_one(run: _InstallRun, url: str, slug: str, *, is_dependency: bool =
     if present is not None:
         return _install_present(run, res, present)
     if run.dry_run:
-        con.print(f"[dim](dry-run) clone {url} → dépendances → .env → socle → sync-env → "
-                  "build → approbation → up → health → certificat[/dim]")
+        con.print(f"[dim](dry-run) ops Hub → job du moteur (clone → .env → build → up → "
+                  "santé) → certificat → coffre[/dim]")
         res.ok, res.detail = True, "(simulé) serait installée"
+        return res
+    if run.halted:
+        res.detail, res.exit_code = f"non tentée — {run.halted[0]}", run.halted[1]
+        _install_fail(con, res, res.detail)
         return res
     if slug in run.failed:
         _install_fail(con, res, f"« {slug} » déjà en échec plus tôt dans cette commande")
         return res
 
-    dest = hub_state.APPS_DIR / slug
     run.stack.append(slug)
     try:
         if not disk_guard(con):
             res.detail = "espace disque insuffisant"
             return res
-        if not _clone_app(con, url, dest):
-            res.detail = "échec du clone"
-            return res
-        if not _validate_app_structure(con, dest):
-            res.detail = "structure template invalide"   # dossier déjà retiré par la validation
-            return res
-        plan = _install_plan(run, res, dest)
+        with _source_peek(con, slug, url) as source:
+            if source is None:
+                res.detail = "échec du clone"
+                return res
+            if not _validate_app_structure(con, source):
+                res.detail = "structure template invalide"   # aperçu déjà retiré par la validation
+                return res
+            run.examples[slug] = env_manager.read_env(source / ".env.example")
+            plan = _install_plan(run, res, source)
         # Une dépendance est couverte par le plan confirmé de l'app qui l'exige.
-        if plan is None or (not is_dependency and not _install_confirm(run, res, plan)):
-            if not res.detail:
-                res.detail = "installation annulée"
-            shutil.rmtree(dest, ignore_errors=True)
-            con.print(f"[dim]Dossier cloné « {slug} » retiré — l'app n'est pas installée.[/dim]")
+        confirmed = plan is not None and (is_dependency or _install_confirm(run, res, plan))
+        if not confirmed:
+            res.detail = res.detail or "installation annulée"
+            res.exit_code = 1 if plan is None else 2
+            con.print(f"[dim]Rien n'a été soumis — « {slug} » n'est pas installée.[/dim]")
             return res
         for dep_slug, dep_url, _note in plan:
             con.print()
             con.print(f"[bold cyan]▸ dépendance « {dep_slug} »[/bold cyan]")
-            dep = _install_one(run, dep_url, dep_slug, is_dependency=True)
+            dep = _install_one(run, dep_url, dep_slug, is_dependency=True, client=client)
             run.record(dep)
             if not dep.ok:
                 res.detail = f"dépendance « {dep_slug} » non installée ({dep.detail})"
-                shutil.rmtree(dest, ignore_errors=True)
                 con.print(f"[red]✗ « {slug} » n'est pas installée : {escape(res.detail)}.[/red]")
                 return res
-        con.print(f"[bold]→ Configuration et démarrage de « {slug} »…[/bold]")
-        _install_provision(run, res, dest)
+        con.print(f"[bold]→ « {slug} » : ops Hub, puis job du moteur…[/bold]")
+        values = _install_hub_ops(run, slug, url)
+        res.state = run.states.get(slug, "")
+        # Une dépendance est couverte par le plan confirmé de l'app qui l'exige
+        # (ou par --yes) : son job montre son plan au moteur sans redemander.
+        rc = submit_and_follow(
+            con, client, kind="app", subject=slug,
+            request=_install_request(slug, url, values), dry_run=False,
+            yes=run.yes or is_dependency, render_plan=render_app_plan)
+        if rc == 0:
+            _install_after_verdict(run, res, hub_state.APPS_DIR / slug)
+        else:
+            res.detail, res.exit_code = _job_failure(rc)
+            con.print(f"[red]✗ « {escape(slug)} » n'est pas installée : {escape(res.detail)}.[/red]")
+            if res.exit_code in (2, 4):
+                # sans moteur, ou avec un job resté en attente d'approbation
+                # (le suivant serait refusé) : plus aucune cible n'est tentée
+                run.halted = (res.detail, res.exit_code)
     except Exception as e:
         res.ok, res.detail = False, f"erreur : {e}"
         return res
@@ -2655,6 +2519,8 @@ def _install_report(run: _InstallRun) -> None:
             resultat = "[green]✓ installée[/green]"
         elif r.detail == "installation annulée":
             resultat = "[yellow]— annulée[/yellow]"
+        elif r.code == 2:
+            resultat = "[yellow]— non approuvée[/yellow]"
         else:
             resultat = "[red]✗ échec[/red]"
             echecs.append(r)
@@ -2684,23 +2550,43 @@ def _install_report(run: _InstallRun) -> None:
         con.print(f"[bold]{en_service}/{len(run.results)} app(s) en service[/bold]")
 
 
-def action_app_install(console, targets, *, no_deps: bool = False, yes: bool = False,
-                       dry_run: bool = False, prompt_password=None, confirm=None) -> int:
-    """`hubctl app install <url-git>…` — installe des apps du parc, en service.
+def _install_rc(results: list[_InstallResult]) -> int:
+    """Code de la commande : 4 si le moteur a été injoignable (rien n'a pu
+    être installé tant qu'il l'était), 1 si un échec, 2 s'il ne reste que des
+    refus de confirmation, 0 si toutes les apps demandées sont en service."""
+    if not results:
+        return 1
+    for code in (4, 1, 2):
+        if any(r.code == code for r in results):
+            return code
+    return 0
 
-    Pour chaque URL git :
-    clone dans APPS/, dépendances d'abord (depends.yaml), .env généré et secrets
-    par défaut neutralisés, images du socle garanties, `make sync-env`,
-    `make build`, app pré-créée APPROUVÉE au registre du Hub (jeton admin),
-    `make up`, health check, certificat signé par la CA du Hub, coffre.
+
+def action_app_install(console, targets, *, no_deps: bool = False, yes: bool = False,
+                       dry_run: bool = False, prompt_password=None, confirm=None,
+                       client: EngineClient | None = None) -> int:
+    """`hubctl app install <url-git>…` — installe des apps du parc, en service,
+    PAR le moteur de jobs (tâche 13, livraison 2 ; plus aucun déploiement
+    in-process).
+
+    Pour chaque URL git : lecture de la source (dépendances `depends.yaml`,
+    installées d'abord — chacune par son propre job), confirmation du plan,
+    ops Hub en un point (:func:`_install_hub_ops` : login admin, ports, fiche
+    APPROUVÉE au registre — avant la soumission), UN job ``app`` en mode
+    ``install`` suivi jusqu'à son verdict (clone, ``.env`` aux secrets générés
+    par le moteur, build, démarrage, porte de santé), puis — verdict réussi
+    seulement — certificat signé par la CA du Hub et coffre.
 
     `prompt_password` : callable de saisie masquée du mot de passe admin (TTY) ;
-    `confirm` : callable de confirmation du plan (TTY). Absents, ou `yes` :
-    aucune interaction — l'app reste alors « en attente d'approbation » si
-    aucun mot de passe admin n'est disponible (HUBCTL_ADMIN_PASSWORD, puis
-    ADMIN_PASSWORD de HUB_base/.env).
+    `confirm` : callable de confirmation du plan (TTY). Sans mot de passe
+    admin disponible (HUBCTL_ADMIN_PASSWORD, puis ADMIN_PASSWORD de
+    HUB_base/.env), l'app s'auto-enregistre « en attente d'approbation ».
+    `client` : client du moteur (``None`` : découvert et authentifié par
+    :func:`engine_client.submit_and_follow`).
 
-    Retourne 0 si toutes les apps demandées répondent, 1 si au moins un échec.
+    Retourne 0 si toutes les apps demandées sont en service, 1 si au moins un
+    échec (job ou Hub), 2 sur un refus de confirmation, 4 si le moteur est
+    injoignable.
     """
     con = console or _console
     con.print("[bold cyan]📦 Installation d'application(s)[/bold cyan]")
@@ -2720,9 +2606,9 @@ def action_app_install(console, targets, *, no_deps: bool = False, yes: bool = F
     for url, slug in entries:
         con.print()
         con.print(f"[bold cyan]▸ {slug}[/bold cyan]")
-        run.record(_install_one(run, url, slug))
+        run.record(_install_one(run, url, slug, client=client))
     _install_report(run)
-    return 0 if run.results and all(r.ok for r in run.results) else 1
+    return _install_rc(run.results)
 
 
 def _ensure_jwt_keys(console=None, *, dry_run: bool = False) -> None:
@@ -2851,69 +2737,6 @@ def _git_head_sha(path: Path) -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def _rollback(target: str, target_path: Path, prev_commit: str | None,
-              snapshot: Path | None, console=None,
-              db_container: str | None = None, db_name: str | None = None,
-              dry_run: bool = False,
-              meta_root: Path | None = None,
-              prev_meta_sha: str | None = None,
-              meta_clean: bool = True) -> None:
-    """Rollback: revert git, restore DB snapshot, re-up.
-
-    ``meta_root``/``prev_meta_sha`` (plan unification updates) : restaure
-    d'abord le pointeur du méta-repo, AVANT le reset du sous-module —
-    sinon le submodule réaligné sur l'ancien SHA réapparaîtrait comme
-    « modifié » au prochain pull méta.
-    """
-    con = console or _console
-    con.print(f"[bold red]↩ Rollback de « {target} »[/bold red]")
-
-    if meta_root and prev_meta_sha and meta_clean:
-        # C1 (revue) : le reset --hard du méta ne tourne QUE si le méta était
-        # propre avant l'update — sinon il détruirait les modifications non
-        # commitées que les pré-checks ont expressément tolérées.
-        con.print(f"  méta reset → {prev_meta_sha[:8]} (pointeur submodule)")
-        utils.run_shell(
-            ["git", "-C", str(meta_root), "reset", "--hard", prev_meta_sha],
-            dry_run=dry_run, console=con, timeout=15,
-        )
-
-    if prev_commit:
-        con.print(f"  git reset → {prev_commit[:8]}")
-        utils.run_shell(
-            ["git", "-C", str(target_path), "reset", "--hard", prev_commit],
-            dry_run=dry_run, console=con, timeout=15,
-        )
-
-    if snapshot and snapshot.exists():
-        con.print(f"  restauration DB → {snapshot.name}")
-        container = db_container or "hub-db"
-        database = db_name or "hub_auth"
-        if dry_run:
-            con.print(f"[dim]$ docker exec -i {container} psql -U hubadmin {database} < {snapshot.name} (dry-run)[/dim]")
-        else:
-            subprocess.run(
-                ["docker", "exec", "-i", container, "psql", "-U", "hubadmin", database],
-                input=snapshot.read_bytes(), capture_output=True, timeout=30,
-            )
-
-    if target == "hub":
-        utils.run_shell(["make", "-C", str(target_path), "build"],
-                        dry_run=dry_run, console=con, timeout=600)
-        rc = utils.run_shell(["make", "-C", str(target_path), _up_target_for(target)],
-                             dry_run=dry_run, console=con, timeout=60)
-    else:
-        utils.run_shell(["make", "-C", str(target_path), "build"],
-                        dry_run=dry_run, console=con, timeout=600)
-        rc = utils.run_shell(["make", "-C", str(target_path), _up_target_for(target)],
-                             dry_run=dry_run, console=con, timeout=60)
-
-    if rc != 0:
-        con.print("[red]✗ Rollback incomplet — prod peut être DOWN. Intervention manuelle requise.[/red]")
-    else:
-        con.print("[green]✓ Rollback terminé[/green]")
-
-
 def cleanup_orphan_tests(console=None) -> None:
     """Remove leftover -test docker-compose projects owned by hubctl.
 
@@ -2970,26 +2793,6 @@ def _hub_running() -> bool:
     if not services:
         return False
     return all(s.state == "running" for s in services)
-
-
-def _git_up_to_date(target_path, con) -> bool:
-    """Vérifie si le dépôt git est déjà à jour avec le remote (fetch silencieux)."""
-    try:
-        subprocess.run(
-            ["git", "-C", str(target_path), "fetch", "--quiet"],
-            capture_output=True, timeout=30,
-        )
-        head = subprocess.run(
-            ["git", "-C", str(target_path), "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout.strip()
-        upstream = subprocess.run(
-            ["git", "-C", str(target_path), "rev-parse", "@{u}"],
-            capture_output=True, text=True, timeout=10,
-        ).stdout.strip()
-        return head == upstream
-    except Exception:
-        return False  # en cas d'erreur, on considère qu'il faut mettre à jour (safe)
 
 
 def _start_hub(console, *, dry_run: bool) -> bool:
@@ -3267,60 +3070,6 @@ def action_stop_all(console=None, *, target: str = "all", dry_run: bool = False)
         con.print("[dim]✓ réseaux Docker orphelins purgés[/dim]")
 
 
-def _ensure_branch_attached(path: Path, console=None, *, dry_run: bool = False) -> str | None:
-    """Rattache un checkout détaché à « main » avant le pull. Retourne la branche.
-
-    Un déploiement posé par copie/export (pas par clone) laisse HEAD détaché :
-    `git pull` y échoue avec « You are not currently on a branch » et tout le
-    cycle d'update part en rollback. On rattache alors main au commit déployé
-    (l'état déployé fait foi — `checkout -B`), et on restaure l'upstream absent
-    (repo jamais cloné) pour que le pull sache quoi tirer.
-
-    Retourne le nom de la branche courante/rattachée, None si pas un repo git
-    ou si le rattachement a échoué.
-    """
-    con = console or _console
-    try:
-        current = subprocess.run(
-            ["git", "-C", str(path), "branch", "--show-current"],
-            capture_output=True, text=True, timeout=10,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return None
-    if current.returncode != 0:
-        return None  # pas un dépôt git
-    if current.stdout.strip():
-        return current.stdout.strip()  # déjà rattaché, rien à faire
-
-    con.print("[yellow]↩ HEAD détaché → rattachement à « main »[/yellow]")
-    if utils.run_shell(["git", "-C", str(path), "checkout", "-B", "main"],
-                       dry_run=dry_run, console=con) != 0:
-        return None
-
-    # Upstream manquant (repo jamais cloné) → le pull ne saurait pas quoi tirer
-    try:
-        upstream = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--abbrev-ref",
-             "--symbolic-full-name", "main@{u}"],
-            capture_output=True, text=True, timeout=10,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        return "main"
-    if upstream.returncode == 0 and upstream.stdout.strip():
-        return "main"
-    remotes = subprocess.run(
-        ["git", "-C", str(path), "remote"],
-        capture_output=True, text=True, timeout=10,
-    ).stdout.split()
-    if remotes:
-        remote = "origin" if "origin" in remotes else remotes[0]
-        utils.run_shell(
-            ["git", "-C", str(path), "branch", "--set-upstream-to",
-             f"{remote}/main", "main"],
-            dry_run=dry_run, console=con)
-    return "main"
-
-
 def ensure_hub_env(console=None, *, dry_run: bool = False) -> None:
     """Garantit APPS_HOST_PATH dans le .env du Hub (auto-réparation, zéro action).
 
@@ -3345,190 +3094,354 @@ def ensure_hub_env(console=None, *, dry_run: bool = False) -> None:
     con.print(f"[green]✓ APPS_HOST_PATH ajouté au .env du Hub : {apps_path}[/green]")
 
 
-def _up_target_for(target: str) -> str:
-    """Cible make « up » selon la cible et le mode courant (plan Task 4).
+# ── Mise à jour d'une app par le moteur (tâche 12, livraison 2) ─────────────
 
-    Mode dev → ``up-dev`` ; sinon ``up-prod`` pour le Hub, ``up`` pour les apps.
+
+def _section(plan: dict, key: str) -> dict:
+    """Section dict d'un plan, ``{}`` si absente ou d'un autre type."""
+    value = plan.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _items(plan: dict, key: str) -> list:
+    """Section liste d'un plan, ``[]`` si absente ou d'un autre type."""
+    value = plan.get(key)
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _text_of(item: object, *keys: str) -> str:
+    """Un élément du plan en texte : une chaîne telle quelle, un dict par la
+    première de ses ``keys`` non vide, sinon sa forme littérale."""
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        for key in keys:
+            if item.get(key):
+                return str(item[key])
+    return str(item)
+
+
+def render_app_plan(plan: dict) -> str:
+    """Le plan d'une mise à jour d'app tel que l'admin le juge — formateur
+    pur (le texte, une ligne par élément), donné à
+    :func:`engine_client.submit_and_follow` comme ``render_plan``.
+
+    Versions de → à ; identité résolue par la CLI à la soumission
+    (``plan["identity"]`` : dossier réel — signalé quand il diffère du
+    slug —, projet compose, source) ; socle (``plan["socle"]`` : pin, résolu
+    ou non) ; fusion du ``.env`` (``plan["env"]`` : clés ajoutées, retirées,
+    obligatoires manquantes) ; étapes hôte ; et les avertissements que le
+    moteur place dans ``plan["warnings"]``, affichés tels quels sous
+    « Avertissements » — la CLI ne fait que les afficher. Toute section
+    absente du plan est omise : un plan réduit ne lève jamais.
     """
-    if hub_state.get_mode() == "dev":
-        return "up-dev"
-    return "up-prod" if target == "hub" else "up"
+    lines = [f"plan : {plan.get('subject') or '?'} — "
+             f"{plan.get('from_version') or '?'} → "
+             f"{plan.get('to_version') or '?'}"]
+    identity = _section(plan, "identity")
+    if identity:
+        folder = str(identity.get("folder") or "")
+        if folder:
+            slug = str(identity.get("app_slug") or plan.get("subject") or "")
+            divergent = (f" — le dossier diffère du slug « {slug} »"
+                         if slug and folder != slug else "")
+            lines.append(f"  dossier : APPS/{folder}{divergent}")
+        if identity.get("compose_project"):
+            lines.append(f"  projet compose : {identity['compose_project']}")
+        if "remote_url" in identity:
+            source = identity.get("remote_url")
+            lines.append(f"  source : {source}" if source
+                         else "  source : aucune (dépôt sans remote)")
+    socle = _section(plan, "socle")
+    if socle:
+        pin = str(socle.get("pin") or "?")
+        resolved = socle.get("resolved")
+        lines.append(f"  socle : pin {pin}, "
+                     + (f"résolu : {resolved}" if resolved else "non résolu"))
+    env = _section(plan, "env")
+    lines += [f"  .env ajouté : {key}" for key in env.get("added") or []]
+    lines += [f"  .env retiré : {key}" for key in env.get("removed") or []]
+    lines += [f"  .env obligatoire manquant : {key}"
+              for key in env.get("missing_required") or []]
+    lines += [f"  étape hôte : {_text_of(step, 'id')} — {_text_of(step, 'detail')}"
+              for step in _items(plan, "host_steps")]
+    warnings = _items(plan, "warnings")
+    if warnings:
+        lines.append("Avertissements :")
+        lines += [f"  · {_text_of(item, 'detail', 'message')}"
+                  for item in warnings]
+    return "\n".join(lines)
 
 
-def _update_target(console, target: str, *, dry_run: bool) -> bool:
-    """Stop → git pull → build → up → health pour une app. Retourne True si succès.
+def resolve_app_update_identity(slug: str) -> ident.AppIdentity:
+    """Identité de l'app ``slug`` de CE parc, résolue par la CLI en lecture
+    seule (décision du 07/12 : l'appelant résout, le moteur valide) — vrai
+    dossier sous ``APPS/``, vrai projet compose, source en HTTPS ; lève
+    :class:`ident.IdentityError` (``detail`` lisible, ``remedy``).
 
-    Tâche 16 : plus aucune branche « hub » ici — le Hub est mis à jour PAR
-    le moteur (`action_update_hub_via_engine`, livraison 1) ; le garde
-    ValueError de `_update_targets_pool` interdit de passer « hub » ici.
+    Aucune écriture, aucun journal : ``log_path`` n'est pas donné."""
+    return ident.resolve_app_identity(engine_proc.run, hub_state.PARC_ROOT, slug)
+
+
+def app_update_request(identity: ident.AppIdentity) -> dict:
+    """La demande du job ``app`` de mise à jour : ``mode=update`` et
+    l'identité résolue — les clés partent au premier niveau du corps de
+    POST /jobs, comme la route les lit."""
+    return {"mode": "update", "identity": ident.identity_request(identity)}
+
+
+WORKSHOP_REMEDY = ("fermez l'atelier avant de mettre à jour (hubctl atelier "
+                   "--close-all, ou hubctl atelier <slug> --prod pour le "
+                   "déployer en prod et le supprimer), puis relancez.")
+
+
+def _show_identity_error(con, error: ident.IdentityError, slug: str) -> None:
+    """Identité non résoluble : le détail lisible et le remède — aucun slug
+    ni dossier n'est jamais deviné (spec §16)."""
+    con.print(f"[red]✗ app « {escape(slug)} » non identifiée : "
+              f"{escape(error.detail or error.reason)}[/red]")
+    if error.remedy:
+        con.print(f"    [yellow]remède : {escape(error.remedy)}[/yellow]")
+
+
+def action_update_app_via_engine(console, slug: str, *, dry_run: bool = False,
+                                 yes: bool = False, client=None,
+                                 isatty=None) -> int:
+    """``hubctl update app <slug>`` — mise à jour d'une app PAR le moteur
+    (tâche 12, livraison 2 ; plus aucun chemin in-process).
+
+    Résout l'identité de l'app (lecture seule) : une
+    :class:`ident.IdentityError` devient un message avec son remède, retour
+    1, RIEN de soumis. Un atelier actif (marqueur ``.workshop.env`` dans le
+    dossier réel) est refusé AVANT soumission, retour 1, avec son remède.
+    Sinon ``submit_and_follow(kind="app", subject=slug, request={"mode":
+    "update", "identity": …})`` : plan d'app, confirmation ``[O/n]``,
+    suivi du journal, codes 0/1/2/3/4 (voir :func:`submit_and_follow`).
     """
     con = console or _console
-    target_path = hub_state.active_apps_dir() / target
-    compose_file = target_path / "docker-compose.yml"
-    if not compose_file.exists():
-        con.print(f"[red]✗ docker-compose.yml introuvable dans {target_path}[/red]")
-        return False
-
-    # I3 (revue) : pré-check app AVANT tout stop/pull — une app sale ou
-    # divergente échoue proprement avec son remède (jamais de rollback
-    # destructeur sur des modifications locales).
-    app_check = park_checks.check_app_repo(target_path)
-    if not app_check.ok:
-        con.print(f"[red]✗ {app_check.check} — {app_check.detail}[/red]")
-        if app_check.remedy:
-            con.print(f"    [yellow]remède : {app_check.remedy}[/yellow]")
-        return False
-
-    # Idempotence : si git est déjà à jour, on saute tout le cycle.
-    if _git_up_to_date(target_path, con):
-        con.print(f"[dim]✓ {target} déjà à jour[/dim]")
-        return True
-
-    prev_commit = _git_previous_commit(target_path, con)
-
-    con.print(f"[bold]→ Arrêt de « {target} »…[/bold]")
-    utils.run_shell(["make", "-C", str(target_path), "down"], dry_run=dry_run, console=con)
-
-    _ensure_branch_attached(target_path, con, dry_run=dry_run)
-
-    con.print(f"[bold]→ git pull « {target} »…[/bold]")
-    rc = utils.run_shell(["git", "-C", str(target_path), "pull", "--recurse-submodules"],
-                         dry_run=dry_run, console=con)
-    if rc != 0:
-        rc = utils.run_shell(["git", "-C", str(target_path), "pull"],
-                             dry_run=dry_run, console=con)
-    if rc != 0:
-        con.print(f"[red]✗ git pull échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, None, con)
-        return False
-
-    con.print(f"[bold]→ Build « {target} »…[/bold]")
-    rc = utils.run_shell(["make", "-C", str(target_path), "build"],
-                         dry_run=dry_run, console=con, timeout=600)
-    if rc != 0:
-        con.print(f"[red]✗ Build échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, None, con)
-        return False
-
-    up_target = _up_target_for(target)
-    con.print(f"[bold]→ Démarrage « {target} »…[/bold]")
-    rc = utils.run_shell(["make", "-C", str(target_path), up_target],
-                         dry_run=dry_run, console=con, timeout=60)
-    if rc != 0:
-        con.print(f"[red]✗ Démarrage échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, None, con)
-        return False
-
-    if not _health_check(target, con, timeout=60):
-        con.print(f"[red]✗ Health échoué pour {target} — rollback.[/red]")
-        _rollback(target, target_path, prev_commit, None, con)
-        return False
-    return True
+    try:
+        identity = resolve_app_update_identity(slug)
+    except ident.IdentityError as error:
+        _show_identity_error(con, error, slug)
+        return 1
+    if (identity.path / ident.WORKSHOP_MARKER).exists():
+        con.print(f"[red]✗ « {escape(slug)} » a un atelier actif "
+                  f"({ident.WORKSHOP_MARKER} dans APPS/{escape(identity.folder)}) "
+                  "— la mise à jour est refusée avant toute soumission.[/red]")
+        con.print(f"    [yellow]remède : {WORKSHOP_REMEDY}[/yellow]")
+        return 1
+    return submit_and_follow(
+        con, client, kind="app", subject=slug,
+        request=app_update_request(identity), dry_run=dry_run, yes=yes,
+        isatty=isatty, render_plan=render_app_plan)
 
 
-def _resolve_update_targets(targets: list[str]) -> tuple[list[str], bool]:
-    """Normalise et valide les cibles de ``hubctl update``.
+# ── apps-scan : rapport d'adoption du parc (spec §16) ────────────────────────
 
-    Retourne (cibles résolues, tout_demandé). Le joker « * » (ou l'alias
-    « all ») sélectionne le Hub + toutes les apps actives. Lève ValueError
-    si une cible n'est ni « hub », ni une app active, ni le joker.
+# Libellé lisible de chaque raison pour laquelle le moteur ne peut pas gérer
+# un dossier d'``APPS/`` (``AppScanEntry.reason`` : constantes de
+# engine_identity, ou la raison d'une de ses IdentityError).
+_SCAN_REASONS = {
+    ident.REASON_NON_APP: "ni docker-compose.yml ni Makefile : pas une app",
+    ident.REASON_NO_GIT: "pas de dépôt git (.git absent)",
+    ident.REASON_NO_VERSION: "pas de fichier VERSION",
+    ident.REASON_NO_MAKEFILE: "pas de Makefile",
+    ident.REASON_NO_APP_SLUG: "APP_SLUG absent du .env",
+    ident.REASON_DUPLICATE_SLUG: "APP_SLUG déclaré par plusieurs dossiers",
+    "invalid_slug": "APP_SLUG n'est pas un simple nom de dossier",
+}
+
+
+def _scan_reason(reason: str | None) -> str:
+    """Raison d'un dossier non géré, lisible — le code du scan suit."""
+    label = _SCAN_REASONS.get(reason or "", "raison inconnue")
+    return f"{label} ({reason or '?'})"
+
+
+def _n(count: int, singular: str, plural: str) -> str:
+    """``3 dossiers``, ``1 gérée``, ``2 gérées`` — compteur accordé."""
+    return f"{count} {singular if count <= 1 else plural}"
+
+
+def scan_park_apps() -> list[ident.AppScanEntry]:
+    """Classement des dossiers de ``APPS/`` de CE parc (scan d'adoption) —
+    en lecture seule, sans journal : les apps gérées avec leur identité
+    résolue, les autres avec la raison de les reprendre à la main."""
+    return ident.scan_apps(engine_proc.run, hub_state.PARC_ROOT)
+
+
+def action_apps_scan(console=None) -> int:
+    """``hubctl update apps-scan`` — rapport d'adoption du parc, en lecture
+    seule (spec §16) : un dossier d'``APPS/`` par ligne — ``dossier | slug |
+    projet compose | remote | atelier | arbre | état`` —, des compteurs, puis
+    les apps « à reprendre à la main » avec leur raison.
+
+    Retour toujours 0 : c'est un rapport — une app non gérée n'est pas une
+    erreur de la commande, elle demande une correction manuelle.
     """
-    apps = [a.name for a in hub_state.get_active_apps()]
-    if any(t in ("*", "all") for t in targets):
-        return ["hub"] + apps, True
-    unknown = [t for t in targets if t != "hub" and t not in apps]
-    if unknown:
-        valid = ", ".join(["hub"] + apps) if apps else "hub (aucune app active)"
-        raise ValueError(
-            f"cible inconnue : {', '.join(unknown)} — cibles valides : {valid}. "
-            "Astuce : « hubctl update \"*\" » met à jour le Hub et toutes les apps "
-            "(guillemets obligatoires, sinon le shell développe le glob).")
-    deduped: list[str] = []
-    for t in targets:
-        if t not in deduped:
-            deduped.append(t)
-    return deduped, False
+    con = console or _console
+    entries = scan_park_apps()
+    table = Table(title="Adoption du parc — APPS/")
+    table.add_column("dossier", style="bold")
+    table.add_column("slug")
+    table.add_column("projet compose")
+    # la source se replie, elle n'est jamais tronquée : c'est elle que
+    # l'admin compare au dépôt attendu
+    table.add_column("remote", overflow="fold")
+    table.add_column("atelier")
+    table.add_column("arbre")
+    table.add_column("état")
+    manual: list[str] = []
+    workshops = dirty = 0
+    for entry in entries:
+        identity = entry.identity
+        workshops += int(entry.workshop)
+        dirty += int(bool(entry.dirty_tracked))
+        if entry.managed:
+            tree = "modifié" if entry.dirty_tracked else "propre"
+            state = "gérée"
+        else:
+            tree = "—"           # le statut git n'est lu que pour une gérée
+            state = "à reprendre à la main"
+            manual.append(f"{entry.folder} — {_scan_reason(entry.reason)}")
+        table.add_row(
+            escape(entry.folder),
+            escape(entry.slug or "—"),
+            escape(identity.compose_project) if identity else "—",
+            escape(identity.remote_url or "aucun") if identity else "—",
+            "oui" if entry.workshop else "non",
+            tree,
+            state,
+        )
+    if entries:
+        con.print(table)
+    else:
+        con.print("[yellow]Aucun dossier dans APPS/ — parc sans app "
+                  "(clone neuf) ou racine du parc sans apps.[/yellow]")
+    managed = sum(1 for entry in entries if entry.managed)
+    con.print(f"{_n(len(entries), 'dossier', 'dossiers')} : "
+              f"{_n(managed, 'gérée', 'gérées')}, "
+              f"{len(manual)} à reprendre à la main, "
+              f"{workshops} en atelier, "
+              f"{dirty} à l'arbre modifié.")
+    if manual:
+        con.print("[bold]Apps à reprendre à la main (le moteur ne les met "
+                  "pas à jour) :[/bold]")
+        for line in manual:
+            con.print(f"  · {escape(line)}")
+    con.print("[dim]hubctl update app <slug> met à jour une app gérée ; "
+              "les autres demandent une correction manuelle avant.[/dim]")
+    return 0
 
 
-def _update_targets_pool(con, targets: list[str], *, dry_run: bool) -> int:
-    """Met à jour les cibles APPS (stop → pull → build → up → health).
+def managed_app_slugs() -> list[str]:
+    """Slugs des apps GÉRÉES du parc, dans l'ordre du scan d'adoption — les
+    cibles du joker ``*``/``all`` (lecture seule, aucun journal)."""
+    return [entry.identity.slug for entry in scan_park_apps()
+            if entry.managed and entry.identity is not None]
 
-    Tâche 16 : plus aucune branche « hub » — recevoir « hub » ici est un
-    bug d'appelant (ValueError) : le Hub passe par le moteur
-    (`action_update_hub_via_engine`, livraison 1) et reste bloquant pour
-    les apps côté `action_update`. Les apps sont mises à jour en parallèle ;
-    leurs échecs sont comptés dans le retour.
-    """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    targets = list(targets)
-    if "hub" in targets:
-        raise ValueError(
-            "« hub » ne passe plus par _update_targets_pool : le Hub est mis "
-            "à jour par le moteur (action_update_hub_via_engine)")
-
-    tasks: dict = {}
-    with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
-        for name in targets:
-            con.print(f"[bold]→ Mise à jour de « {name} »…[/bold]")
-            tasks[pool.submit(_update_target, con, name, dry_run=dry_run)] = name
-
-        ok, fail = 0, 0
-        for future in as_completed(tasks):
-            name = tasks[future]
-            try:
-                if future.result():
-                    con.print(f"[green]✓ {name} à jour[/green]")
-                    ok += 1
-                else:
-                    con.print(f"[red]✗ {name} échec[/red]")
-                    fail += 1
-            except Exception as e:
-                con.print(f"[red]✗ {name} erreur : {e}[/red]")
-                fail += 1
-        con.print(f"[bold]{ok} succès, {fail} échec(s)[/bold]")
-        return fail
+def _update_app_slugs(targets: list[str]) -> tuple[bool, list[str]]:
+    """``(joker demandé, slugs des apps à mettre à jour)`` : les cibles nommées
+    (hors ``hub`` et du joker) dédupliquées, l'ordre conservé, puis — joker
+    demandé — les slugs gérés du scan qui ne s'y trouvent pas encore."""
+    explicit: list[str] = []
+    for target in targets:
+        if target not in ("hub", "*", "all") and target not in explicit:
+            explicit.append(target)
+    wildcard = any(target in ("*", "all") for target in targets)
+    if wildcard:
+        explicit += [slug for slug in managed_app_slugs() if slug not in explicit]
+    return wildcard, explicit
 
 
 def action_update(console=None, targets: list[str] | None = None, *,
                   dry_run: bool = False, yes: bool = False) -> int:
     """Mise à jour ciblée : hub, une ou plusieurs apps (slug), ou tout (« * »/« all »).
 
-    Sans cible, lève ValueError (le CLI affiche l'usage sans rien exécuter).
-    Le Hub passe par le moteur de jobs (`action_update_hub_via_engine`,
-    tâche 15 — UNE seule soumission, jamais l'ancien chemin in-process) ;
-    les autres cibles gardent le chemin existant (livraison 2 pour les
-    apps). Le Hub est bloquant : en échec, les apps ne sont pas touchées
-    (elles dépendent du Hub pour le M2M). Retourne le nombre d'échecs ou le
-    code du moteur pour la cible hub (0/1/2/3/4).
+    Un seul chemin de code — le moteur de jobs : le Hub passe par
+    `action_update_hub_via_engine` (UNE seule soumission, en premier,
+    bloquant : en échec, les apps ne sont pas touchées — elles dépendent du
+    Hub pour le M2M) ; toute autre cible est un slug d'app, confié à
+    `action_update_app_via_engine` l'une après l'autre (le moteur est
+    sériel). « * »/« all » : le Hub puis les apps GÉRÉES du scan d'adoption
+    (livraison 2 : plus aucun chemin in-process, plus de pool parallèle).
+
+    Les cibles nommées sont toutes vérifiées AVANT toute soumission (lecture
+    seule) : une cible inconnue ne soumet rien, le Hub compris — message avec
+    son remède, retour 1. Sans cible, lève ValueError (le CLI affiche l'usage
+    sans rien exécuter : hub, app <slug>, apps-scan).
+
+    Retourne le code du moteur pour la cible hub (0/1/2/3/4) et pour une
+    app SEULE (même contrat : 3 = retour arrière) ; pour plusieurs apps, le
+    nombre d'échecs — ou tel quel un code 2 (confirmation impossible) ou 4
+    (moteur injoignable), qui arrêtent la série : leur cause ne s'améliore
+    pas pour les apps suivantes.
     """
     con = console or _console
     if not targets:
         raise ValueError(
-            'aucune cible fournie — usage : hubctl update hub | <slug> | "*"')
-    resolved, all_requested = _resolve_update_targets(list(targets))
-    if all_requested and resolved == ["hub"]:
-        con.print("[dim]Aucune app active à mettre à jour.[/dim]")
+            'aucune cible fournie — usage : hubctl update hub | app <slug> | '
+            'apps-scan | "*" (ou all)')
+    wanted = [str(target) for target in targets]
+    wildcard, slugs = _update_app_slugs(wanted)
+    if wildcard and not slugs:
+        con.print("[dim]Aucune app gérée à mettre à jour.[/dim]")
+
+    # Les cibles nommées sont toutes vérifiées AVANT toute soumission (lecture
+    # seule) : une faute de frappe ne laisse ni le Hub avancé seul, ni le
+    # parc à moitié mis à jour.
+    unknown: list[tuple[str, ident.IdentityError]] = []
+    for target in dict.fromkeys(wanted):
+        if target in ("hub", "*", "all"):
+            continue
+        try:
+            resolve_app_update_identity(target)
+        except ident.IdentityError as error:
+            unknown.append((target, error))
+    if unknown:
+        for target, error in unknown:
+            _show_identity_error(con, error, target)
+        con.print("[red]✗ cible inconnue ou non identifiable : rien n'a été "
+                  "soumis.[/red]")
+        return 1
 
     if not disk_guard(con):
         return 1
 
     _ensure_jwt_keys(console, dry_run=dry_run)
 
-    if "hub" in resolved:
-        # Tâche 15 : le Hub est mis à jour PAR le moteur — la CLI soumet,
-        # affiche le plan, approuve sur confirmation et suit le journal.
+    if "hub" in wanted or wildcard:
+        # Le Hub est mis à jour PAR le moteur — la CLI soumet, affiche le
+        # plan, approuve sur confirmation et suit le journal. Le joker
+        # « * »/« all » le comprend toujours, en premier ; en échec, les
+        # apps ne sont pas touchées (elles dépendent du Hub).
         engine_rc = action_update_hub_via_engine(con, dry_run=dry_run, yes=yes)
-        resolved = [t for t in resolved if t != "hub"]
         if engine_rc != 0:
-            if resolved:
+            if slugs:
                 con.print("[red]✗ Hub en échec — apps non mises à jour "
                           "(elles dépendent du Hub).[/red]")
             return engine_rc
-        if not resolved:
+        if not slugs:
             return 0
 
-    return _update_targets_pool(con, resolved, dry_run=dry_run)
+    # Les apps passent par le moteur, l'une après l'autre (file série du
+    # moteur : jamais de pool parallèle).
+    failures = 0
+    for slug in slugs:
+        con.print(f"[bold]→ Mise à jour de « {escape(slug)} »…[/bold]")
+        rc = action_update_app_via_engine(con, slug, dry_run=dry_run, yes=yes)
+        if rc in (2, 4):
+            # confirmation impossible ou moteur injoignable : la cause ne
+            # s'améliore pas pour les apps suivantes — on s'arrête net.
+            return rc
+        if len(slugs) == 1:
+            # Une cible app SEULE rend le code du moteur, comme ``update hub``
+            # (décision du mainteneur, 08/12) : un retour arrière (3) doit se
+            # distinguer d'un échec sec (1) pour le script d'un admin.
+            return rc
+        failures += int(rc != 0)
+    return failures
 
 
 def action_update_all(console=None, *, dry_run: bool = False) -> None:

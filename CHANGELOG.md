@@ -1,3 +1,45 @@
+## [0.30.0] - 8 décembre 2026
+
+### ⚡ Mise à jour et installation des apps par le moteur transactionnel (livraison 2)
+- `hubctl update app <slug>` (et `update <slug> <slug>`, `update "*"`/`all`,
+  `update apps-scan`) passent par le moteur de jobs (nouveau `kind=app`) :
+  préparation sans rien toucher de vivant, plan affiché puis approbation,
+  point de restauration, bascule courte, porte de santé avec version attendue,
+  retour arrière automatique base comprise. L'identité est résolue à la
+  soumission : le job opère sur le **dossier réel** et le **projet compose
+  réel** (12 apps du parc ont un dossier différent du slug), jamais un clone
+  parasite ni un projet `-p <slug>` fantôme.
+- `hubctl app install <url>` délègue le déploiement au moteur : ops Hub d'abord
+  (ports, fiche créée et approuvée), puis job (clone, `.env` généré avec
+  secrets générés par le moteur — jamais demandés ni affichés, pin de socle =
+  celui du parc construit), certificat CA et synchronisation du coffre après
+  le verdict. Dépendances de `depends.yaml` installées récursivement, un job
+  chacune.
+- `hubctl update apps-scan` : rapport d'adoption en lecture seule (apps
+  gérées, non gérées et pourquoi, ateliers actifs, arbres modifiés).
+- **Étiquettes de retour arrière posées AVANT le build**, sur l'image que les
+  conteneurs lancent réellement ; le point de restauration contrôle au lieu
+  de marquer ; un job non appliqué (plan à sec, échec avant la bascule,
+  annulation, expiration) rend `:latest` à l'image en service. Une image en
+  service que le démon ne connaît plus est un refus expliqué avant le build
+  (cause, service, remède avec recréation forcée des services fautifs).
+- **Retour arrière base comprise, réellement rejoué** (`docker exec -i`) et
+  précédé d'une attente que la base accepte les connexions ; échec du retour
+  arrière → `rollback_failed` (point conservé + procédure manuelle).
+- **Un plan à sec ne s'applique jamais**, y compris bloqué par une étape hôte.
+- **Hub** : le build précède désormais la porte des étapes hôte (une reprise
+  derrière `blocked_host_step` ne repart plus sans build) ; le job hérite
+  d'un umask standard (fichiers 0644 / `.env` 0600, l'api non root lit son
+  code) ; `compose images` en forme mot-clé JSON.
+- **Codes de sortie** : `update app <slug>` (une app seule) rend le code du
+  moteur comme `update hub` (3 = retour arrière) ; plusieurs apps : nombre
+  d'échecs ; 2 et 4 arrêtent la série.
+- Retraits : l'ancien chemin de mise à jour des apps (pool parallèle,
+  `_rollback` git) et les helpers d'installation devenus sans appelant.
+- Tests : 1276 → 1739 (suite complète verte sur le code publié) ; recette VM
+  Debian 12 sur installation fraîche (magasin d'images containerd) : 24/24
+  harnais, scénarios apps 73/73 et Hub 70/70.
+
 ## [0.29.0] - 7 décembre 2026
 
 ### ⚡ Moteur transactionnel de mise à jour du Hub (livraison 1 de la refonte)

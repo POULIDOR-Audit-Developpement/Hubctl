@@ -7,12 +7,14 @@ append-only, purge (Livraison 1, tâche 2).
 La source de vérité est le disque de l'hôte, jamais la base du Hub
 (spec §8) : `~/.config/hubctl/journal/<job-id>/` avec `job.json` (écriture
 atomique) et `events.jsonl` (append-only, flush + fsync). Le journal ne
-contient jamais de secret : une demande de création qui transporte une clé
-pat/password/token/secret non vide est refusée (rédaction à la source).
+contient jamais de secret : une demande de création qui transporte, à
+toute profondeur, une clé pat/password/passwd/token/secret(s) non vide — ou
+une valeur ayant la forme d'un jeton — est refusée (rédaction à la source).
 """
 
 import json
 import os
+import re
 import secrets
 import shutil
 from datetime import datetime, timezone
@@ -27,7 +29,26 @@ TERMINAL_STATES = frozenset(
     {"succeeded", "failed", "rolled_back", "rollback_failed", "cancelled"}
 )
 ACTIVE_STATES = frozenset({"preparing", "running", "rolling_back"})
-_SECRET_KEYS = frozenset({"pat", "password", "token", "secret"})
+
+# Mots qui désignent un secret dans un NOM de clé. Égalité par MOT : le nom
+# est découpé sur tout ce qui n'est ni lettre ni chiffre — `POSTGRES_PASSWORD`
+# et `update_source.pat` matchent, `path` ne matche PAS `pat` (pas plus que
+# `compose_project`) : l'identité d'une app porte bien une clé `path`.
+_SECRET_KEYS = frozenset(
+    {"pat", "password", "passwd", "token", "secret", "secrets"})
+_KEY_WORDS = re.compile(r"[a-z0-9]+")
+
+# Formes de valeur qui ne devraient jamais voyager dans une demande : un jeton
+# GitHub (`gh[pousr]_` suivi de 20 caractères alphanumériques/underscore au
+# moins, ou préfixe `github_pat_`) ou une URL avec `userinfo`
+# (`schéma://utilisateur:motdepasse@hote`, mot de passe ou non). Cherchées
+# n'importe où dans la chaîne : `Bearer ghp_…`, `voir https://u:m@hote`…
+_SECRET_SHAPES = re.compile(
+    r"gh[pousr]_[A-Za-z0-9_]{20,}"
+    r"|github_pat_"
+    r"|[A-Za-z][A-Za-z0-9+.\-]*://[^/\s?#@]+@")
+
+_REMEDY = "le jeton ne vit qu'en ~/.config/hubctl (0600)"
 
 
 class JobNotFoundError(Exception):
@@ -149,15 +170,61 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _refuse_secrets(request: dict) -> None:
+def _is_secret_key(name) -> bool:
+    """Vrai si le nom de la clé contient un mot de secret — égalité par mot,
+    insensible à la casse : `POSTGRES_PASSWORD` oui, `path` non."""
+    words = _KEY_WORDS.findall(str(name).lower())
+    return any(word in _SECRET_KEYS for word in words)
+
+
+def _refuse_secrets(request) -> None:
     """Refuse une demande qui transporterait un secret non vide (le PAT ne
-    vit qu'en ~/.config/hubctl/update_source.pat, jamais dans job.json)."""
-    for key, value in request.items():
-        if str(key).lower() in _SECRET_KEYS and value:
+    vit qu'en ~/.config/hubctl/update_source.pat, jamais dans job.json).
+
+    Toute la demande est parcourue, dict et list, à toute profondeur (la
+    demande d'un job d'app imbrique ``identity`` et ``values``) :
+    - une clé dont le nom contient un mot de secret (:func:`_is_secret_key`)
+      avec une valeur NON VIDE → ``ValueError`` ;
+    - une valeur ``str`` — ou un nom de clé — ayant la forme d'un jeton
+      (:data:`_SECRET_SHAPES`) → ``ValueError``.
+
+    Le message ne recopie JAMAIS la valeur refusée : il nomme le chemin de
+    la clé fautive (``values.POSTGRES_PASSWORD``) et rappelle où vit le
+    jeton. Types quelconques (nombres, booléens, null) : ignorés, ils ne
+    transportent rien. Parcours itératif, préfixe, dans l'ordre du document
+    (la PREMIÈRE faute est signalée) : une demande très profonde ne lève
+    pas de ``RecursionError``."""
+    # (chemin de la clé, nœud, nom de la clé d'entrée — None à la racine et
+    # dans les listes) ; dernier empilé, premier dépile
+    stack: list[tuple[str, object, str | None]] = [("", request, None)]
+    while stack:
+        path, node, name = stack.pop()
+        if name is not None:
+            if _is_secret_key(name) and node:
+                raise ValueError(
+                    f"la demande de job contient un secret dans la clé "
+                    f"{path!r} ; {_REMEDY}")
+            if _SECRET_SHAPES.search(name):
+                # le nom n'est jamais cité : il EST le secret
+                raise ValueError(
+                    "la demande de job contient un nom de clé ayant la "
+                    "forme d'un secret (jeton GitHub ou URL avec "
+                    f"identifiants) ; {_REMEDY}")
+        if isinstance(node, dict):
+            entries = []
+            for key, value in node.items():
+                child = str(key)
+                entries.append((f"{path}.{child}" if path else child,
+                                value, child))
+            stack.extend(reversed(entries))
+        elif isinstance(node, (list, tuple)):
+            stack.extend((path, item, None) for item in reversed(node))
+        elif isinstance(node, str) and _SECRET_SHAPES.search(node):
+            where = f" dans la clé {path!r}" if path else ""
             raise ValueError(
-                f"la demande de job contient un secret dans la clé {key!r} ; "
-                "le jeton ne vit qu'en ~/.config/hubctl (0600)"
-            )
+                "la demande de job contient une valeur ayant la forme d'un "
+                f"secret (jeton GitHub ou URL avec identifiants){where} ; "
+                f"{_REMEDY}")
 
 
 def create_job(journal_root: Path, *, kind: str, subject: str, request: dict) -> dict:

@@ -20,6 +20,12 @@ ne pose AUCUN timeout global — le job applique ses propres budgets
 (``engine_proc.Budgets``), et une coupure est rattrapée par la reprise du
 démon au redémarrage (``update_serve.recover_jobs``).
 
+Dispatch par ``kind`` (livraison 2, tâche 11) : ``hub`` pilote la
+transaction du Hub (``engine_tx.HubTx``), ``app`` celle d'une app
+(``engine_tx.AppTx`` : mise à jour ou installation selon le mode de la
+requête) — toutes deux avec les exécuteurs réels du moteur ; tout autre
+``kind`` finit ``failed``.
+
 Retours de :func:`run_job` (contrat du démon) : 0 si ``succeeded``,
 3 si ``rolled_back``, 1 sinon ; 2 si le job est inconnu du journal.
 """
@@ -65,20 +71,38 @@ def handover() -> None:
 def run_job(job_id: str, *, state_root: Path | None = None) -> int:
     """Exécute le job ``<job-id>`` du journal (contrat du démon, tâche 12).
 
-    Charge le job (inconnu → 2, sans rien écrire) ; un ``kind`` différent
-    de ``hub`` → ``failed`` et retour 1 (cette livraison ne couvre que la
-    mise à jour du Hub, spec lot 1). Sinon : construit la transaction
-    (``engine_tx.HubTx``) avec les exécuteurs réels et les budgets lus
-    dans l'environnement, puis pilote le job via ``engine_tx.execute``
-    selon son état (préparer, reprise, approbation, bascule, retour
-    arrière). Toute exception inattendue → ``failed`` (``rollback_failed``
-    si l'état était ``rolling_back``) avec la cause dans ``error`` — le
-    journal reste la source de vérité, jamais une trace Python. Le
-    ``dry_run`` demandé voyage dans la demande du job (``request``).
+    Charge le job (inconnu → 2, sans rien écrire) puis dispatche sur son
+    ``kind`` (livraison 2, tâche 11) :
+
+    - ``hub`` : la transaction du Hub (``engine_tx.HubTx``), pilotée par
+      ``engine_tx.execute`` ;
+    - ``app`` : la transaction d'app (``engine_tx.AppTx``), pilotée par
+      ``engine_tx.execute_app`` — mise à jour ou installation selon le mode
+      de la requête ; une requête sans identité complète finit ``failed``
+      (raison ``identity``, message clair) avant toute transaction ;
+    - tout autre ``kind`` : ``failed`` et retour 1 (cette livraison ne couvre
+      que le Hub et les apps).
+
+    Les deux transactions reçoivent les exécuteurs réels du moteur et les
+    budgets lus dans l'environnement ; le ``dry_run`` demandé voyage dans la
+    demande du job (``request``). Toute exception inattendue → ``failed``
+    (``rollback_failed`` si l'état était ``rolling_back`` — jamais pour une
+    installation, qui n'a pas de retour arrière) avec la cause dans
+    ``error`` — le journal reste la source de vérité, jamais une trace
+    Python.
 
     Retour : 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon ; le
     passage de témoin est tenté après l'état terminal.
     """
+    # Le démon tourne avec UMask=0077 (unité systemd durcie). Le JOB, lui,
+    # crée des fichiers du parc et des images : clones et worktrees de
+    # l'espace de travail — dont les images sont construites — et, à
+    # l'installation, l'arbre de l'app déplacé dans APPS/. Nés sous 0077,
+    # ils arrivaient en 0600 : l'api d'une app y tourne en utilisateur non
+    # root et ne pouvait pas lire son propre code (recette VM du 08/12).
+    # Umask d'un déploiement fait à la main ; ce qui doit rester privé —
+    # le ``.env``, le dump, sa sauvegarde — l'est par un chmod explicite.
+    os.umask(0o022)
     base = (Path(state_root) if state_root is not None
             else engine_journal.state_root())
     journal = engine_journal.journal_root(base)
@@ -86,13 +110,27 @@ def run_job(job_id: str, *, state_root: Path | None = None) -> int:
         job = engine_journal.read_job(journal, job_id)
     except engine_journal.JobNotFoundError:
         return 2
-    if str(job.get("kind") or "") != "hub":
+    kind = str(job.get("kind") or "")
+    request = dict(job.get("request") or {})
+    transaction = {  # kind → (classe de la transaction, pilote du job)
+        "hub": (engine_tx.HubTx, engine_tx.execute),
+        "app": (engine_tx.AppTx, engine_tx.execute_app),
+    }.get(kind)
+    if transaction is None:
         engine_journal.set_state(
             journal, job_id, "failed",
             error=f"kind non géré par cette livraison : {job.get('kind')!r}")
         return 1
-    request = dict(job.get("request") or {})
-    tx = engine_tx.HubTx(
+    if kind == "app":
+        # le moteur ne devine jamais : sans identité complète, aucun dossier
+        # d'app n'est même nommé — refus explicite avant la transaction
+        problem = engine_tx.app_request_problem(request)
+        if problem is not None:
+            engine_tx.fail_without_transaction(journal, job_id, problem)
+            return 1
+    transaction_class, execute = transaction
+    install = kind == "app" and engine_tx.is_install_request(request)
+    tx = transaction_class(
         parc_root=hub_state.PARC_ROOT,
         state_root=base,
         job=job,
@@ -103,10 +141,12 @@ def run_job(job_id: str, *, state_root: Path | None = None) -> int:
         dry_run=bool(request.get("dry_run")),
     )
     try:
-        engine_tx.execute(tx)
+        execute(tx)
     except Exception as error:  # toute exception inattendue : verdict explicite
-        state = ("rollback_failed"
-                 if str(tx.job.get("state")) == "rolling_back" else "failed")
+        # une installation n'a pas de retour arrière : l'échec de son
+        # annulation reste un échec d'installation, jamais un état « rollback »
+        rolling_back = str(tx.job.get("state")) == "rolling_back"
+        state = "rollback_failed" if rolling_back and not install else "failed"
         engine_journal.set_state(journal, job_id, state, error=str(error))
     handover()
     final = str(engine_journal.read_job(journal, job_id).get("state") or "")
