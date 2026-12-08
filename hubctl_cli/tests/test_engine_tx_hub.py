@@ -135,7 +135,14 @@ def test_missing_required_env_is_asked_before_switch(tmp_path):
     plan = txmod.prepare(tx)
     assert plan["env"]["missing_required"] == ["BRAND_NEW"] and plan["to_version"] == "3.101.0"
     assert tx.job["state"] == "awaiting_approval"
-    assert not [c for c, _ in runner.calls if c[0] == "docker" and c[1] in ("tag", "exec")]
+    # seules écritures docker : les étiquettes de retour arrière, posées à la
+    # préparation AVANT le build, sur l'image en service — jamais un tag
+    # vers ``:latest``, jamais un ``exec``
+    assert [c for c, _ in runner.calls if c[0] == "docker" and c[1] == "tag"] == [
+        ["docker", "tag", "hub_base-hub-api:latest", "hub_base-hub-api:rollback-3.100.0"],
+        ["docker", "tag", "hub_base-hub-frontend:latest",
+         "hub_base-hub-frontend:rollback-3.100.0"]]
+    assert not [c for c, _ in runner.calls if c[0] == "docker" and c[1] == "exec"]
     # le .env de travail existe en 0600, valeurs vivantes conservées
     work_env = tx.work_dir / "HUB_base" / ".env"
     text = work_env.read_text()
@@ -165,11 +172,15 @@ def test_prepare_builds_plan_without_touching_live_tree(tmp_path):
                             capture_output=True, text=True, check=True).stdout
     assert not [line for line in status.splitlines() if not line.startswith("??")]
     # UN build, dans l'espace de travail ; aucune commande docker sous le vivant
-    builds = [(c, kw) for c, kw in runner.calls if c[:2] == ["docker", "compose"]]
+    builds = [(c, kw) for c, kw in runner.calls
+              if c[:2] == ["docker", "compose"] and "build" in c]
     assert len(builds) == 1 and builds[0][0][:5] == ["docker", "compose", "-p", "hub_base", "build"]
     assert str(tx.work_dir) in str(builds[0][1]["cwd"])
+    # (la seule commande docker lancée depuis le vivant est la LECTURE des
+    # images en service — aucun build, aucune écriture)
     assert not [(c, kw) for c, kw in runner.calls
-                if c[0] == "docker" and kw.get("cwd") and str(fx.hub_dir) in str(kw["cwd"])]
+                if c[0] == "docker" and "images" not in c
+                and kw.get("cwd") and str(fx.hub_dir) in str(kw["cwd"])]
     # les images attendues sont vérifiées localement avant l'approbation
     inspects = [c for c, _ in runner.calls if c[:3] == ["docker", "image", "inspect"]]
     assert [c[3] for c in inspects] == ["hub_base-hub-api:latest",
@@ -230,7 +241,7 @@ def test_prepare_build_failure_ends_failed(tmp_path):
     fx = helpers.make_hub_parc(tmp_path)
     helpers.publish_release(fx, "3.101.0")
     runner = helpers.HybridRunner(
-        script={"docker": lambda cmd, kw: proc.CmdResult(returncode=1)})
+        script={"docker": lambda cmd, kw: proc.CmdResult(returncode=1 if "build" in cmd else 0)})
     tx = _tx(fx, runner)
     plan = txmod.prepare(tx)
     assert plan is None
@@ -238,7 +249,8 @@ def test_prepare_build_failure_ends_failed(tmp_path):
     # aucune bascule : le vivant reste en 3.100.0
     assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
     assert not [c for c, _ in runner.calls
-                if c[:2] == ["docker", "compose"] and "build" not in c]
+                if c[:2] == ["docker", "compose"]
+                and "build" not in c and "images" not in c]
 
 
 def test_prepare_expected_image_missing_ends_failed(tmp_path):
@@ -410,10 +422,11 @@ def test_full_success_path_command_order(tmp_path):
     # garantie vérifiée). Elles le sont d'abord AVANT le point de restauration
     # (fenêtre d'approbation : l'une a pu disparaître — l'échec y est propre),
     # puis une dernière fois dans la bascule (filet de dernier recours) —
-    # d'où quatre marqueurs « image ».
+    # d'où quatre marqueurs « image » ; et le point de restauration ne
+    # re-marque rien (recette VM du 08/12 : les étiquettes de retour arrière
+    # sont posées à la préparation, AVANT le build) : il contrôle les siennes.
     assert [_mark(c) for c, _ in runner.calls if c[0] == "docker"] == [
-        "image", "image", "tag:hub-api", "tag:hub-frontend", "dump",
-        "image", "image", "up"]
+        "image", "image", "image", "image", "dump", "image", "image", "up"]
     assert tx.job["state"] == "succeeded" and tx.job["verdict"]["reason"] == "updated"
     assert (fx.hub_dir / "VERSION").read_text().strip() == "3.101.0"
     assert not tx.work_dir.exists()          # espace de travail purgé en fin de job
@@ -774,7 +787,21 @@ def test_host_step_blocks_before_any_mutation(tmp_path):
     txmod.execute(tx)
     assert tx.job["state"] == "blocked_host_step"
     assert tx.job["plan"]["host_steps"] == step
-    assert not [c for c, _ in runner.calls if c[0] == "docker" and c[1] in ("tag", "exec", "compose")]
+    # rien de vivant n'a bougé : aucun ``exec``, aucun arrêt ni démarrage,
+    # aucune étiquette vers ``:latest``. Le build a eu lieu dans l'espace de
+    # travail (jamais sous le vivant) et seules les étiquettes de retour
+    # arrière ont été posées — la reprise après « recontrôler » trouve les
+    # images de la nouvelle version déjà construites.
+    docker = [c for c, _ in runner.calls if c[0] == "docker"]
+    assert not [c for c in docker if c[1] == "exec"]
+    assert not [c for c in docker if c[:2] == ["docker", "compose"]
+                and any(word in c for word in ("stop", "up"))]
+    assert not [c for c in docker if c[1] == "tag" and ":rollback-" not in c[3]]
+    builds = [kw for c, kw in runner.calls
+              if c[:2] == ["docker", "compose"] and "build" in c]
+    assert builds and all(str(fx.hub_dir) not in str(kw["cwd"]) for kw in builds)
+    assert tx.job["plan"]["rollback_images"] == [
+        ["hub-api", "rollback-3.100.0"], ["hub-frontend", "rollback-3.100.0"]]
 
 
 def test_blocked_host_step_carries_the_single_remedy(tmp_path):
@@ -863,3 +890,92 @@ def test_rolling_back_job_resumes_its_rollback(tmp_path):
     assert txmod.execute(tx) == 3
     assert tx.job["state"] == "rolled_back"
     assert "coupure pendant la bascule" in tx.job["verdict"]["detail"]
+
+
+# ── Images en service marquées AVANT le build (recette VM du 08/12) ───────────
+# Un build prend son nom (``:latest``) à l'image qui le portait : après lui,
+# plus rien ne désigne l'ancienne — sur le magasin containerd d'une
+# installation fraîche (Docker 29), elle a même disparu du démon alors qu'un
+# conteneur la lance encore. L'étiquette de retour arrière est donc posée
+# AVANT le build, sur l'image que le conteneur lance RÉELLEMENT ; avant cette
+# correction, « l'image de retour arrière » du Hub était l'image NEUVE.
+
+_API_ID = "sha256:" + "a" * 64
+_FRONT_ID = "sha256:" + "b" * 64
+_HUB_RUNNING = (f'[{{"ID":"{_API_ID}","ContainerName":"hub-api",'
+                f'"Repository":"","Tag":""}},'
+                f'{{"ID":"{_FRONT_ID}","ContainerName":"hub-frontend",'
+                f'"Repository":"","Tag":""}}]')
+
+
+def _docker_cmds(runner):
+    return [c for c, _kw in runner.calls if c[0] == "docker"]
+
+
+def test_hub_prepare_tags_running_images_before_the_build(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner(stdout={"docker": _HUB_RUNNING})
+    tx = _tx(fx, runner)
+    assert txmod.prepare(tx) is not None, tx.job.get("verdict")
+    docker = _docker_cmds(runner)
+    build = next(i for i, c in enumerate(docker) if "build" in c)
+    assert [c for c in docker[:build] if c[1] == "tag"] == [
+        ["docker", "tag", _API_ID, "hub_base-hub-api:rollback-3.100.0"],
+        ["docker", "tag", _FRONT_ID, "hub_base-hub-frontend:rollback-3.100.0"]]
+    assert not [c for c in docker[build:] if c[1] == "tag"]      # jamais après le build
+    assert tx.job["plan"]["rollback_images"] == [
+        ["hub-api", "rollback-3.100.0"], ["hub-frontend", "rollback-3.100.0"]]
+
+
+def test_hub_restore_point_never_tags_the_new_build(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner(stdout={"docker": _HUB_RUNNING})
+    tx = _tx(fx, runner, request={"approved": True}, probe=_healthy("3.101.0"),
+             budgets=proc.Budgets(health=0.5), sleep=_instant)
+    assert txmod.prepare(tx) is not None
+    runner.calls.clear()
+    manifest = txmod.create_restore_point(tx)
+    docker = _docker_cmds(runner)
+    assert not [c for c in docker if c[1] == "tag"]           # le build est déjà passé
+    assert [c[-1] for c in docker if c[1:3] == ["image", "inspect"]] == [
+        "hub_base-hub-api:rollback-3.100.0", "hub_base-hub-frontend:rollback-3.100.0"]
+    assert manifest["images"] == [
+        ["hub-api", "rollback-3.100.0"], ["hub-frontend", "rollback-3.100.0"]]
+
+
+def test_hub_dry_run_leaves_the_live_tags_untouched(tmp_path):
+    """Le dry-run ne s'applique pas : après son build, ``:latest`` rendu à
+    l'image en service et l'étiquette de retour arrière du job retirée — le
+    démon retrouve son état d'avant, l'image construite cesse d'être désignée
+    par le nom qu'attend le ``up -d`` vivant."""
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner(stdout={"docker": _HUB_RUNNING})
+    tx = dataclasses.replace(_tx(fx, runner), dry_run=True)
+    assert txmod.prepare(tx) is not None, tx.job.get("verdict")
+    docker = _docker_cmds(runner)
+    build = next(i for i, c in enumerate(docker) if "build" in c)
+    for service in ("hub-api", "hub-frontend"):
+        back = docker.index(["docker", "tag", f"hub_base-{service}:rollback-3.100.0",
+                             f"hub_base-{service}:latest"])
+        drop = docker.index(["docker", "rmi", f"hub_base-{service}:rollback-3.100.0"])
+        assert build < back < drop
+    assert tx.job["state"] == "succeeded" and tx.job["verdict"]["reason"] == "dry_run"
+
+
+def test_hub_failure_before_switch_restores_the_live_tags(tmp_path):
+    """Échec avant la bascule (dump impossible) : rien n'est appliqué —
+    ``:latest`` rendu à l'image en service, étiquette du job retirée."""
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    runner.calls.clear()
+    runner.script["docker"] = lambda cmd, kw: (
+        proc.CmdResult(returncode=1) if "pg_dump" in cmd else proc.CmdResult(returncode=0))
+    assert txmod.execute(tx) == 1
+    docker = _docker_cmds(runner)
+    for service in ("hub-api", "hub-frontend"):
+        assert ["docker", "tag", f"hub_base-{service}:rollback-3.100.0",
+                f"hub_base-{service}:latest"] in docker
+        assert ["docker", "rmi", f"hub_base-{service}:rollback-3.100.0"] in docker
+    assert tx.job["state"] == "failed" and not (tx.job_dir / "restore").exists()

@@ -51,6 +51,12 @@ def _live_mutations(runner) -> list[str]:
         if cmd[0] != "docker":
             continue
         if cmd[1] in ("tag", "exec", "rmi"):
+            # ni l'étiquette de retour arrière posée à la préparation (sur
+            # l'image en service, AVANT le build), ni sa défaite quand le job
+            # n'est pas appliqué : le vivant ne change pas
+            if cmd[1] in ("tag", "rmi") and any(
+                    ":rollback-" in part for part in cmd[2:4]):
+                continue
             marks.append(" ".join(cmd[:4]))
         elif cmd[1] == "compose" and any(word in cmd[2:] for word in ("stop", "up")):
             marks.append(" ".join(cmd))

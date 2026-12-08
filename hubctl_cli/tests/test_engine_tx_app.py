@@ -133,7 +133,7 @@ class _RecordingRunner(helpers.HybridRunner):
     la liste donnée à la construction (espion ``argv``, pattern livraison 1)."""
 
     def __init__(self, argv: list) -> None:
-        super().__init__()
+        super().__init__(script={"docker": _app_docker()})   # l'app est en service
         self.argv = argv
 
     def __call__(self, cmd, **kw):
@@ -161,7 +161,7 @@ def _first_git_fetch(runner) -> int:
 def test_hubtx_unchanged_fields(tmp_path):
     fx = helpers.make_hub_parc(tmp_path)
     job = helpers.new_hub_job(fx)
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     # construction positionnelle, comme la livraison 1
     tx = txmod.HubTx(fx.parc, fx.state_root, job, runner, _unhealthy,
                      lambda *a, **k: [], proc.Budgets())
@@ -187,14 +187,14 @@ def test_hubtx_unchanged_fields(tmp_path):
 
 def test_apptx_reads_identity_from_request(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
-    tx = _app_tx(fx, helpers.HybridRunner())            # job avec request identité
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))            # job avec request identité
     assert tx.app_dir == fx.app_dir and tx.project == "monapp"
     assert tx.env["POSTGRES_DB"] == "app_db"
 
 
 def test_apptx_job_and_common_context(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
-    tx = _app_tx(fx, helpers.HybridRunner(), values={"NEW_KEY": "x"})
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}), values={"NEW_KEY": "x"})
     assert isinstance(tx, txmod.BaseTx) and tx.job["kind"] == "app"
     assert tx.identity == helpers.identity_request_of(fx)
     assert tx.job["subject"] == "monapp"
@@ -213,7 +213,7 @@ def test_apptx_uses_real_folder_and_project_when_slug_diverges(tmp_path):
     dossier et le VRAI projet compose portés par l'identité — jamais sur un
     projet compose fantôme déduit du slug."""
     fx = helpers.make_app_parc(tmp_path, folder="dossier_app", slug="slug-app")
-    tx = _app_tx(fx, helpers.HybridRunner())
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
     assert tx.app_dir == fx.app_dir == fx.parc / "APPS" / "dossier_app"
     assert tx.project == "dossier_app"
     assert tx.identity["app_slug"] == "slug-app"
@@ -223,7 +223,7 @@ def test_apptx_uses_real_folder_and_project_when_slug_diverges(tmp_path):
 def test_apptx_env_is_empty_without_live_file(tmp_path):
     """Mode installation : l'app n'existe pas encore en vivant."""
     fx = helpers.make_app_parc(tmp_path)
-    tx = _app_tx(fx, helpers.HybridRunner(), mode="install")
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}), mode="install")
     (fx.app_dir / ".env").unlink()
     assert tx.env == {} and tx.job["request"]["mode"] == "install"
 
@@ -248,7 +248,7 @@ def test_apptx_pg_service_detected_from_compose(tmp_path, image_line):
         "      context: .\n"
         "    image: monapp-api   # un service construit peut avoir une image\n",
         encoding="utf-8")
-    tx = _app_tx(fx, helpers.HybridRunner())
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
     assert tx.pg_service == "db"
 
 
@@ -263,7 +263,7 @@ def test_apptx_pg_service_missing_is_a_db_error(tmp_path, compose):
         compose_path.unlink()
     else:
         compose_path.write_text(compose, encoding="utf-8")
-    tx = _app_tx(fx, helpers.HybridRunner())
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
     with pytest.raises(txmod.TxError) as excinfo:
         tx.pg_service
     assert excinfo.value.reason == "db"
@@ -308,7 +308,7 @@ def test_db_container_unresolved_is_a_db_error(tmp_path, docker_result):
 
 def test_apptx_health_url_reads_api_port(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
-    tx = _app_tx(fx, helpers.HybridRunner())
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
     assert tx.health_url() == "http://127.0.0.1:9101/api/health"
     (fx.app_dir / ".env").write_text("APP_SLUG=monapp\nAPI_PORT=9202\n")
     assert tx.health_url() == "http://127.0.0.1:9202/api/health"
@@ -318,7 +318,7 @@ def test_apptx_health_url_without_api_port_fails_loudly(tmp_path):
     """Pas de port deviné : un ``.env`` sans ``API_PORT`` est un refus
     explicite, jamais une sonde sur un mauvais port."""
     fx = helpers.make_app_parc(tmp_path)
-    tx = _app_tx(fx, helpers.HybridRunner())
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}))
     (fx.app_dir / ".env").write_text("APP_SLUG=monapp\n")
     with pytest.raises(txmod.TxError) as excinfo:
         tx.health_url()
@@ -580,7 +580,7 @@ def test_run_app_prechecks_dirty_tracked_blocks_and_untracked_passes(tmp_path):
 def test_app_prepare_builds_plan_without_touching_live_tree(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     plan = txmod.prepare_app(tx)
     assert (plan["from_version"], plan["to_version"]) == ("4.10.0", "4.11.0")
@@ -593,7 +593,7 @@ def test_app_prepare_builds_plan_without_touching_live_tree(tmp_path):
 
 def test_app_prepare_already_up_to_date(tmp_path):
     fx = helpers.make_app_parc(tmp_path)                                  # pas de release
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     plan = txmod.prepare_app(tx)
     assert plan["already_up_to_date"] is True
@@ -611,7 +611,7 @@ def test_app_pin_unresolvable_fails_with_remedy(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     _set_env(fx, {"APP_SOCLE_VERSION": "0.0.0"})
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "socle"
@@ -659,7 +659,7 @@ def test_app_prepare_redacts_pat_on_every_command(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     _set_pat(fx, "ghpXYZ123")
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx)["already_up_to_date"] is False
     first_fetch = _first_git_fetch(runner)
@@ -682,10 +682,8 @@ def test_app_prepare_failure_releases_workspace_with_redacted_runner(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     _set_pat(fx, "ghpXYZ123")
-    runner = helpers.HybridRunner(script={"docker": lambda cmd, kw: (
-        proc.CmdResult(returncode=1)
-        if cmd[:2] == ["docker", "compose"] and "build" in cmd
-        else proc.CmdResult(returncode=0))})
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})   # l'app est en service
+    _docker_failing(runner, lambda cmd: cmd[:2] == ["docker", "compose"] and "build" in cmd)
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["verdict"]["reason"] == "build"
@@ -702,7 +700,7 @@ def test_app_prepare_workshop_refused_before_any_mutation(tmp_path):
     (fx.app_dir / ".workshop.env").write_text("WS_PROJECT=monapp-ws\n")
     head, env_before = helpers.app_head(fx), (fx.app_dir / ".env").read_bytes()
     env_mtime = (fx.app_dir / ".env").stat().st_mtime_ns
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "workshop"
@@ -726,7 +724,7 @@ def test_app_prepare_identity_missing_folder_fails(tmp_path):
     """Le dossier de l'app disparaît entre la soumission et l'exécution : le
     moteur refuse au moindre doute, sans lancer la moindre commande."""
     fx = helpers.make_app_parc(tmp_path)
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     shutil.rmtree(fx.app_dir)
     assert txmod.prepare_app(tx) is None
@@ -745,7 +743,7 @@ def test_app_prepare_identity_mismatch_fails_before_any_command(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     head = helpers.app_head(fx)
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     _set_env(fx, {"APP_SLUG": "autre-app"})              # diverge de la requête
     assert txmod.prepare_app(tx) is None
@@ -765,7 +763,7 @@ def test_app_prepare_request_without_identity_fails_identity(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     job = jrn.create_job(fx.journal_root, kind="app", subject="monapp",
                          request={"mode": "update"})
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner, job_id=job["id"])
     assert tx.identity == {}
     assert txmod.prepare_app(tx) is None
@@ -790,7 +788,7 @@ def test_app_prepare_missing_remote_fails(tmp_path):
                          subject=identity["app_slug"],
                          request={"mode": "update", "identity": identity,
                                   "values": {}})
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner, job_id=job["id"])
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "identity"
@@ -820,7 +818,7 @@ def test_app_prepare_refuses_source_url_with_embedded_credentials(tmp_path):
     # mise à jour du démon), réécrit ici avec l'écrivain atomique du journal.
     job["request"]["identity"] = identity
     jrn.write_json_atomic(jrn.job_dir(fx.journal_root, job["id"]) / "job.json", job)
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner, job_id=job["id"])
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "identity"
@@ -838,7 +836,7 @@ def test_dry_run_app_releases_workspace(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     head = helpers.app_head(fx)
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = dataclasses.replace(_app_tx(fx, runner), dry_run=True)
     plan = txmod.prepare_app(tx)
     assert plan["already_up_to_date"] is False
@@ -864,7 +862,7 @@ def test_app_env_final_aligns_app_version_on_target(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     _set_env(fx, {"APP_VERSION": "4.10.0"})
     helpers.publish_app_release(fx, "4.11.0")
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is not None, tx.job.get("verdict")
     work_env = env.parse_env(
@@ -885,7 +883,7 @@ def test_app_env_merge_preserves_decisional_values(tmp_path):
     live_before = (fx.app_dir / ".env").read_bytes()
     live_mtime = (fx.app_dir / ".env").stat().st_mtime_ns
     live_values = env.parse_env(live_before.decode("utf-8"))
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner, values={"NEW_KEY": "choix-decisionnel"})
     plan = txmod.prepare_app(tx)
     work_env = tx.work_dir / "APPS" / "monapp" / ".env"
@@ -919,7 +917,7 @@ def test_app_env_without_values_keeps_example_defaults(tmp_path):
             "      - POSTGRES_DB=${POSTGRES_DB}\n",
             "      - POSTGRES_DB=${POSTGRES_DB}\n"
             "      - BRAND_NEW: ${BRAND_NEW:?réponse attendue à l'approbation}\n"))
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     plan = txmod.prepare_app(tx)
     assert plan["env"]["missing_required"] == ["BRAND_NEW"]
@@ -958,12 +956,9 @@ def test_app_prepare_builds_missing_socle_image(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
 
-    def docker(cmd, kw):
-        if cmd[1:3] == ["image", "inspect"] and cmd[3] == "poulidor/socle-api:2.46.0":
-            return proc.CmdResult(returncode=1)            # l'image api manque
-        return proc.CmdResult(returncode=0)
-
-    runner = helpers.HybridRunner(script={"docker": docker})
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})   # l'app est en service
+    _docker_failing(runner, lambda cmd: cmd[1:3] == ["image", "inspect"]
+                    and cmd[3] == "poulidor/socle-api:2.46.0")   # l'image api manque
     tx = _app_tx(fx, runner)
     plan = txmod.prepare_app(tx)
     assert plan["socle"] == {"pin": "2.46.0", "resolved": True}
@@ -990,9 +985,9 @@ def test_app_prepare_builds_every_missing_socle_image(tmp_path):
     """Deux images manquantes → deux builds locaux, dans l'ordre du socle."""
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
-    runner = helpers.HybridRunner(script={"docker": lambda cmd, kw: (
-        proc.CmdResult(returncode=1) if cmd[1:3] == ["image", "inspect"]
-        and cmd[3].startswith("poulidor/socle-") else proc.CmdResult(returncode=0))})
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})   # l'app est en service
+    _docker_failing_all(runner, lambda cmd: cmd[1:3] == ["image", "inspect"]
+                        and cmd[3].startswith("poulidor/socle-"))   # les deux manquent
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx)["already_up_to_date"] is False
     builds = [c for c, _kw in runner.calls if c[:2] == ["docker", "build"]]
@@ -1003,7 +998,7 @@ def test_app_prepare_builds_every_missing_socle_image(tmp_path):
 def test_app_prepare_existing_socle_images_are_not_rebuilt(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx)["socle"] == {"pin": "2.46.0", "resolved": True}
     assert _socle_image_inspects(runner) == [
@@ -1019,21 +1014,19 @@ def test_app_prepare_socle_image_build_failure_fails_closed(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
 
-    def docker(cmd, kw):
-        if cmd[1] == "build":
-            return proc.CmdResult(returncode=1)            # le build local échoue
-        if cmd[1:3] == ["image", "inspect"] and cmd[3] == "poulidor/socle-web:2.46.0":
-            return proc.CmdResult(returncode=1)            # l'image web manque
-        return proc.CmdResult(returncode=0)
-
-    runner = helpers.HybridRunner(script={"docker": docker})
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})   # l'app est en service
+    _docker_failing(runner, lambda cmd: cmd[1] == "build")             # le build local échoue
+    _docker_failing(runner, lambda cmd: cmd[1:3] == ["image", "inspect"]
+                    and cmd[3] == "poulidor/socle-web:2.46.0")         # l'image web manque
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "image_missing"
     assert "poulidor/socle-web:2.46.0" in tx.job["verdict"]["detail"]
     assert "hubctl socle build" in (tx.job["verdict"]["remedy"] or "")
     # l'app n'est pas bâtie : sans ses images de base, son build est sans objet
-    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+    # (la seule commande compose est la lecture des images en service)
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]
+                and "images" not in c]
     assert not tx.work_dir.exists() and tx.job["plan"] is None
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
 
@@ -1048,7 +1041,7 @@ def test_app_prepare_without_pin_uses_live_socle_head(tmp_path):
     socle_head = _git("rev-parse", "HEAD", cwd=fx.socle_dir)
     _publish_socle_release(fx, "2.47.0")                 # la source avance…
     _set_env(fx, {"APP_SOCLE_VERSION": None})            # …et plus de pin
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     plan = txmod.prepare_app(tx)
     assert plan["socle"] == {"pin": None, "resolved": True}
@@ -1075,7 +1068,7 @@ def test_app_prepare_resolves_pin_on_fetched_ref(tmp_path):
     _git("branch", "-D", "main", cwd=fx.socle_dir)       # plus de « main » local
     assert "main" not in _git("branch", "--list", cwd=fx.socle_dir)
     _set_env(fx, {"APP_SOCLE_VERSION": "2.47.0"})
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     plan = txmod.prepare_app(tx)
     assert plan["socle"] == {"pin": "2.47.0", "resolved": True}
@@ -1105,7 +1098,7 @@ def test_app_prepare_without_socle_checkout_fails_socle(tmp_path, pin):
     shutil.rmtree(fx.socle_dir)
     if pin is None:
         _set_env(fx, {"APP_SOCLE_VERSION": None})
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "socle"
@@ -1139,7 +1132,7 @@ def test_app_prepare_host_step_blocks_after_build(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     step = [{"id": "unit:hubctl-update.service", "detail": "gabarit modifié"}]
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     tx.host_check = lambda *a, **k: step
     plan = txmod.prepare_app(tx)
@@ -1171,7 +1164,7 @@ def test_app_prepare_plan_shape_and_step_order(tmp_path):
     assert set(plan) == {"kind", "subject", "mode", "identity", "from_version",
                          "to_version", "target_sha", "source_url", "env", "socle",
                          "host_steps", "already_up_to_date", "images_expected",
-                         "project", "warnings", "build_images"}
+                         "project", "warnings", "build_images", "rollback_images"}
     assert (plan["kind"], plan["subject"], plan["mode"]) == ("app", "monapp", "update")
     assert plan["identity"] == helpers.identity_request_of(fx)
     assert plan["target_sha"] == target_sha and plan["source_url"] == str(fx.remote_app)
@@ -1183,6 +1176,8 @@ def test_app_prepare_plan_shape_and_step_order(tmp_path):
     # tags qu'attend le up -d vivant (services construits) : la bascule les
     # revérifie ; postgres n'en fait jamais partie
     assert plan["build_images"] == ["monapp-api:latest", "monapp-frontend:latest"]
+    assert plan["rollback_images"] == [["api", "rollback-4.10.0"],
+                                       ["frontend", "rollback-4.10.0"]]
     assert plan["env"] == {"added": ["NEW_KEY"], "removed": [
         "APP_SLUG", "FRONTEND_PORT", "APP_SOCLE_VERSION", "POSTGRES_HOST",
         "POSTGRES_USER", "POSTGRES_DB", "HUB_HOST", "APP_SUBNET"],
@@ -1206,12 +1201,13 @@ def test_app_prepare_plan_shape_and_step_order(tmp_path):
     assert (work_app / "VERSION").read_text().strip() == "4.11.0"
     assert (tx.work_dir / "HUBsocle" / "VERSION").read_text().strip() == "2.46.0"
     assert (work_app / ".env").is_file()                  # le .env final du build
-    # compose : un build puis la lecture des images, dans le work space,
-    # sous le projet de l'identité — jamais sous le vivant
+    # compose : la lecture des images en service (AVANT le build : ce sont
+    # elles que le point de restauration marque), puis le build, dans le work
+    # space, sous le projet de l'identité — jamais sous le vivant
     compose = [(c, kw) for c, kw in runner.calls if c[:2] == ["docker", "compose"]]
     assert [c for c, _kw in compose] == [
-        ["docker", "compose", "-p", "monapp", "build"],
-        ["docker", "compose", "-p", "monapp", "images", "--format", "json"]]
+        ["docker", "compose", "-p", "monapp", "images", "--format", "json"],
+        ["docker", "compose", "-p", "monapp", "build"]]
     assert all(kw["cwd"] == work_app for _c, kw in compose)
     assert not [(c, kw) for c, kw in runner.calls
                 if c[0] == "docker" and kw.get("cwd")
@@ -1232,7 +1228,7 @@ def test_app_prepare_uses_real_folder_and_project_when_slug_diverges(tmp_path):
     VRAI projet compose de l'identité — jamais un projet ``-p <slug>`` fantôme."""
     fx = helpers.make_app_parc(tmp_path, folder="dossier_app", slug="slug-app")
     helpers.publish_app_release(fx, "4.11.0")
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     plan = txmod.prepare_app(tx)
     assert (plan["project"], plan["subject"]) == ("dossier_app", "slug-app")
@@ -1264,7 +1260,7 @@ def test_app_prepare_fetches_normalized_url_with_host_pat(tmp_path, monkeypatch)
         return helpers.app_head(fx)                      # déjà à la cible
 
     monkeypatch.setattr(git, "fetch_ref", fake_fetch)
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner, job_id=job["id"])
     plan = txmod.prepare_app(tx)
     assert seen == {"repo": fx.app_dir, "url": "https://forge.example/org/app.git",
@@ -1283,7 +1279,7 @@ def test_app_prepare_fetch_failure_ends_source_error(tmp_path):
     identity = {**helpers.identity_request_of(fx), "remote_url": dead}
     job = jrn.create_job(fx.journal_root, kind="app", subject=identity["app_slug"],
                          request={"mode": "update", "identity": identity, "values": {}})
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner, job_id=job["id"])
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "source"
@@ -1301,7 +1297,7 @@ def test_app_prepare_dirty_tracked_tree_fails_prechecks(tmp_path):
     helpers.publish_app_release(fx, "4.11.0")
     (fx.app_dir / "opencode.json").write_text("{}\n")
     _track(fx, "opencode.json")                   # modifié + suivi : jamais écrasé
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "prechecks"
@@ -1320,7 +1316,7 @@ def test_app_prepare_disk_guard_fails_closed(tmp_path, monkeypatch):
     disk = SimpleNamespace(percent_free=3.0, free=3 * 1024**3,
                            total=100 * 1024**3, used=97 * 1024**3)
     monkeypatch.setattr(txmod.hub_state, "get_disk_usage", lambda: disk)
-    runner = helpers.HybridRunner()
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "disk"
@@ -1341,17 +1337,21 @@ def test_app_prepare_build_failure_ends_failed(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     live_head = helpers.app_head(fx)
-    runner = helpers.HybridRunner(script={"docker": lambda cmd, kw: (
-        proc.CmdResult(returncode=1)
-        if cmd[:2] == ["docker", "compose"] and "build" in cmd
-        else proc.CmdResult(returncode=0))})
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})   # l'app est en service
+    _docker_failing(runner, lambda cmd: cmd[:2] == ["docker", "compose"] and "build" in cmd)
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "build"
     assert "monapp build" in tx.job["verdict"]["detail"]
     assert "build.log" in tx.job["verdict"]["remedy"]
-    assert not [c for c, _kw in runner.calls
-                if c[:2] == ["docker", "compose"] and "build" not in c]  # pas d'autre compose
+    # pas d'autre compose que la lecture des images en service (avant le build)
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]
+                and "build" not in c and "images" not in c]
+    # rien n'est appliqué : l'étiquette de retour arrière posée avant le build est défaite
+    for service in ("api", "frontend"):
+        assert ["docker", "tag", f"monapp-{service}:rollback-4.10.0",
+                f"monapp-{service}:latest"] in [c for c, _kw in runner.calls]
+        assert ["docker", "rmi", f"monapp-{service}:rollback-4.10.0"] in [c for c, _kw in runner.calls]
     assert not tx.work_dir.exists()
     assert _no_worktree_left(tx, fx.app_dir, fx.socle_dir)
     assert helpers.app_head(fx) == live_head
@@ -1365,12 +1365,9 @@ def test_app_prepare_expected_image_missing_ends_failed(tmp_path):
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
 
-    def no_app_images(cmd, kw):
-        if cmd[1:3] == ["image", "inspect"] and cmd[3].startswith("monapp-"):
-            return proc.CmdResult(returncode=1)
-        return proc.CmdResult(returncode=0)
-
-    runner = helpers.HybridRunner(script={"docker": no_app_images})
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})   # l'app est en service
+    _docker_failing_all(runner, lambda cmd: cmd[1:3] == ["image", "inspect"]
+                        and cmd[3].endswith(":latest"))     # les tags attendus manquent
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "image_missing"
@@ -1413,6 +1410,19 @@ def _app_docker(*, images=_COMPOSE_V5_IMAGES, container="monapp-postgres"):
             Path(kw["stdout_path"]).write_bytes(b"-- dump postgres de test\n")
         return proc.CmdResult(returncode=0)
     return docker
+
+
+def _docker_failing_all(runner, match, *, result=None):
+    """Fait échouer TOUTES les commandes docker vérifiant ``match`` (les
+    autres gardent le comportement programmé)."""
+    base = runner.script["docker"]
+
+    def docker(cmd, kw):
+        if match(cmd):
+            return result if result is not None else proc.CmdResult(returncode=1)
+        return base(cmd, kw)
+
+    runner.script["docker"] = docker
 
 
 def _docker_failing(runner, match, *, nth=1, result=None):
@@ -1569,28 +1579,95 @@ def test_app_approve_writes_work_env_and_recomputes_missing(tmp_path):
     assert "BRAND_NEW" not in (fx.app_dir / ".env").read_text(encoding="utf-8")
 
 
-def test_app_restore_point_tags_built_services_and_dumps(tmp_path):
-    """Point de restauration d'une app : seuls les services CONSTRUITS sont
-    re-marqués (postgres jamais), à partir de l'image EN SERVICE du plan ; le
+# ── Images en service marquées AVANT le build (recette VM du 08/12) ───────────
+# Un build prend son nom (``:latest``) à l'image qui le portait : après lui,
+# plus rien ne désigne l'ancienne — sur le magasin containerd d'une
+# installation fraîche (Docker 29), elle a même disparu du démon alors qu'un
+# conteneur la lance encore (« No such image » sur toute mise à jour d'app de
+# la recette). L'étiquette de retour arrière est donc posée AVANT le build,
+# sur la référence EXACTE de l'image que le conteneur lance — jamais un nom
+# de dépôt sans étiquette, qui désignerait l'image NEUVE.
+
+_RUNNING_UNTAGGED = _COMPOSE_V581_JSON.replace("testapp", "monapp")
+_RUNNING_API_ID = "sha256:c026df207bcefa3e39e6180fb639aaa34e33da2bc4d7fdb586647ae944a741b7"
+_RUNNING_FRONT_ID = "sha256:ab6dbb9b242296fc98f29d6b1912ae44c9f00cfde7314f593df754e5eea29e8e"
+_ROLLBACK = [["api", "rollback-4.10.0"], ["frontend", "rollback-4.10.0"]]
+
+
+def _docker_cmds(runner):
+    return [c for c, _kw in runner.calls if c[0] == "docker"]
+
+
+def test_app_prepare_tags_running_images_before_the_build(tmp_path):
+    """Sortie réelle de Compose v5.8.1 après des builds antérieurs (les
+    images en service n'ont plus d'étiquette) : la référence exacte est
+    l'identifiant, et le marquage précède le build."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner(
+        script={"docker": _app_docker(images=_RUNNING_UNTAGGED)})
+    tx = _app_tx(fx, runner)
+    assert txmod.prepare_app(tx) is not None, tx.job.get("verdict")
+    docker = _docker_cmds(runner)
+    build = next(i for i, c in enumerate(docker) if "build" in c)
+    assert [c for c in docker[:build] if c[1] == "tag"] == [
+        ["docker", "tag", _RUNNING_API_ID, "monapp-api:rollback-4.10.0"],
+        ["docker", "tag", _RUNNING_FRONT_ID, "monapp-frontend:rollback-4.10.0"]]
+    assert not [c for c in docker[build:] if c[1] == "tag"]      # jamais après le build
+    assert tx.job["plan"]["rollback_images"] == _ROLLBACK
+    assert tx.job["plan"]["images_expected"] == {
+        "api": _RUNNING_API_ID, "frontend": _RUNNING_FRONT_ID,
+        "postgres": "postgres:15-alpine"}
+
+
+def test_app_prepare_tags_a_still_tagged_running_image_by_its_exact_reference(tmp_path):
+    """L'image en service porte encore son étiquette (le build n'a pas encore
+    eu lieu) : référence exacte ``dépôt:étiquette`` — jamais le dépôt nu,
+    qui vaut ``:latest`` et désignerait l'image NEUVE après le build."""
+    stdout = _images_stdout(
+        api={"ID": "sha256:abc123"},                         # plus d'étiquette
+        frontend={"ID": "sha256:def456", "Repository": "monapp-frontend",
+                  "Tag": "latest"},
+        postgres={"ID": "sha256:3333", "Repository": "postgres",
+                  "Tag": "15-alpine"})
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner(
+        script={"docker": _app_docker(images=stdout)})
+    tx = _app_tx(fx, runner)
+    assert txmod.prepare_app(tx) is not None, tx.job.get("verdict")
+    docker = _docker_cmds(runner)
+    build = next(i for i, c in enumerate(docker) if "build" in c)
+    assert [c for c in docker[:build] if c[1] == "tag"] == [
+        ["docker", "tag", "sha256:abc123", "monapp-api:rollback-4.10.0"],
+        ["docker", "tag", "monapp-frontend:latest",
+         "monapp-frontend:rollback-4.10.0"]]
+
+
+def test_app_restore_point_verifies_the_rollback_tags_and_dumps(tmp_path):
+    """Point de restauration d'une app : rien ne se re-marque — les étiquettes
+    ont été posées à la préparation, AVANT le build — on les contrôle ; le
     dump part du conteneur résolu sur les labels compose ; le ``.env`` vivant
     est copié puis le manifeste écrit en dernier. Le DRAPEAU
-    ``switch_started`` est posé (poser des tags est déjà une mutation), pas
+    ``switch_started`` est posé (dump et copie sont déjà une mutation), pas
     l'ÉVÉNEMENT (borne de bascule) ; rien de vivant ne bouge."""
     fx = helpers.make_app_parc(tmp_path)
     helpers.publish_app_release(fx, "4.11.0")
     live_head, live_env = helpers.app_head(fx), (fx.app_dir / ".env").read_bytes()
-    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    runner, tx = _app_ready_to_approve(
+        tmp_path, fx, docker=_app_docker(images=_RUNNING_UNTAGGED))
     manifest = txmod.create_restore_point_app(tx)
-    docker = [(c, kw) for c, kw in runner.calls if c[0] == "docker"]
-    assert [c for c, _kw in docker] == [
+    docker = _docker_cmds(runner)
+    assert not [c for c in docker if c[1] == "tag"]          # le build est déjà passé
+    assert docker == [
         ["docker", "ps",
          "--filter", "label=com.docker.compose.project=monapp",
          "--filter", "label=com.docker.compose.service=postgres",
          "--format", "{{.Names}}"],
-        ["docker", "tag", "monapp-api", "monapp-api:rollback-4.10.0"],
-        ["docker", "tag", "monapp-frontend", "monapp-frontend:rollback-4.10.0"],
+        ["docker", "image", "inspect", "monapp-api:rollback-4.10.0"],
+        ["docker", "image", "inspect", "monapp-frontend:rollback-4.10.0"],
         ["docker", "exec", "monapp-postgres", "pg_dump", "-U", "app_user", "app_db"]]
-    dump_kw = docker[-1][1]
+    dump_kw = [kw for c, kw in runner.calls if c[0] == "docker"][-1]
     assert dump_kw["stdout_path"] == tx.job_dir / "restore" / "app_db.sql"
     assert dump_kw["timeout"] == proc.Budgets().dump             # budget dump
     assert (tx.job_dir / "restore" / "app_db.sql").read_bytes() == b"-- dump postgres de test\n"
@@ -1599,8 +1676,8 @@ def test_app_restore_point_tags_built_services_and_dumps(tmp_path):
     assert manifest == {
         "project": "monapp",
         # [[service, étiquette de restauration]] — services construits seulement
-        "images": [["api", "rollback-4.10.0"], ["frontend", "rollback-4.10.0"]],
-        "in_service": {"api": "monapp-api:latest", "frontend": "monapp-frontend:latest"},
+        "images": _ROLLBACK,
+        "in_service": {"api": _RUNNING_API_ID, "frontend": _RUNNING_FRONT_ID},
         "db": {"container": "monapp-postgres", "user": "app_user",
                "name": "app_db", "service": "postgres"},
         "services": ["api", "frontend"],
@@ -1616,7 +1693,66 @@ def test_app_restore_point_tags_built_services_and_dumps(tmp_path):
     # rien de vivant n'a bougé : ni dépôt, ni .env, ni conteneur
     assert helpers.app_head(fx) == live_head and (fx.app_dir / ".env").read_bytes() == live_env
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
-    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert not [c for c in docker if c[:2] == ["docker", "compose"]]
+
+
+def test_app_prepare_without_running_image_for_a_built_service_fails_before_build(tmp_path):
+    """Aucune image en service pour un service construit (conteneur absent,
+    nom hors convention) : sans elle, le retour arrière n'aurait rien à
+    restaurer — refus ``restore_point`` AVANT le build et toute mutation."""
+    stdout = _images_stdout(api=_TAGGED,
+                            postgres={"ID": "sha256:3333", "Repository": "postgres",
+                                      "Tag": "15-alpine"})       # frontend absent
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner(
+        script={"docker": _app_docker(images=stdout)})
+    tx = _app_tx(fx, runner)
+    assert txmod.prepare_app(tx) is None
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "restore_point"
+    assert "frontend" in tx.job["verdict"]["detail"] and tx.job["verdict"]["remedy"]
+    docker = _docker_cmds(runner)
+    assert not [c for c in docker if "build" in c or c[1] in ("tag", "exec")]
+
+
+def test_app_dry_run_leaves_the_live_tags_untouched(tmp_path):
+    """Le dry-run ne s'applique pas : après son build, ``:latest`` rendu à
+    l'image en service et l'étiquette de retour arrière du job retirée — le
+    démon retrouve son état d'avant, l'image construite cesse d'être désignée
+    par le nom qu'attend le ``up -d`` vivant."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner(
+        script={"docker": _app_docker(images=_RUNNING_UNTAGGED)})
+    tx = dataclasses.replace(_app_tx(fx, runner), dry_run=True)
+    assert txmod.prepare_app(tx) is not None, tx.job.get("verdict")
+    docker = _docker_cmds(runner)
+    build = next(i for i, c in enumerate(docker) if "build" in c)
+    for service in ("api", "frontend"):
+        back = docker.index(["docker", "tag", f"monapp-{service}:rollback-4.10.0",
+                             f"monapp-{service}:latest"])
+        drop = docker.index(["docker", "rmi", f"monapp-{service}:rollback-4.10.0"])
+        assert build < back < drop
+    assert tx.job["state"] == "succeeded" and tx.job["verdict"]["reason"] == "dry_run"
+
+
+def test_app_failure_before_switch_restores_the_live_tags(tmp_path):
+    """Échec avant la bascule (dump impossible) : rien n'est appliqué —
+    ``:latest`` rendu à l'image en service, étiquette du job retirée."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(
+        tmp_path, fx, docker=_app_docker(images=_RUNNING_UNTAGGED))
+    runner.calls.clear()
+    runner.script["docker"] = lambda cmd, kw: (
+        proc.CmdResult(returncode=1) if "pg_dump" in cmd else proc.CmdResult(returncode=0))
+    assert txmod.execute_app(tx) == 1
+    docker = _docker_cmds(runner)
+    for service in ("api", "frontend"):
+        assert ["docker", "tag", f"monapp-{service}:rollback-4.10.0",
+                f"monapp-{service}:latest"] in docker
+        assert ["docker", "rmi", f"monapp-{service}:rollback-4.10.0"] in docker
+    assert tx.job["state"] == "failed" and not (tx.job_dir / "restore").exists()
 
 
 def _images_stdout(**services: dict) -> str:
@@ -1630,46 +1766,6 @@ def _images_stdout(**services: dict) -> str:
 
 
 _TAGGED = {"Repository": "monapp-api", "Tag": "latest"}
-
-
-def test_app_restore_point_tags_untagged_image_by_its_id(tmp_path):
-    """Après le build, l'image de l'ancien conteneur a perdu son étiquette
-    ``:latest`` (compose la montre sans dépôt ni étiquette) : sa seule
-    référence exacte est son ID — il se re-marque tel quel, jamais un
-    ``:latest`` deviné qui désignerait l'image NEUVE."""
-    stdout = _images_stdout(
-        api={"ID": "sha256:abc123"},                         # plus d'étiquette
-        frontend={"ID": "sha256:def456", "Repository": "monapp-frontend",
-                  "Tag": "latest"},
-        postgres={"ID": "sha256:3333", "Repository": "postgres",
-                  "Tag": "15-alpine"})
-    fx = helpers.make_app_parc(tmp_path)
-    runner, tx = _app_ready_to_approve(tmp_path, fx, docker=_app_docker(images=stdout))
-    assert tx.job["plan"]["images_expected"]["api"] == "sha256:abc123"
-    manifest = txmod.create_restore_point_app(tx)
-    tags = [c for c, _kw in runner.calls if c[:2] == ["docker", "tag"]]
-    assert tags == [
-        ["docker", "tag", "sha256:abc123", "monapp-api:rollback-4.10.0"],
-        ["docker", "tag", "monapp-frontend", "monapp-frontend:rollback-4.10.0"]]
-    assert manifest["in_service"] == {"api": "sha256:abc123",
-                                      "frontend": "monapp-frontend:latest"}
-
-
-def test_app_restore_point_without_image_in_service_fails_closed(tmp_path):
-    """Aucune image en service pour un service construit (conteneur absent,
-    nom hors convention) : sans elle, le retour arrière n'aurait rien à
-    re-marquer — refus ``restore_point`` AVANT le premier tag et le dump."""
-    stdout = _images_stdout(api=_TAGGED,
-                            postgres={"ID": "sha256:3333", "Repository": "postgres",
-                                      "Tag": "15-alpine"})       # frontend absent
-    fx = helpers.make_app_parc(tmp_path)
-    runner, tx = _app_ready_to_approve(tmp_path, fx, docker=_app_docker(images=stdout))
-    assert tx.job["plan"]["images_expected"].get("frontend") is None
-    with pytest.raises(txmod.TxError) as excinfo:
-        txmod.create_restore_point_app(tx)
-    assert excinfo.value.reason == "restore_point"
-    assert "frontend" in excinfo.value.detail and excinfo.value.remedy
-    assert not [c for c, _kw in runner.calls if c[1] in ("tag", "exec")]
 
 
 def test_app_restore_point_without_db_settings_fails_closed(tmp_path):
@@ -1838,7 +1934,7 @@ def test_app_check_health_reads_live_api_port(tmp_path):
     ``expected=None`` (VERSION absente de la cible) : porte sur le seul
     statut."""
     fx = helpers.make_app_parc(tmp_path)
-    tx = _app_tx(fx, helpers.HybridRunner(), probe=_healthy("4.10.0"))
+    tx = _app_tx(fx, helpers.HybridRunner(script={"docker": _app_docker()}), probe=_healthy("4.10.0"))
     tx.budgets, tx.sleep = proc.Budgets(health=0.3), _instant
     gate = txmod.check_health_app(tx, expected="4.11.0")
     assert gate.ok is False
@@ -1881,12 +1977,10 @@ def test_app_full_success_path_command_order(tmp_path):
     helpers.publish_app_release(fx, "4.11.0")
     runner, tx = _app_ready_to_approve(tmp_path, fx)          # prepare_app déjà joué
     assert txmod.execute_app(tx) == 0
-    # ordre RELATIF : tags des services construits → dump → stop → up
-    assert _app_marks(runner) == [
-        "tag:monapp-api", "tag:monapp-frontend", "dump", "stop", "up"]
-    # la fixture justifie deux tags : api et frontend sont construits, postgres
-    # n'est jamais re-tagué
-    assert sum(1 for mark in _app_marks(runner) if mark.startswith("tag:")) == 2
+    # ordre RELATIF après l'approbation : dump → stop → up. Les étiquettes de
+    # retour arrière ont été posées à la préparation, AVANT le build (sur
+    # l'image alors en service) : plus rien ne se re-marque ici.
+    assert _app_marks(runner) == ["dump", "stop", "up"]
     assert tx.job["state"] == "succeeded"
     assert tx.job["verdict"] == {"reason": "updated", "from_version": "4.10.0",
                                  "to_version": "4.11.0",
@@ -2018,7 +2112,13 @@ def test_app_failure_before_switch_ends_failed_and_cleans_workdir(tmp_path):
     assert txmod.execute_app(tx) == 1
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "values"
     assert "BRAND_NEW" in tx.job["verdict"]["detail"]
-    assert not [c for c, _kw in runner.calls if c[0] == "docker"]
+    # les seules commandes docker défont les étiquettes de la préparation :
+    # ``:latest`` rendu à l'image en service, étiquette de retour arrière retirée
+    assert [c for c, _kw in runner.calls if c[0] == "docker"] == [
+        ["docker", "tag", "monapp-api:rollback-4.10.0", "monapp-api:latest"],
+        ["docker", "rmi", "monapp-api:rollback-4.10.0"],
+        ["docker", "tag", "monapp-frontend:rollback-4.10.0", "monapp-frontend:latest"],
+        ["docker", "rmi", "monapp-frontend:rollback-4.10.0"]]
     assert helpers.app_head(fx) == live_head and (fx.app_dir / ".env").read_bytes() == live_env
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
     assert not tx.work_dir.exists() and not (tx.job_dir / "restore").exists()
@@ -2041,8 +2141,10 @@ def test_app_execute_waits_for_approval_then_auto_approve_runs_all(tmp_path):
     assert tx.job["state"] == "awaiting_approval"
     played = len(runner.calls)
     assert txmod.execute_app(tx) == 1                       # toujours pas approuvé
-    assert len(runner.calls) == played
-    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "tag"]]
+    assert len(runner.calls) == played                      # rien n'a joué depuis
+    # seules étiquettes posées : celles de retour arrière, à la préparation
+    assert [c[3] for c, _kw in runner.calls if c[:2] == ["docker", "tag"]] == [
+        "monapp-api:rollback-4.10.0", "monapp-frontend:rollback-4.10.0"]
     jrn.set_state(fx.journal_root, job["id"], "awaiting_approval",
                   request={**tx.job["request"], "auto_approve": True})
     tx.job.clear()
@@ -2126,7 +2228,11 @@ def test_app_resume_reruns_prepare_after_interruption(tmp_path):
     assert tx.job["state"] == "awaiting_approval"          # nouveau plan, nouvelle approbation
     assert tx.job["plan"]["target_sha"] == new_sha != old_sha
     assert tx.job["plan"]["to_version"] == "4.12.0"
-    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "tag"]]
+    # jamais de re-marquage vers ``:latest`` avant la bascule : seules les
+    # étiquettes de retour arrière de la préparation sont posées (deux fois :
+    # un plan par préparation)
+    assert {c[3] for c, _kw in runner.calls if c[:2] == ["docker", "tag"]} == {
+        "monapp-api:rollback-4.10.0", "monapp-frontend:rollback-4.10.0"}
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
 
 
@@ -2561,8 +2667,12 @@ def test_app_image_missing_fails_clean_or_rolls_back(tmp_path, vanished, code, s
     assert "monapp-api:latest" in tx.job["verdict"]["detail"]
     assert "introuvables" in tx.job["verdict"]["detail"]
     if vanished == "avant":
-        # rien de vivant n'a été touché : pas même un tag de restauration
-        assert _app_marks(runner) == []
+        # rien de vivant n'a été touché : ni dump, ni arrêt, ni bascule — les
+        # seules commandes docker défont les étiquettes de la préparation
+        assert _app_marks(runner) == ["tag:monapp-api", "rmi", "tag:monapp-frontend", "rmi"]
+        assert [c for c, _kw in runner.calls if c[:2] == ["docker", "rmi"]] == [
+            ["docker", "rmi", "monapp-api:rollback-4.10.0"],
+            ["docker", "rmi", "monapp-frontend:rollback-4.10.0"]]
         assert not (tx.job_dir / "restore").exists()
     else:
         # la bascule s'est arrêtée avant son stop : les seules commandes

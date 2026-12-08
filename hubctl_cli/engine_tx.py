@@ -18,11 +18,13 @@ exécuter, SANS rien toucher de vivant :
 5. ``.env`` final calculé UNE fois (fusion ``.env.example`` + valeurs
    déjà fournies), écrit 0600 dans l'espace de travail — la bascule ne
    repasse jamais par ``sync-env`` ;
-6. étapes hôte (``install.sh --check``) — non vide →
-   ``blocked_host_step``, AVANT toute autre mutation ;
-7. build ``docker compose -p <projet> build`` dans l'espace de travail,
-   puis vérification locale des tags d'images attendus (la bascule ne
-   build pas, spéc §7) ;
+6. étiquettes de retour arrière posées AVANT le build sur l'image que le
+   conteneur lance réellement, puis build ``docker compose -p <projet>
+   build`` dans l'espace de travail, puis vérification locale des tags
+   d'images attendus (la bascule ne build pas, spéc §7) ;
+7. étapes hôte (``install.sh --check``) — non vide →
+   ``blocked_host_step``, avant toute mutation du vivant (le build, lui,
+   a déjà eu lieu dans l'espace de travail) ;
 8. plan figé → ``awaiting_approval`` (ou fin ``dry_run``).
 
 ``prepare_app`` (jobs ``kind=app``, mode mise à jour) suit la même économie
@@ -679,6 +681,112 @@ def _build(tx: HubTx | AppTx, target_dir: Path, *,
                       remedy="voir logs/build.log dans le dossier du job")
 
 
+def _tag_rollback_images(tx: BaseTx, project: str, built: list[str],
+                         running: dict[str, str], from_version: str, *,
+                         secrets: tuple[str, ...] = (),
+                         fallback_to_names: bool = False) -> list[list[str]]:
+    """Pose AVANT le build l'étiquette de retour arrière de chaque service
+    construit : ``<projet>-<service>:rollback-<version courante>``, sur
+    l'image que son conteneur lance RÉELLEMENT (``running``, lu par
+    :func:`compose_images` — référence exacte : identifiant ou
+    ``dépôt:étiquette`` d'alors).
+
+    Pourquoi avant : un build prend son nom (``:latest``) à l'image qui le
+    portait. Après lui, plus rien ne désigne l'ancienne — sur le magasin
+    containerd d'une installation fraîche (Docker 29), elle a même disparu
+    du démon alors qu'un conteneur la lance encore (recette VM du 08/12 :
+    « No such image » côté app ; côté Hub, l'étiquette « de retour arrière »
+    désignait l'image NEUVE). Retourne ``[[service, étiquette]]`` pour le
+    manifeste. ``TxError("restore_point")`` sans image en service pour un
+    service construit — sauf ``fallback_to_names`` (le Hub : ses images
+    portent par convention le nom attendu, et le nom vaut encore pour
+    l'ancienne image AVANT le build)."""
+    tag = f"rollback-{from_version}"
+    # les garde-fous passent AVANT le premier tag : un service construit sans
+    # image en service arrête tout, aucune étiquette orpheline
+    sources: dict[str, str] = {}
+    missing = [service for service in built
+               if not (running.get(service)
+                       or (fallback_to_names and image_name(project, service)))]
+    for service in built:
+        sources[service] = (running.get(service) or image_name(project, service))
+    if missing:
+        raise TxError(
+            "restore_point",
+            "aucune image en service pour le ou les services construits : "
+            + ", ".join(missing),
+            remedy=f"vérifier que le projet {project} est démarré "
+                   f"(docker compose -p {project} ps), puis relancer — sans "
+                   "l'image en service, le retour arrière n'aurait rien à "
+                   "restaurer")
+    images: list[list[str]] = []
+    for service in built:
+        source = sources[service]
+        target = image_name(project, service, tag)
+        result = tx.run(["docker", "tag", source, target],
+                        log_path=tx.log("restore_images"),
+                        timeout=_IMAGE_INSPECT_TIMEOUT, secrets=secrets)
+        if result.returncode != 0:
+            raise TxError(
+                "restore_point",
+                f"tag de restauration impossible pour {source} "
+                f"(code {result.returncode})",
+                remedy=f"vérifier que l'image est connue du démon : "
+                       f"docker image inspect {source}")
+        images.append([service, tag])
+    return images
+
+
+def _verify_rollback_images(tx: BaseTx, project: str,
+                            images: list[list[str]], *,
+                            secrets: tuple[str, ...] = ()) -> None:
+    """Le point de restauration ne re-marque rien : il contrôle que les
+    étiquettes posées à la préparation existent toujours ; une disparue →
+    ``TxError("restore_point")``, avant la moindre mutation."""
+    for service, tag in images:
+        name = image_name(project, service, tag)
+        result = tx.run(["docker", "image", "inspect", name],
+                        log_path=tx.log("restore_point"),
+                        timeout=_IMAGE_INSPECT_TIMEOUT, secrets=secrets)
+        if result.returncode != 0:
+            raise TxError(
+                "restore_point",
+                f"l'image de retour arrière {name} a disparu depuis la "
+                "préparation",
+                remedy="relancer la mise à jour : la préparation repose "
+                       "l'étiquette de retour arrière")
+
+
+def _undo_rollback_tags(tx: BaseTx, project: str, images: list[list[str]], *,
+                        secrets: tuple[str, ...] = ()) -> None:
+    """Job NON APPLIQUÉ (dry-run, échec avant la bascule) : rend ``:latest``
+    à l'image en service et retire l'étiquette de retour arrière que la
+    préparation a posée — le démon retrouve son état d'avant le job, l'image
+    construite et non approuvée cesse d'être désignée par le nom qu'attend
+    le ``up -d`` vivant. Au mieux : ne lève jamais."""
+    for service, tag in images:
+        live = image_name(project, service)
+        rollback = image_name(project, service, tag)
+        for cmd in (["docker", "tag", rollback, live], ["docker", "rmi", rollback]):
+            try:
+                tx.run(cmd, log_path=tx.log("restore_images"),
+                       timeout=_IMAGE_INSPECT_TIMEOUT, secrets=secrets)
+            except Exception:
+                pass
+
+
+def _running_images(tx: BaseTx, project: str, workdir: Path, *,
+                    secrets: tuple[str, ...] = ()) -> dict[str, str]:
+    """``{service: image}`` des images que les conteneurs du projet lancent
+    réellement ; ``{}`` si le projet n'a rien en service ou si la lecture
+    échoue (le Hub y replie sur les noms conventionnels)."""
+    try:
+        return compose_images(_with_secrets(tx.run, secrets), workdir, project,
+                              log_path=tx.log("images"))
+    except TxError:
+        return {}
+
+
 def _verify_images(tx: HubTx | AppTx, images_expected: list[str], *,
                    secrets: tuple[str, ...] = ()) -> None:
     """Contrôle local par ``docker image inspect`` des tags d'images attendus
@@ -758,6 +866,7 @@ def prepare(tx: HubTx) -> dict | None:
     from_version: str | None = _live_version(tx)
     to_version: str | None = None
     worktree_items: list[tuple[Path, str, Path]] = []
+    rollback_images: list[list[str]] = []
     _save(tx, "preparing", step="prechecks")
     try:
         problems = [finding for finding
@@ -797,10 +906,6 @@ def prepare(tx: HubTx) -> dict | None:
         _save(tx, "preparing", step="env")
         env_info = _prepare_env(tx, target_hub)
 
-        _save(tx, "preparing", step="host_steps")
-        found_steps = list(tx.host_check(tx.run, tx.parc_root,
-                                         log_path=tx.log("host_steps"),
-                                         timeout=tx.budgets.host_check))
         compose_text = _read_or_empty(target_hub / "docker-compose.yml")
         plan = {
             "kind": tx.job.get("kind"),
@@ -810,14 +915,41 @@ def prepare(tx: HubTx) -> dict | None:
             "target_sha": target_sha,
             "source_url": source_url,
             "env": env_info,
-            "host_steps": found_steps,
+            "host_steps": [],
             "already_up_to_date": False,
             "images_expected": [image_name(tx.project, service)
                                 for service in build_services(compose_text)],
             "project": tx.project,
         }
+
+        _save(tx, "preparing", step="build")
+        # AVANT le build : l'étiquette de retour arrière sur l'image que le
+        # conteneur lance réellement (cf. _tag_rollback_images)
+        hub_secrets = _pat_secrets(tx)
+        rollback_images = _tag_rollback_images(
+            tx, tx.project, build_services(compose_text),
+            _running_images(tx, tx.project, tx.hub_dir, secrets=hub_secrets),
+            str(from_version), secrets=hub_secrets, fallback_to_names=True)
+        plan["rollback_images"] = rollback_images
+        _build(tx, target_hub)
+        _save(tx, "preparing", step="images")
+        _verify_images(tx, plan["images_expected"])
+
+        # même ordre que pour une app : le build a lieu dans l'espace de
+        # travail AVANT la porte des étapes hôte. Bloqué AVANT le build, le
+        # job repartait après « recontrôler » vers l'approbation sans avoir
+        # construit la nouvelle version (livraison 1) — les images
+        # « attendues » contrôlées étaient alors les anciennes, qui portent
+        # le même nom.
+        _save(tx, "preparing", step="host_steps")
+        found_steps = list(tx.host_check(tx.run, tx.parc_root,
+                                         log_path=tx.log("host_steps"),
+                                         timeout=tx.budgets.host_check))
+        plan["host_steps"] = found_steps
         if found_steps:
-            # arrêt AVANT toute mutation : pas de build, pas d'image
+            # arrêt avant toute mutation du vivant ; le build a déjà eu lieu
+            # dans l'espace de travail : la reprise après « recontrôler »
+            # n'en relance aucun
             plan["remedy"] = engine_host.HOST_STEP_REMEDY
             _write_plan(tx, plan)
             _save(tx, "blocked_host_step", plan=plan,
@@ -827,13 +959,10 @@ def prepare(tx: HubTx) -> dict | None:
                                    remedy=engine_host.HOST_STEP_REMEDY))
             return plan
 
-        _save(tx, "preparing", step="build")
-        _build(tx, target_hub)
-        _save(tx, "preparing", step="images")
-        _verify_images(tx, plan["images_expected"])
-
         _write_plan(tx, plan)
         if tx.dry_run:
+            _undo_rollback_tags(tx, tx.project, rollback_images,
+                                secrets=hub_secrets)
             _release_workspace(tx, worktree_items)
             _save(tx, "succeeded", plan=plan,
                   versions={"from": from_version, "to": to_version},
@@ -847,11 +976,15 @@ def prepare(tx: HubTx) -> dict | None:
         return plan
     except TxError as error:
         _fail(tx, error, from_version=from_version, to_version=to_version)
+        _undo_rollback_tags(tx, tx.project, rollback_images,
+                            secrets=_pat_secrets(tx))
         _release_workspace(tx, worktree_items)
         return None
     except engine_git.SourceError as error:
         _fail(tx, TxError("source", str(error)),
               from_version=from_version, to_version=to_version)
+        _undo_rollback_tags(tx, tx.project, rollback_images,
+                            secrets=_pat_secrets(tx))
         _release_workspace(tx, worktree_items)
         return None
 
@@ -1144,6 +1277,14 @@ def _app_version_alignment(tx: AppTx, work_app: Path,
     return {_APP_VERSION_KEY: to_version}
 
 
+def _undo_own_rollback_tags_app(tx: AppTx, images: list[list[str]]) -> None:
+    """Fin de préparation d'app sans étiquette posée (requête sans identité
+    complète, refus avant le build) : rien à défaire — et ``tx.project``
+    n'est même pas lisible."""
+    if images:
+        _undo_rollback_tags(tx, tx.project, images, secrets=_pat_secrets(tx))
+
+
 def prepare_app(tx: AppTx) -> dict | None:
     """Prépare la mise à jour d'une app et retourne le plan (``None`` en cas
     d'échec). États de sortie : ``awaiting_approval``, ``blocked_host_step``,
@@ -1160,6 +1301,7 @@ def prepare_app(tx: AppTx) -> dict | None:
     from_version: str | None = None
     to_version: str | None = None
     worktree_items: list[tuple[Path, str, Path]] = []
+    rollback_images: list[list[str]] = []
     run: Callable[..., engine_proc.CmdResult] = tx.run
     _save(tx, "preparing", step="identity")
     try:
@@ -1222,6 +1364,23 @@ def prepare_app(tx: AppTx) -> dict | None:
             align=_app_version_alignment(tx, work_app, to_version))
 
         _save(tx, "preparing", step="build")
+        # AVANT le build : ce que les conteneurs de l'app lancent réellement,
+        # et son étiquette de retour arrière (cf. _tag_rollback_images) — un
+        # build prend son nom (``:latest``) à l'image qui le portait ; après
+        # lui, plus rien ne désigne l'ancienne (recette VM du 08/12).
+        try:
+            images_expected = compose_images(run, work_app, tx.project,
+                                             log_path=tx.log("images"))
+        except TxError as error:
+            raise TxError(
+                "image_missing",
+                f"les images en service de l'app sont illisibles : {error.detail}",
+                remedy=error.remedy
+                or f"voir {tx.log('images')} dans le dossier du job") from error
+        rollback_images = _tag_rollback_images(
+            tx, tx.project,
+            build_services(_read_or_empty(work_app / _APP_COMPOSE)),
+            images_expected, str(from_version), secrets=secrets)
         if pin:
             _ensure_socle_images(tx, run, pin, work_socle)   # d'abord les images de base
         _build(tx, work_app, secrets=secrets)
@@ -1232,18 +1391,6 @@ def prepare_app(tx: AppTx) -> dict | None:
         # ils sont figés dans le plan, la bascule les revérifie.
         build_images = _app_build_images(tx, work_app)
         _verify_images(tx, build_images, secrets=secrets)
-        # images réellement en service dans le projet (lues depuis le compose
-        # cible) : ce sont celles que le point de restauration marquera —
-        # après le build, les anciennes ont perdu leur étiquette ``:latest``.
-        try:
-            images_expected = compose_images(run, work_app, tx.project,
-                                             log_path=tx.log("images"))
-        except TxError as error:
-            raise TxError(
-                "image_missing",
-                f"les images en service de l'app sont illisibles : {error.detail}",
-                remedy=error.remedy
-                or f"voir {tx.log('images')} dans le dossier du job") from error
 
         _save(tx, "preparing", step="host_steps")
         found_steps = list(tx.host_check(tx.run, tx.parc_root,
@@ -1254,7 +1401,7 @@ def prepare_app(tx: AppTx) -> dict | None:
             target_sha=target_sha, source_url=source_url, env=env_info,
             socle=socle_info, host_steps=found_steps,
             already_up_to_date=False, images_expected=images_expected,
-            build_images=build_images,
+            build_images=build_images, rollback_images=rollback_images,
             # données que le retour arrière ne restaure pas (ruling T12) et
             # cible sans numéro de version
             warnings=warnings + non_postgres_data_warnings(_compose_texts(work_app)))
@@ -1273,6 +1420,8 @@ def prepare_app(tx: AppTx) -> dict | None:
 
         _write_plan(tx, plan)
         if tx.dry_run:
+            _undo_rollback_tags(tx, tx.project, rollback_images,
+                                secrets=secrets)
             _release_workspace(tx, worktree_items, run=run)
             _save(tx, "succeeded", plan=plan,
                   versions={"from": from_version, "to": to_version},
@@ -1286,11 +1435,13 @@ def prepare_app(tx: AppTx) -> dict | None:
         return plan
     except TxError as error:
         _fail(tx, error, from_version=from_version, to_version=to_version)
+        _undo_own_rollback_tags_app(tx, rollback_images)
         _release_workspace(tx, worktree_items, run=run)
         return None
     except engine_git.SourceError as error:
         _fail(tx, TxError("source", str(error)),
               from_version=from_version, to_version=to_version)
+        _undo_own_rollback_tags_app(tx, rollback_images)
         _release_workspace(tx, worktree_items, run=run)
         return None
 
@@ -1412,10 +1563,11 @@ def create_restore_point(tx: HubTx) -> dict:
     de la base vers ``restore/<base>.sql`` (sortie brute, budget ``dump``,
     la base reste debout), ``.env`` vivant copié en ``restore/env.bak``,
     manifeste écrit en dernier. Un ``pg_dump`` en échec → ``TxError("dump")`` :
-    pas de bascule sans point de restauration complet."""
+    pas de bascule sans point de restauration complet. Les étiquettes de
+    retour arrière ne se posent PAS ici : elles l'ont été à la préparation,
+    AVANT le build (cf. :func:`_tag_rollback_images`) — ici on les contrôle."""
     plan = dict(tx.job.get("plan") or {})
-    tag = f"rollback-{plan.get('from_version')}"
-    # le drapeau est posé ici : les tags docker sont déjà une mutation ;
+    # le drapeau est posé ici : le dump et la copie sont déjà une mutation ;
     # l'événement ``switch_started`` (posé par ``switch``) reste la borne.
     _save(tx, "running", step="restore_point", switch_started=True)
     log = tx.log("restore_point")
@@ -1423,17 +1575,16 @@ def create_restore_point(tx: HubTx) -> dict:
     restore = tx.job_dir / "restore"
     restore.mkdir(parents=True, exist_ok=True)
     project = tx.project
-    images: list[list[str]] = []
-    for name in plan.get("images_expected") or []:
-        service = name.split(":", 1)[0].removeprefix(f"{project}-")
-        images.append([service, tag])
-        result = tx.run(["docker", "tag", name, f"{project}-{service}:{tag}"],
-                        log_path=log, timeout=_IMAGE_INSPECT_TIMEOUT,
-                        secrets=secrets)
-        if result.returncode != 0:
-            raise TxError("restore_point",
-                          f"tag de restauration impossible pour {name} "
-                          f"(code {result.returncode})")
+    # rien ne se re-marque ici : les étiquettes de retour arrière ont été
+    # posées AVANT le build de la préparation, sur l'image alors en service
+    images = [list(pair) for pair in (plan.get("rollback_images") or [])]
+    if not images:
+        raise TxError(
+            "restore_point",
+            "le plan ne porte aucune image de retour arrière : la préparation "
+            "n'a pas pu marquer les images en service",
+            remedy="relancer la mise à jour")
+    _verify_rollback_images(tx, project, images, secrets=secrets)
     container, user, db = db_target(tx)
     dump_path = restore / f"{db}.sql"
     result = tx.run(["docker", "exec", container, "pg_dump", "-U", user, db],
@@ -1907,10 +2058,12 @@ def _switch_began(tx: BaseTx) -> bool:
 
 def _fail_before_switch(tx: HubTx, plan: dict, error: TxError) -> None:
     """Échec avant la bascule : rien de vivant n'a été modifié — ``failed``
-    avec la catégorie de l'erreur, espace de travail purgé et ``restore/``
-    retiré."""
+    avec la catégorie de l'erreur, étiquettes de la préparation défaites,
+    espace de travail purgé et ``restore/`` retiré."""
     _fail(tx, error, from_version=plan.get("from_version"),
           to_version=plan.get("to_version"))
+    _undo_rollback_tags(tx, tx.project, plan.get("rollback_images") or [],
+                        secrets=_pat_secrets(tx))
     engine_git.release_worktrees(tx.run, _worktree_items(tx),
                                  log_path=tx.log("workspace"))
     shutil.rmtree(tx.work_dir, ignore_errors=True)
@@ -2141,18 +2294,6 @@ def approve_app(tx: AppTx, values: dict[str, str]) -> None:
     _apply_approval(tx, _work_app_dir(tx), values)
 
 
-def _image_without_tag(image: str) -> str:
-    """Référence à re-marquer pour le retour arrière : le nom d'une image sans
-    son étiquette (``repo:tag`` → ``repo``) ; un ID d'image (``sha256:…``,
-    l'ancienne image que le build vient de détaguer) est déjà sans étiquette
-    et se taggue tel quel — jamais un ``:latest`` deviné, qui désignerait
-    l'image NEUVE."""
-    if image.startswith("sha256:"):
-        return image
-    head, sep, tail = image.rpartition(":")
-    return head if sep and "/" not in tail else image
-
-
 def create_restore_point_app(tx: AppTx) -> dict:
     """Pose le point de restauration d'une app (rétention = 1, spéc §13) :
     chaque service CONSTRUIT a son image en service re-marquée
@@ -2163,12 +2304,14 @@ def create_restore_point_app(tx: AppTx) -> dict:
     dernier. Un ``pg_dump`` en échec → ``TxError("dump")`` : pas de bascule
     sans point de restauration complet.
 
-    Les lectures et les garde-fous passent AVANT le premier tag (conteneur
-    de la base, image en service de chaque service construit, ``.env`` vivant,
-    état git) : un point de restauration incomplet n'est jamais commencé."""
+    Les lectures et les garde-fous passent AVANT la première écriture (conteneur
+    de la base, ``.env`` vivant, état git, étiquettes de retour arrière) : un
+    point de restauration incomplet n'est jamais commencé. Les étiquettes de
+    retour arrière ne se posent PAS ici : elles l'ont été à la préparation,
+    AVANT le build, sur l'image alors en service (cf.
+    :func:`_tag_rollback_images`) — ici on les contrôle."""
     plan = dict(tx.job.get("plan") or {})
-    tag = f"rollback-{plan.get('from_version')}"
-    # le drapeau est posé ici : les tags docker sont déjà une mutation ;
+    # le drapeau est posé ici : le dump et la copie sont déjà une mutation ;
     # l'événement ``switch_started`` (posé par ``switch_app``) reste la borne.
     _save(tx, "running", step="restore_point", switch_started=True)
     log = tx.log("restore_point")
@@ -2188,35 +2331,23 @@ def create_restore_point_app(tx: AppTx) -> dict:
             remedy="renseigner POSTGRES_USER et POSTGRES_DB dans le .env de "
                    "l'app, puis relancer la mise à jour")
     built = build_services(_read_or_empty(_work_app_dir(tx) / _APP_COMPOSE))
-    in_service = dict(plan.get("images_expected") or {})
-    missing = [service for service in built if not in_service.get(service)]
-    if missing:
+    images = [list(pair) for pair in (plan.get("rollback_images") or [])]
+    if [service for service, _tag in images] != built:
         raise TxError(
             "restore_point",
-            "aucune image en service pour le ou les services construits : "
-            + ", ".join(missing),
-            remedy=f"vérifier que l'app est démarrée (docker compose -p "
-                   f"{project} ps), puis relancer la mise à jour — sans "
-                   "l'image en service, le retour arrière n'aurait rien à "
-                   "restaurer")
+            "le plan ne porte pas d'étiquette de retour arrière pour chaque "
+            "service construit (" + ", ".join(built) + ")",
+            remedy="relancer la mise à jour : la préparation repose les "
+                   "étiquettes de retour arrière")
+    _verify_rollback_images(tx, project, images, secrets=secrets)
     env_live = tx.app_dir / ".env"
     if not env_live.is_file():
         raise TxError("restore_point", ".env vivant introuvable")
     pg_service = tx.pg_service
     branch = engine_git.current_branch(run, tx.app_dir, log_path=log)
     sha = engine_git.head_sha(run, tx.app_dir, log_path=log)
-    # à partir d'ici le point de restauration se pose (tags, dump, copie)
-    images: list[list[str]] = []
-    for service in built:
-        source = _image_without_tag(in_service[service])
-        result = tx.run(["docker", "tag", source, f"{project}-{service}:{tag}"],
-                        log_path=log, timeout=_IMAGE_INSPECT_TIMEOUT,
-                        secrets=secrets)
-        if result.returncode != 0:
-            raise TxError("restore_point",
-                          f"tag de restauration impossible pour {source} "
-                          f"(code {result.returncode})")
-        images.append([service, tag])
+    # à partir d'ici le point de restauration se pose (dump, copie) — les
+    # étiquettes de retour arrière sont celles de la préparation (``images``)
     dump_path = restore / f"{db}.sql"
     result = tx.run(["docker", "exec", container, "pg_dump", "-U", user, db],
                     log_path=tx.log("dump"), stdout_path=dump_path,
@@ -2234,7 +2365,9 @@ def create_restore_point_app(tx: AppTx) -> dict:
     manifest = {
         "project": project,
         "images": images,
-        "in_service": {service: in_service[service] for service, _tag in images},
+        "in_service": {service: dict(plan.get("images_expected") or {})[service]
+                       for service, _tag in images
+                       if service in dict(plan.get("images_expected") or {})},
         "db": {"container": container, "user": user, "name": db,
                "service": pg_service},
         "services": [service for service, _tag in images],
@@ -2372,11 +2505,14 @@ def succeed_app(tx: AppTx, reason: str) -> None:
 
 def _fail_before_switch_app(tx: AppTx, plan: dict, error: TxError) -> None:
     """Échec avant la bascule : rien de vivant n'a été modifié — ``failed``
-    avec la catégorie de l'erreur, worktrees retirés des deux dépôts vivants,
-    espace de travail purgé et ``restore/`` retiré."""
+    avec la catégorie de l'erreur, étiquettes de la préparation défaites,
+    worktrees retirés des deux dépôts vivants, espace de travail purgé et
+    ``restore/`` retiré."""
     _fail(tx, error, from_version=plan.get("from_version"),
           to_version=plan.get("to_version"))
     secrets = _pat_secrets(tx)
+    _undo_rollback_tags(tx, tx.project, plan.get("rollback_images") or [],
+                        secrets=secrets)
     engine_git.release_worktrees(_with_secrets(tx.run, secrets),
                                  _app_worktree_items(tx),
                                  log_path=tx.log("workspace"))
