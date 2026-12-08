@@ -3032,3 +3032,56 @@ def test_app_rollback_fails_clearly_when_postgres_never_answers(tmp_path, monkey
     assert len([c for c, _kw in runner.calls if "SELECT 1" in c]) == 5
     assert sum(sleeps) <= 4.0 and len(sleeps) == 4
     assert (tx.job_dir / "restore").exists()
+
+
+def test_undo_rollback_tags_cleans_a_waiting_job_with_a_stale_switch_flag(tmp_path):
+    """Revue I-1 : un job coupé pendant son point de restauration (drapeau
+    posé, événement ``switch_started`` pas encore écrit) est rattaché
+    ``interrupted`` par le démon, repris, et retombe en attente avec le
+    drapeau périmé. Son état est un état d'attente : il n'a JAMAIS basculé
+    (une bascule exige ``running``) — l'annulation ou l'expiration doit
+    défaire les étiquettes de sa préparation. Et jamais pour un job actif :
+    en bascule ou en retour arrière, c'est le retour arrière qui décide."""
+    fx = helpers.make_app_parc(tmp_path)
+    job = jrn.create_job(fx.journal_root, kind="app", subject="monapp", request={})
+    jrn.set_state(fx.journal_root, job["id"], "awaiting_approval",
+                  switch_started=True,
+                  plan={"project": "monapp",
+                        "rollback_images": [["api", "rollback-4.10.0"]]})
+    calls = []
+    undone = txmod.undo_rollback_tags(
+        fx.journal_root, job["id"], run=lambda cmd, **kw: calls.append(list(cmd)))
+    assert undone == [["api", "rollback-4.10.0"]]
+    assert [c[:2] for c in calls] == [["docker", "tag"], ["docker", "rmi"]]
+    # un job ACTIF (en bascule, en retour arrière) n'est jamais touché
+    jrn.set_state(fx.journal_root, job["id"], "rolling_back", switch_started=True)
+    assert txmod.undo_rollback_tags(
+        fx.journal_root, job["id"], run=lambda cmd, **kw: calls.append(list(cmd))) == []
+    assert len(calls) == 2
+
+
+def test_app_prepare_failure_of_the_verdict_itself_still_undoes_the_tags(tmp_path, monkeypatch):
+    """Revue M-2 : même l'écriture du verdict en échec (ENOSPC typique) ne doit
+    pas empêcher la défaite des étiquettes et la purge de l'espace de travail —
+    sinon ``:latest`` reste sur un build non approuvé."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})   # l'app est en service
+    # une TxError de la préparation (image attendue manquante APRÈS le build)
+    _docker_failing_after_build(runner, lambda cmd: cmd[1:3] == ["image", "inspect"]
+                                and cmd[3].endswith(":latest"))
+    tx = _app_tx(fx, runner)
+    # … et l'écriture du verdict elle-même échoue (ENOSPC typique)
+    monkeypatch.setattr(txmod, "_fail",
+                        lambda *a, **kw: (_ for _ in ()).throw(
+                            OSError(28, "No space left on device")))
+    with pytest.raises(OSError):
+        txmod.prepare_app(tx)
+    tags = [c for c in _docker_cmds(runner) if c[1] == "tag"]
+    assert tags[2:] == [                      # posées à la préparation, puis défaites
+        ["docker", "tag", "monapp-api:rollback-4.10.0", "monapp-api:latest"],
+        ["docker", "tag", "monapp-frontend:rollback-4.10.0", "monapp-frontend:latest"]]
+    assert [c for c in _docker_cmds(runner) if c[1] == "rmi"] == [
+        ["docker", "rmi", "monapp-api:rollback-4.10.0"],
+        ["docker", "rmi", "monapp-frontend:rollback-4.10.0"]]
+    assert not tx.work_dir.exists()

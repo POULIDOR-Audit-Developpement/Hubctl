@@ -914,8 +914,24 @@ def undo_rollback_tags(journal_root: Path, job_id: str, *,
         job = engine_journal.read_job(journal_root, job_id)
     except Exception:
         return []
-    if job.get("switch_started"):
+    state = str(job.get("state") or "")
+    if state not in ("queued", "awaiting_approval", "blocked_host_step",
+                     "interrupted", "cancelled"):
+        # états actifs (``running``, ``rolling_back`` : le vivant a pu être
+        # touché — au retour arrière seul de décider) et terminaux (succès,
+        # échec, retour arrière : leurs étiquettes appartiennent au point de
+        # restauration ou à l'histoire) : jamais un undo par le démon.
         return []
+    if state == "cancelled" and job.get("switch_started"):
+        # annulé après avoir atteint son point de restauration : dans le
+        # doute, ne jamais toucher le vivant.
+        return []
+    # revue I-1 : un job dans un état d'attente n'a JAMAIS basculé (une
+    # bascule exige ``running``) — même si le drapeau ``switch_started`` du
+    # premier essai subsiste : coupé pendant son point de restauration
+    # (drapeau posé, événement pas encore écrit), rattaché ``interrupted``,
+    # repris puis retombé en attente, il serait sinon refusé à l'annulation
+    # et ``:latest`` resterait sur un build non approuvé.
     noted = dict(job.get("rollback_tags") or {})
     plan = dict(job.get("plan") or {})
     project = str(noted.get("project") or plan.get("project") or "")
@@ -1139,17 +1155,19 @@ def prepare(tx: HubTx) -> dict | None:
               versions={"from": from_version, "to": to_version})
         return plan
     except TxError as error:
-        _fail(tx, error, from_version=from_version, to_version=to_version)
+        # revue M-2 : le nettoyage AVANT le verdict — si l'écriture du verdict
+        # échoue (ENOSPC typique), les étiquettes sont déjà défaites
         _undo_rollback_tags(tx, tx.project, rollback_images,
                             secrets=_pat_secrets(tx))
         _release_workspace(tx, worktree_items)
+        _fail(tx, error, from_version=from_version, to_version=to_version)
         return None
     except engine_git.SourceError as error:
-        _fail(tx, TxError("source", str(error)),
-              from_version=from_version, to_version=to_version)
         _undo_rollback_tags(tx, tx.project, rollback_images,
                             secrets=_pat_secrets(tx))
         _release_workspace(tx, worktree_items)
+        _fail(tx, TxError("source", str(error)),
+              from_version=from_version, to_version=to_version)
         return None
     except Exception:
         # inattendu (disque plein, docker absent…) : l'exception remonte — le
@@ -1607,15 +1625,15 @@ def prepare_app(tx: AppTx) -> dict | None:
               versions={"from": from_version, "to": to_version})
         return plan
     except TxError as error:
-        _fail(tx, error, from_version=from_version, to_version=to_version)
         _undo_own_rollback_tags_app(tx, rollback_images)
         _release_workspace(tx, worktree_items, run=run)
+        _fail(tx, error, from_version=from_version, to_version=to_version)
         return None
     except engine_git.SourceError as error:
-        _fail(tx, TxError("source", str(error)),
-              from_version=from_version, to_version=to_version)
         _undo_own_rollback_tags_app(tx, rollback_images)
         _release_workspace(tx, worktree_items, run=run)
+        _fail(tx, TxError("source", str(error)),
+              from_version=from_version, to_version=to_version)
         return None
     except Exception:
         # inattendu : l'exception remonte (``failed`` par le moteur), rien de
@@ -2244,14 +2262,14 @@ def _fail_before_switch(tx: HubTx, plan: dict, error: TxError) -> None:
     """Échec avant la bascule : rien de vivant n'a été modifié — ``failed``
     avec la catégorie de l'erreur, étiquettes de la préparation défaites,
     espace de travail purgé et ``restore/`` retiré."""
-    _fail(tx, error, from_version=plan.get("from_version"),
-          to_version=plan.get("to_version"))
     _undo_rollback_tags(tx, tx.project, plan.get("rollback_images") or [],
                         secrets=_pat_secrets(tx))
     engine_git.release_worktrees(tx.run, _worktree_items(tx),
                                  log_path=tx.log("workspace"))
     shutil.rmtree(tx.work_dir, ignore_errors=True)
     shutil.rmtree(tx.job_dir / "restore", ignore_errors=True)
+    _fail(tx, error, from_version=plan.get("from_version"),
+          to_version=plan.get("to_version"))
 
 
 def _after_switch_failure(tx: HubTx, cause: str) -> int:
@@ -2732,8 +2750,6 @@ def _fail_before_switch_app(tx: AppTx, plan: dict, error: TxError) -> None:
     avec la catégorie de l'erreur, étiquettes de la préparation défaites,
     worktrees retirés des deux dépôts vivants, espace de travail purgé et
     ``restore/`` retiré."""
-    _fail(tx, error, from_version=plan.get("from_version"),
-          to_version=plan.get("to_version"))
     secrets = _pat_secrets(tx)
     _undo_rollback_tags(tx, tx.project, plan.get("rollback_images") or [],
                         secrets=secrets)
@@ -2742,6 +2758,8 @@ def _fail_before_switch_app(tx: AppTx, plan: dict, error: TxError) -> None:
                                  log_path=tx.log("workspace"))
     shutil.rmtree(tx.work_dir, ignore_errors=True)
     shutil.rmtree(tx.job_dir / "restore", ignore_errors=True)
+    _fail(tx, error, from_version=plan.get("from_version"),
+          to_version=plan.get("to_version"))
 
 
 def _after_switch_failure_app(tx: AppTx, cause: str) -> int:
@@ -3349,12 +3367,12 @@ def prepare_app_install(tx: AppTx) -> dict | None:
               versions={"from": None, "to": to_version})
         return plan
     except TxError as error:
-        _fail(tx, error, to_version=to_version)
         _release_install_workspace(tx, worktree_items)
+        _fail(tx, error, to_version=to_version)
         return None
     except engine_git.SourceError as error:
-        _fail(tx, TxError("source", str(error)), to_version=to_version)
         _release_install_workspace(tx, worktree_items)
+        _fail(tx, TxError("source", str(error)), to_version=to_version)
         return None
 
 
