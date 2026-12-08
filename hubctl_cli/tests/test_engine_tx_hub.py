@@ -22,6 +22,7 @@ import errno
 import json
 import os
 import subprocess
+import types
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -1070,3 +1071,228 @@ def test_hub_prepare_without_running_containers_names_the_missing_image(tmp_path
     assert "hub_base-hub-api:latest" in detail and "hub_base-hub-frontend:latest" not in detail
     assert remedy.endswith(f"cd {fx.hub_dir} && docker compose -p hub_base up -d --build hub-api")
     assert not [c for c in _docker_cmds(runner) if c[1] == "tag" or "build" in c]
+
+
+def test_dry_run_blocked_by_a_host_step_never_applies_after_recheck(tmp_path):
+    """Un plan à sec ne s'applique JAMAIS. Bloqué par une étape hôte, il sort
+    de la préparation AVANT la sortie « dry_run » ; après « recontrôler »
+    (détection vide) il arrivait en ``awaiting_approval`` avec ``auto_approve``
+    — posé pour un plan à sec — et BASCULAIT POUR DE VRAI (livraisons 1 et 2 ;
+    trouvé en relisant les sorties de la préparation). Il se termine ici comme
+    à la préparation : verdict ``dry_run``, rien de vivant ne bouge, et le
+    démon retrouve son état d'avant (``:latest`` rendu à l'image en service)."""
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    step = [{"id": "unit:hubctl-update.service", "detail": "gabarit modifié"}]
+    runner = helpers.HybridRunner()
+    tx = dataclasses.replace(
+        _tx(fx, runner, host_check=lambda *a, **k: step,
+            request={"dry_run": True, "auto_approve": True}), dry_run=True)
+    assert txmod.execute(tx) == 1 and tx.job["state"] == "blocked_host_step"
+    job_id = tx.job["id"]
+    jrn.set_state(fx.journal_root, job_id, "blocked_host_step",
+                  request={**tx.job["request"], "recheck": True})
+    runner = helpers.HybridRunner()
+    tx = dataclasses.replace(          # la sonde dirait « saine » : le piège est tendu
+        _tx(fx, runner, host_check=lambda *a, **k: [], job_id=job_id,
+            probe=_healthy("3.101.0"), budgets=proc.Budgets(health=0.5),
+            sleep=_instant), dry_run=True)
+    assert txmod.execute(tx) == 0
+    job = jrn.read_job(fx.journal_root, job_id)
+    assert job["state"] == "succeeded" and job["verdict"]["reason"] == "dry_run"
+    docker = _docker_cmds(runner)
+    assert not [c for c in docker if c[1] == "exec"]                    # aucun dump
+    assert not [c for c in docker if c[:2] == ["docker", "compose"]]    # ni stop, ni up
+    assert helpers.meta_head(fx) != job["plan"]["target_sha"]           # le méta vivant n'a pas bougé
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
+    assert docker == [                                                   # le démon comme avant
+        ["docker", "tag", "hub_base-hub-api:rollback-3.100.0", "hub_base-hub-api:latest"],
+        ["docker", "rmi", "hub_base-hub-api:rollback-3.100.0"],
+        ["docker", "tag", "hub_base-hub-frontend:rollback-3.100.0", "hub_base-hub-frontend:latest"],
+        ["docker", "rmi", "hub_base-hub-frontend:rollback-3.100.0"]]
+    assert not tx.work_dir.exists()
+
+
+def test_hub_prepare_unexpected_exception_after_the_tags_leaves_the_daemon_as_before(tmp_path):
+    """Une exception NON ``TxError`` après la pose des étiquettes (ici un
+    disque plein au build) : elle remonte — le moteur la convertit en
+    ``failed`` — mais les étiquettes de la préparation sont défaites et
+    ``:latest`` rendu à l'image en service. Sans cela, un job en échec
+    laissait ``:latest`` sur un build non approuvé, indéfiniment."""
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner(stdout={"docker": _HUB_RUNNING})
+
+    def explode(cmd, kw):
+        if cmd[:2] == ["docker", "compose"] and "build" in cmd:
+            raise OSError(28, "No space left on device")
+
+    runner.before_call = explode
+    tx = _tx(fx, runner)
+    with pytest.raises(OSError):
+        txmod.prepare(tx)
+    docker = _docker_cmds(runner)
+    assert [c for c in docker if c[1] == "tag"][:2] == [        # posées sur l'image en service
+        ["docker", "tag", _API_ID, "hub_base-hub-api:rollback-3.100.0"],
+        ["docker", "tag", _FRONT_ID, "hub_base-hub-frontend:rollback-3.100.0"]]
+    assert [c for c in docker if c[1] == "tag"][2:] == [        # puis défaites
+        ["docker", "tag", "hub_base-hub-api:rollback-3.100.0", "hub_base-hub-api:latest"],
+        ["docker", "tag", "hub_base-hub-frontend:rollback-3.100.0", "hub_base-hub-frontend:latest"]]
+    assert [c for c in docker if c[1] == "rmi"] == [
+        ["docker", "rmi", "hub_base-hub-api:rollback-3.100.0"],
+        ["docker", "rmi", "hub_base-hub-frontend:rollback-3.100.0"]]
+    assert not tx.work_dir.exists()
+
+
+def test_hub_failure_at_restore_point_undoes_the_prepare_tags(tmp_path):
+    """Job approuvé dont le point de restauration échoue AVANT la bascule
+    (dump impossible) : ``failed``, rien de vivant n'a bougé — et le démon
+    retrouve son état d'avant le job : ``:latest`` rendu à l'image en service,
+    étiquettes de retour arrière retirées."""
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    base = runner.script.get("docker")
+    def docker(cmd, kw):
+        if "pg_dump" in cmd:
+            return proc.CmdResult(returncode=1)
+        return base(cmd, kw) if base is not None else proc.CmdResult(returncode=0)
+    runner.script["docker"] = docker
+    assert txmod.execute(tx) == 1
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "dump"
+    assert not [c for c, _ in runner.calls if c[:2] == ["docker", "compose"]]
+    assert [c for c, _ in runner.calls if c[1] == "tag"] == [
+        ["docker", "tag", "hub_base-hub-api:rollback-3.100.0", "hub_base-hub-api:latest"],
+        ["docker", "tag", "hub_base-hub-frontend:rollback-3.100.0", "hub_base-hub-frontend:latest"]]
+    assert [c for c, _ in runner.calls if c[1] == "rmi"] == [
+        ["docker", "rmi", "hub_base-hub-api:rollback-3.100.0"],
+        ["docker", "rmi", "hub_base-hub-frontend:rollback-3.100.0"]]
+
+
+
+def _fake_clock(txmod, monkeypatch, tx):
+    """Horloge fictive pour l'attente de postgres : ``tx.sleep`` avance le
+    temps sans attendre. La porte de santé de la nouvelle version échoue
+    vite (budget court) sans mêler ses veilles à celles de l'attente.
+    Retourne la liste des veilles de l'ATTENTE de la base."""
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(txmod, "time", types.SimpleNamespace(monotonic=lambda: clock.now))
+    gate_sleeps, waits = [], []
+
+    def sleep(seconds):
+        (waits if seconds != proc._PROBE_INTERVAL else gate_sleeps).append(seconds)
+        clock.now += seconds
+
+    tx.sleep = sleep
+    tx.budgets = dataclasses.replace(tx.budgets, health=0.05)
+    return waits
+
+def _postgres_starting(runner, failures):
+    """Les ``failures`` premières commandes ``psql`` vers la base échouent comme
+    pendant le démarrage de postgres (code 2 : connexion refusée)."""
+    base = runner.script.get("docker")
+    left = {"n": failures}
+
+    def docker(cmd, kw):
+        if cmd[:2] == ["docker", "exec"] and "psql" in cmd and left["n"] > 0:
+            left["n"] -= 1
+            return proc.CmdResult(returncode=2)
+        if base is not None:
+            return base(cmd, kw)
+        return proc.CmdResult(returncode=0)
+
+    runner.script["docker"] = docker
+    return left
+
+
+def test_hub_rollback_waits_for_postgres_to_accept_connections(tmp_path, monkeypatch):
+    """Même attente que pour les apps : si hub-db vient d'être relancé (base
+    tombée, relance par un admin), la première requête du retour arrière
+    n'arrive pas sur une base qui démarre."""
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    tx.probe = _unhealthy_new_only(fx)
+    left = _postgres_starting(runner, 2)
+    sleeps = _fake_clock(txmod, monkeypatch, tx)
+    assert txmod.execute(tx) == 3
+    assert tx.job["state"] == "rolled_back" and left["n"] == 0
+    probes = [c for c, _ in runner.calls if "SELECT 1" in c]
+    assert len(probes) == 3 and all(c[:3] == ["docker", "exec", "hub-db"] for c in probes)
+    assert len(sleeps) == 2
+
+
+def test_hub_rollback_fails_clearly_when_postgres_never_answers(tmp_path, monkeypatch):
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    tx.probe = _unhealthy_new_only(fx)
+    _postgres_starting(runner, 10 ** 6)
+    monkeypatch.setattr(txmod, "_PG_READY_TIMEOUT", 4.0)
+    _fake_clock(txmod, monkeypatch, tx)
+    assert txmod.execute(tx) == 1
+    assert tx.job["state"] == "rollback_failed"
+    assert "n'accepte pas de connexions" in tx.job["verdict"]["detail"]
+    assert (tx.job_dir / "restore").exists()
+
+
+def _noted_job(tmp_path):
+    """(fixture, job-id) d'un job Hub en attente dont la préparation a
+    réellement posé (et noté) ses étiquettes de retour arrière."""
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner(stdout={"docker": _HUB_RUNNING})
+    tx = _tx(fx, runner)
+    assert txmod.prepare(tx) is not None and tx.job["state"] == "awaiting_approval"
+    return fx, tx.job["id"]
+
+
+def test_prepare_notes_its_rollback_tags_on_the_job(tmp_path):
+    """Les étiquettes posées sont notées sur le job dès leur pose — sans
+    événement ni changement d'horloge : un job annulé, expiré ou interrompu
+    avant l'écriture du plan doit pouvoir les défaire."""
+    fx, job_id = _noted_job(tmp_path)
+    job = jrn.read_job(fx.journal_root, job_id)
+    assert job["rollback_tags"] == {"project": "hub_base", "images": [
+        ["hub-api", "rollback-3.100.0"], ["hub-frontend", "rollback-3.100.0"]]}
+    events = jrn.read_events(fx.journal_root, job_id)
+    assert [e["step"] for e in events if e["type"] == "state_changed"] == [
+        "prechecks", "fetch", "workspace", "env", "build", "images", "host_steps",
+        "host_steps"]                                  # la note n'ajoute AUCUN événement
+
+
+def test_undo_rollback_tags_rends_latest_to_the_running_image(tmp_path):
+    """Job en attente jamais appliqué : ``:latest`` rendu à l'image en service,
+    étiquette de retour arrière retirée — dans cet ordre, pour chaque service."""
+    fx, job_id = _noted_job(tmp_path)
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append((list(cmd), kw))
+        return proc.CmdResult(returncode=0)
+
+    undone = txmod.undo_rollback_tags(fx.journal_root, job_id, run=run,
+                                      secrets=("glpat-fake",))
+    assert undone == [["hub-api", "rollback-3.100.0"],
+                      ["hub-frontend", "rollback-3.100.0"]]
+    assert [cmd for cmd, _kw in calls] == [
+        ["docker", "tag", "hub_base-hub-api:rollback-3.100.0", "hub_base-hub-api:latest"],
+        ["docker", "rmi", "hub_base-hub-api:rollback-3.100.0"],
+        ["docker", "tag", "hub_base-hub-frontend:rollback-3.100.0", "hub_base-hub-frontend:latest"],
+        ["docker", "rmi", "hub_base-hub-frontend:rollback-3.100.0"]]
+    assert all(kw["secrets"] == ("glpat-fake",) for _cmd, kw in calls)   # jamais de PAT dans un journal
+
+
+def test_undo_rollback_tags_never_touches_a_job_that_reached_its_restore_point(tmp_path):
+    """Le vivant a pu être modifié : rendre ``:latest`` à l'ancienne image
+    pendant que la nouvelle tourne serait une fausse manœuvre. Au retour
+    arrière seul d'en décider."""
+    fx, job_id = _noted_job(tmp_path)
+    jrn.set_state(fx.journal_root, job_id, "running", switch_started=True)
+    calls = []
+    assert txmod.undo_rollback_tags(fx.journal_root, job_id,
+                                    run=lambda cmd, **kw: calls.append(cmd)) == []
+    assert calls == []
+
+
+def test_undo_rollback_tags_without_tags_is_a_no_op(tmp_path):
+    fx = helpers.make_hub_parc(tmp_path)
+    job = helpers.new_hub_job(fx)
+    calls = []
+    assert txmod.undo_rollback_tags(fx.journal_root, job["id"],
+                                    run=lambda cmd, **kw: calls.append(cmd)) == []
+    assert calls == []

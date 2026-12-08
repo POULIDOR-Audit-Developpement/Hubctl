@@ -806,6 +806,7 @@ def _tag_rollback_images(tx: BaseTx, project: str, built: list[str],
                 remedy=f"vérifier que l'image est connue du démon : "
                        f"docker image inspect {source}")
         images.append([service, tag])
+    _note_rollback_tags(tx, project, images)
     return images
 
 
@@ -845,6 +846,96 @@ def _undo_rollback_tags(tx: BaseTx, project: str, images: list[list[str]], *,
                        timeout=_IMAGE_INSPECT_TIMEOUT, secrets=secrets)
             except Exception:
                 pass
+
+
+# postgres vient d'être (re)démarré : délai accordé pour accepter des
+# connexions avant la première requête du retour arrière. Recette VM du
+# 08/12, deux VM à la fois : ``psql`` rendait 2 sur la toute première requête
+# (« terminaison des connexions impossible ») → ``rollback_failed``, l'app
+# restait ARRÊTÉE. Sans charge, la base était prête à temps.
+_PG_READY_TIMEOUT = 120.0
+_PG_READY_TICK = 1.0
+
+
+def _wait_postgres(tx: BaseTx, psql: Callable[..., engine_proc.CmdResult], *,
+                   budget: float | None = None) -> None:
+    """Attend que la base accepte les connexions (``SELECT 1``) — on
+    réinterroge, on ne boucle pas à vide. ``TxError("rollback")`` au bout du
+    budget : un retour arrière dont la base ne répond pas est un échec
+    nommé, jamais une requête lancée à l'aveugle."""
+    budget = _PG_READY_TIMEOUT if budget is None else budget
+    deadline = time.monotonic() + budget
+    while True:
+        result = psql("-d", "postgres", "-c", "SELECT 1")
+        if result.returncode == 0 and not result.timed_out:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TxError(
+                "rollback",
+                f"la base n'accepte pas de connexions après {int(budget)} s",
+                remedy="vérifier le conteneur de base (docker compose -p "
+                       "<projet> ps, puis ses journaux) avant de rejouer la "
+                       "procédure manuelle")
+        tx.sleep(min(_PG_READY_TICK, remaining))
+
+
+def _note_rollback_tags(tx: BaseTx, project: str,
+                        images: list[list[str]]) -> None:
+    """Les étiquettes viennent d'être posées : notées aussitôt sur le job,
+    sans événement ni changement d'horloge — un job interrompu avant
+    l'écriture du plan, annulé ou expiré doit pouvoir les défaire
+    (:func:`undo_rollback_tags`)."""
+    try:
+        job_id = str(tx.job["id"])
+        job = engine_journal.read_job(tx.journal_root, job_id)
+        job["rollback_tags"] = {"project": project,
+                                "images": [list(pair) for pair in images]}
+        engine_journal.write_json_atomic(
+            engine_journal.job_dir(tx.journal_root, job_id)
+            / engine_journal.JOB_FILE, job)
+    except Exception:
+        pass            # au mieux : la note ne doit jamais arrêter un job
+
+
+def undo_rollback_tags(journal_root: Path, job_id: str, *,
+                       run: Callable[..., engine_proc.CmdResult] | None = None,
+                       secrets: tuple[str, ...] = ()) -> list[list[str]]:
+    """Côté démon — job ANNULÉ ou EXPIRÉ sans avoir été appliqué : rend
+    ``:latest`` à l'image en service et retire les étiquettes de retour
+    arrière que sa préparation a posées (notes :func:`_note_rollback_tags`).
+    Sans cela, un job en attente qu'on annule laissait ``:latest`` sur un
+    build non approuvé, indéfiniment. Un job qui a atteint son point de
+    restauration (drapeau ``switch_started``) n'est JAMAIS touché : le vivant
+    a pu l'être, seul son retour arrière est compétent. Au mieux, ne lève
+    jamais ; retourne les images traitées."""
+    run = engine_proc.run if run is None else run
+    try:
+        job = engine_journal.read_job(journal_root, job_id)
+    except Exception:
+        return []
+    if job.get("switch_started"):
+        return []
+    noted = dict(job.get("rollback_tags") or {})
+    plan = dict(job.get("plan") or {})
+    project = str(noted.get("project") or plan.get("project") or "")
+    raw = noted.get("images") or plan.get("rollback_images") or []
+    images = [list(pair) for pair in raw if pair]
+    if not project or not images:
+        return []
+    job_dir = engine_journal.job_dir(journal_root, job_id)
+    (job_dir / "logs").mkdir(parents=True, exist_ok=True)
+    log = job_dir / "logs" / "restore_images.log"
+    for service, tag in images:
+        rollback = image_name(project, service, tag)
+        for cmd in (["docker", "tag", rollback, image_name(project, service)],
+                    ["docker", "rmi", rollback]):
+            try:
+                run(cmd, log_path=log, timeout=_IMAGE_INSPECT_TIMEOUT,
+                    secrets=secrets)
+            except Exception:
+                pass
+    return images
 
 
 def _running_images(tx: BaseTx, project: str, workdir: Path, *,
@@ -1060,6 +1151,14 @@ def prepare(tx: HubTx) -> dict | None:
                             secrets=_pat_secrets(tx))
         _release_workspace(tx, worktree_items)
         return None
+    except Exception:
+        # inattendu (disque plein, docker absent…) : l'exception remonte — le
+        # moteur la convertit en ``failed`` — mais rien de ce que la
+        # préparation a posé ne reste : ``:latest`` rendu à l'image en service
+        _undo_rollback_tags(tx, tx.project, rollback_images,
+                            secrets=_pat_secrets(tx))
+        _release_workspace(tx, worktree_items)
+        raise
 
 
 # ── Préparation d'un job app, mode mise à jour (livraison 2, tâche 6) ────────
@@ -1518,6 +1617,12 @@ def prepare_app(tx: AppTx) -> dict | None:
         _undo_own_rollback_tags_app(tx, rollback_images)
         _release_workspace(tx, worktree_items, run=run)
         return None
+    except Exception:
+        # inattendu : l'exception remonte (``failed`` par le moteur), rien de
+        # posé par la préparation ne reste
+        _undo_own_rollback_tags_app(tx, rollback_images)
+        _release_workspace(tx, worktree_items, run=run)
+        raise
 
 
 # ── Approbation, point de restauration, bascule, santé, succès (tâche 9) ─────
@@ -1951,6 +2056,8 @@ def _rollback_mechanics(tx: HubTx, manifest: dict) -> None:
         return tx.run(["docker", "exec", container, "psql", "-U", user, *args],
                       log_path=log, timeout=tx.budgets.dump, secrets=secrets)
 
+    # la base vient d'être (re)démarrée : elle doit accepter les connexions
+    _wait_postgres(tx, psql)
     # la base est restaurée proprement : connexions terminées, DROP/CREATE
     result = psql("-d", "postgres", "-c",
                   "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
@@ -2242,9 +2349,43 @@ def _consume_flag(tx: BaseTx, flag: str) -> None:
     _save(tx, str(tx.job.get("state") or ""), request=request)
 
 
+def _dry_run_verdict(plan: dict) -> dict:
+    return _verdict("dry_run", "simulation : aucun changement appliqué",
+                    from_version=plan.get("from_version"),
+                    to_version=plan.get("to_version"))
+
+
+def _finish_dry_run(tx: HubTx, plan: dict) -> int:
+    """Fin d'un plan à sec hors de la sortie de la préparation (derrière une
+    étape hôte, après « recontrôler ») : même verdict, même parc — les
+    étiquettes de la préparation sont défaites, l'espace de travail purgé."""
+    _undo_rollback_tags(tx, tx.project, list(plan.get("rollback_images") or []),
+                        secrets=_pat_secrets(tx))
+    _release_workspace(tx, _worktree_items(tx))
+    _save(tx, "succeeded", plan=plan,
+          versions={"from": plan.get("from_version"),
+                    "to": plan.get("to_version")},
+          verdict=_dry_run_verdict(plan))
+    return 0
+
+
+def _finish_dry_run_app(tx: AppTx, plan: dict) -> int:
+    secrets = _pat_secrets(tx)
+    _undo_rollback_tags(tx, tx.project, list(plan.get("rollback_images") or []),
+                        secrets=secrets)
+    _release_workspace(tx, _job_worktree_items(tx),
+                       run=_with_secrets(tx.run, secrets))
+    _save(tx, "succeeded", plan=plan,
+          versions={"from": plan.get("from_version"),
+                    "to": plan.get("to_version")},
+          verdict=_dry_run_verdict(plan))
+    return 0
+
+
 def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
            run_approved: Callable[..., int],
-           rollback: Callable[..., None]) -> int:
+           rollback: Callable[..., None],
+           finish_dry_run: Callable[[dict], int]) -> int:
     """Machine à états d'un job, commune au Hub et aux apps : pilote le job
     selon son état, en boucle jusqu'à un état qui ne se poursuit pas seul.
     ``prepare`` (depuis ``queued`` ou une reprise), ``run_approved`` (job
@@ -2285,6 +2426,12 @@ def _drive(tx: BaseTx, *, prepare: Callable[..., dict | None],
                 return 1
             # détection vide : la transaction reprend, l'espace de travail et
             # le plan restent valables — aucun rebuild (spéc §9)
+            if tx.dry_run:
+                # UN PLAN À SEC NE S'APPLIQUE JAMAIS. Arrivé ici, il était
+                # sorti de la préparation AVANT sa sortie « dry_run » (livraison
+                # 1 et 2) : avec auto_approve — posé pour un plan à sec — il
+                # basculait pour de vrai au « recontrôler ».
+                return finish_dry_run(tx, plan)
             tx.job["plan"] = plan
             _write_plan(tx, plan)
             _save(tx, "awaiting_approval", plan=plan)
@@ -2313,7 +2460,7 @@ def execute(tx: HubTx) -> int:
     poursuit pas seul. Retourne 0 si ``succeeded``, 3 si ``rolled_back``,
     1 sinon."""
     return _drive(tx, prepare=prepare, run_approved=_run_approved,
-                  rollback=rollback)
+                  rollback=rollback, finish_dry_run=_finish_dry_run)
 
 
 def decide_recovery(job: dict, events: list[dict]) -> str | None:
@@ -2659,9 +2806,10 @@ def execute_app(tx: AppTx) -> int:
     Retourne 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon."""
     if is_install(tx):
         return _drive(tx, prepare=prepare_app_install,
-                      run_approved=_run_approved_install, rollback=_install_undo)
+                      run_approved=_run_approved_install, rollback=_install_undo,
+                      finish_dry_run=_finish_dry_run_app)
     return _drive(tx, prepare=prepare_app, run_approved=_run_approved_app,
-                  rollback=rollback_app)
+                  rollback=rollback_app, finish_dry_run=_finish_dry_run_app)
 
 
 def rollback_app(tx: AppTx, *, cause: str) -> None:
@@ -2787,6 +2935,8 @@ def _rollback_app_mechanics(tx: AppTx, manifest: dict) -> None:
         return tx.run(["docker", "exec", container, "psql", "-U", user, *args],
                       log_path=log, timeout=tx.budgets.dump, secrets=secrets)
 
+    # la base vient d'être (re)démarrée : elle doit accepter les connexions
+    _wait_postgres(tx, psql)
     # la base est restaurée proprement : connexions terminées, DROP/CREATE
     result = psql("-d", "postgres", "-c",
                   "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "

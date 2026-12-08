@@ -52,6 +52,7 @@ import json
 import os
 import shutil
 import subprocess
+import types
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,7 +77,7 @@ def _unhealthy(url, *, timeout=0.0):
 
 
 def _app_tx(fx, runner, *, mode="update", job_id=None, values=None,
-            probe=None) -> txmod.AppTx:
+            probe=None, extra_request=None) -> txmod.AppTx:
     """AppTx de test sur la fixture (job existant ou neuf). Le job neuf porte
     la requête complète d'un job ``app`` : mode, identité de la fixture
     (dossier réel, projet compose, source, slug) et valeurs fournies."""
@@ -87,7 +88,8 @@ def _app_tx(fx, runner, *, mode="update", job_id=None, values=None,
         job = jrn.create_job(fx.journal_root, kind="app",
                              subject=identity["app_slug"],
                              request={"mode": mode, "identity": identity,
-                                      "values": values or {}})
+                                      "values": values or {},
+                                      **(extra_request or {})})
     return txmod.AppTx(
         parc_root=fx.parc, state_root=fx.state_root, job=job, run=runner,
         probe=probe if probe is not None else _unhealthy,
@@ -2472,6 +2474,8 @@ def test_app_rollback_restores_db_env_repo_and_images(tmp_path):
          "--filter", "label=com.docker.compose.service=postgres",
          "--format", "{{.Names}}"],
         ["docker", "exec", "monapp-postgres", "psql", "-U", "app_user",
+         "-d", "postgres", "-c", "SELECT 1"],            # la base relancée répond
+        ["docker", "exec", "monapp-postgres", "psql", "-U", "app_user",
          "-d", "postgres", "-c",
          "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
          "WHERE datname = 'app_db' AND pid <> pg_backend_pid()"],
@@ -2878,3 +2882,153 @@ def test_app_prepare_refuses_when_a_running_image_is_unknown_to_the_daemon(tmp_p
     assert not [c for c in docker if "build" in c]
     assert not tx.work_dir.exists()
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+def test_app_dry_run_blocked_by_a_host_step_never_applies_after_recheck(tmp_path):
+    """Même garde que pour le Hub : un plan à sec bloqué par une étape hôte ne
+    s'applique pas après « recontrôler » — verdict ``dry_run``, rien de vivant
+    ne bouge, ``:latest`` rendu à l'image en service."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    step = [{"id": "unit:hubctl-update.service", "detail": "gabarit modifié"}]
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = dataclasses.replace(
+        _app_tx(fx, runner, probe=_healthy("4.11.0"),
+                extra_request={"dry_run": True, "auto_approve": True}), dry_run=True)
+    tx.host_check = lambda *a, **k: step
+    assert txmod.execute_app(tx) == 1 and tx.job["state"] == "blocked_host_step"
+    job_id = tx.job["id"]
+    jrn.set_state(fx.journal_root, job_id, "blocked_host_step",
+                  request={**tx.job["request"], "recheck": True})
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+    tx = dataclasses.replace(_app_tx_of(fx, runner, job_id), dry_run=True)   # sonde saine : le piège est tendu
+    tx.host_check = lambda *a, **k: []
+    assert txmod.execute_app(tx) == 0
+    job = jrn.read_job(fx.journal_root, job_id)
+    assert job["state"] == "succeeded" and job["verdict"]["reason"] == "dry_run"
+    docker = _docker_cmds(runner)
+    assert not [c for c in docker if c[1] == "exec"]
+    assert not [c for c in docker if c[:2] == ["docker", "compose"]]
+    assert helpers.app_head(fx) != job["plan"]["target_sha"]
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+    assert docker == [
+        ["docker", "tag", "monapp-api:rollback-4.10.0", "monapp-api:latest"],
+        ["docker", "rmi", "monapp-api:rollback-4.10.0"],
+        ["docker", "tag", "monapp-frontend:rollback-4.10.0", "monapp-frontend:latest"],
+        ["docker", "rmi", "monapp-frontend:rollback-4.10.0"]]
+    assert not tx.work_dir.exists()
+
+
+def test_app_prepare_unexpected_exception_after_the_tags_leaves_the_daemon_as_before(tmp_path):
+    """Une exception NON ``TxError`` après la pose des étiquettes : elle
+    remonte (``failed`` par le moteur), étiquettes défaites, ``:latest`` rendu."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner(script={"docker": _app_docker()})
+
+    def explode(cmd, kw):
+        if cmd[:2] == ["docker", "compose"] and "build" in cmd:
+            raise OSError(28, "No space left on device")
+
+    runner.before_call = explode
+    tx = _app_tx(fx, runner)
+    with pytest.raises(OSError):
+        txmod.prepare_app(tx)
+    tags = [c for c in _docker_cmds(runner) if c[1] == "tag"]
+    assert tags[2:] == [
+        ["docker", "tag", "monapp-api:rollback-4.10.0", "monapp-api:latest"],
+        ["docker", "tag", "monapp-frontend:rollback-4.10.0", "monapp-frontend:latest"]]
+    assert [c for c in _docker_cmds(runner) if c[1] == "rmi"] == [
+        ["docker", "rmi", "monapp-api:rollback-4.10.0"],
+        ["docker", "rmi", "monapp-frontend:rollback-4.10.0"]]
+    assert not tx.work_dir.exists()
+
+
+def test_app_failure_at_restore_point_undoes_the_prepare_tags(tmp_path):
+    """Job approuvé dont le point de restauration échoue avant la bascule :
+    ``failed``, rien de vivant n'a bougé, démon comme avant le job."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    _docker_failing_all(runner, lambda cmd: "pg_dump" in cmd)
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "dump"
+    assert not [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert [c for c, _kw in runner.calls if c[1] == "tag"] == [
+        ["docker", "tag", "monapp-api:rollback-4.10.0", "monapp-api:latest"],
+        ["docker", "tag", "monapp-frontend:rollback-4.10.0", "monapp-frontend:latest"]]
+    assert [c for c, _kw in runner.calls if c[1] == "rmi"] == [
+        ["docker", "rmi", "monapp-api:rollback-4.10.0"],
+        ["docker", "rmi", "monapp-frontend:rollback-4.10.0"]]
+
+
+
+def _fake_clock(txmod, monkeypatch, tx):
+    """Horloge fictive pour l'attente de postgres : ``tx.sleep`` avance le
+    temps sans attendre. La porte de santé de la nouvelle version échoue
+    vite (budget court) sans mêler ses veilles à celles de l'attente.
+    Retourne la liste des veilles de l'ATTENTE de la base."""
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(txmod, "time", types.SimpleNamespace(monotonic=lambda: clock.now))
+    gate_sleeps, waits = [], []
+
+    def sleep(seconds):
+        (waits if seconds != proc._PROBE_INTERVAL else gate_sleeps).append(seconds)
+        clock.now += seconds
+
+    tx.sleep = sleep
+    tx.budgets = dataclasses.replace(tx.budgets, health=0.05)
+    return waits
+
+def _postgres_starting(runner, failures):
+    """Les ``failures`` premières commandes ``psql`` vers la base échouent comme
+    pendant le démarrage de postgres (code 2 : connexion refusée)."""
+    base = runner.script["docker"]
+    left = {"n": failures}
+
+    def docker(cmd, kw):
+        if cmd[:2] == ["docker", "exec"] and "psql" in cmd and left["n"] > 0:
+            left["n"] -= 1
+            return proc.CmdResult(returncode=2)
+        return base(cmd, kw)
+
+    runner.script["docker"] = docker
+    return left
+
+
+def test_app_rollback_waits_for_postgres_to_accept_connections(tmp_path, monkeypatch):
+    """Retour arrière d'app : le projet est arrêté puis la base relancée —
+    postgres n'accepte pas les connexions tout de suite. Sous charge (recette
+    VM du 08/12, deux VM à la fois), ``psql`` rendait 2 sur la toute première
+    requête : « terminaison des connexions impossible » → ``rollback_failed``,
+    l'app restait ARRÊTÉE. Le moteur attend désormais que la base réponde."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)       # la nouvelle jamais saine, l'ancienne saine à son retour
+    left = _postgres_starting(runner, 2)
+    sleeps = _fake_clock(txmod, monkeypatch, tx)
+    assert txmod.execute_app(tx) == 3
+    assert tx.job["state"] == "rolled_back" and left["n"] == 0
+    probes = [c for c, _kw in runner.calls if "SELECT 1" in c]
+    assert len(probes) == 3 and all(c[:3] == ["docker", "exec", "monapp-postgres"] for c in probes)
+    assert len(sleeps) == 2 and all(0 < s <= 1.0 for s in sleeps)   # on réinterroge, on ne boucle pas à vide
+
+
+def test_app_rollback_fails_clearly_when_postgres_never_answers(tmp_path, monkeypatch):
+    """La base ne répond jamais : le retour arrière attend son budget, puis
+    ``rollback_failed`` avec un verdict qui nomme la cause — le point de
+    restauration est conservé, jamais un « retour arrière réussi »."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)
+    _postgres_starting(runner, 10 ** 6)
+    monkeypatch.setattr(txmod, "_PG_READY_TIMEOUT", 4.0)
+    sleeps = _fake_clock(txmod, monkeypatch, tx)
+    assert txmod.execute_app(tx) == 1
+    assert tx.job["state"] == "rollback_failed"
+    assert "n'accepte pas de connexions" in tx.job["verdict"]["detail"]
+    assert len([c for c, _kw in runner.calls if "SELECT 1" in c]) == 5
+    assert sum(sleeps) <= 4.0 and len(sleeps) == 4
+    assert (tx.job_dir / "restore").exists()

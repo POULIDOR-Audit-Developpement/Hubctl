@@ -31,6 +31,7 @@ import json
 import os
 import re
 import threading
+import types
 import time
 import urllib.error
 import urllib.request
@@ -596,3 +597,57 @@ def test_start_repair_refused_while_a_runner_is_alive(server, port):
     code, payload = _request(port, "POST", "/repair/run")
     assert code == 409
     assert payload["job"]["id"] == job["id"]
+
+
+# ── Job annulé ou expiré : les étiquettes de sa préparation sont défaites ─────
+# Depuis que les étiquettes de retour arrière sont posées AVANT le build, un
+# job en attente laisse :latest sur un build NON APPROUVÉ. L'annuler (clic,
+# remplacement par une nouvelle demande, expiration) doit rendre le démon
+# dans son état d'avant le job.
+
+
+def _record_undone(monkeypatch):
+    undone = []
+    monkeypatch.setattr(serve.engine_tx, "undo_rollback_tags",
+                        lambda root, job_id, **kw: undone.append(job_id) or [])
+    return undone
+
+
+def test_new_job_undoes_the_prepare_tags_of_the_waiting_job_it_replaces(server, monkeypatch):
+    undone = _record_undone(monkeypatch)
+    stale = jrn.create_job(server.journal_root, kind="hub", subject="hub", request={})
+    jrn.set_state(server.journal_root, stale["id"], "awaiting_approval")
+    code, _payload = serve.create_job(server.journal_root, kind="hub", subject="hub")
+    assert code == 202
+    assert undone == [stale["id"]]
+    assert jrn.read_job(server.journal_root, stale["id"])["state"] == "cancelled"
+
+
+def test_expired_waiting_job_gets_its_prepare_tags_undone(server, monkeypatch):
+    undone = _record_undone(monkeypatch)
+    job = jrn.create_job(server.journal_root, kind="hub", subject="hub", request={})
+    jrn.set_state(server.journal_root, job["id"], "blocked_host_step")
+    _backdate(server.journal_root, job["id"], hours=25.0)
+    assert serve.recover_jobs(server.journal_root) == [job["id"]]
+    assert undone == [job["id"]]
+    assert jrn.read_job(server.journal_root, job["id"])["state"] == "cancelled"
+
+
+def test_cancel_action_undoes_the_prepare_tags(server, port, monkeypatch):
+    undone = _record_undone(monkeypatch)
+    job = jrn.create_job(server.journal_root, kind="hub", subject="hub", request={})
+    jrn.set_state(server.journal_root, job["id"], "awaiting_approval")
+    code, _payload = _request(port, "POST", f"/jobs/{job['id']}/cancel", body={})
+    assert code == 200 and undone == [job["id"]]
+
+
+def test_cancel_of_a_job_that_reached_its_restore_point_touches_no_tag(server, monkeypatch):
+    """Un faux pas d'annulation ne doit jamais rendre :latest à l'ancienne
+    image pendant que la nouvelle tourne."""
+    job = jrn.create_job(server.journal_root, kind="hub", subject="hub", request={})
+    jrn.set_state(server.journal_root, job["id"], "running", switch_started=True)
+    calls = []
+    monkeypatch.setattr(serve.engine_tx, "engine_proc",
+                        types.SimpleNamespace(run=lambda cmd, **kw: calls.append(list(cmd))))
+    serve._undo_prepare_tags(server.journal_root, job["id"])
+    assert calls == []

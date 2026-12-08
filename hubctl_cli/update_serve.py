@@ -676,6 +676,7 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
         if (str(stale.get("subject") or "") == subject
                 and str(stale.get("state") or "") in _STALE_WAITING_STATES):
             stale_id = str(stale.get("id") or "")
+            _undo_prepare_tags(root, stale_id)
             engine_journal.set_state(root, stale_id, "cancelled",
                                      error="remplacé par une nouvelle demande")
             shutil.rmtree(work_root / stale_id, ignore_errors=True)
@@ -799,11 +800,26 @@ def recover_jobs(journal_root: Path) -> list[str]:
             if updated is None:
                 continue
             if (now - updated).total_seconds() > _JOB_EXPIRE_AFTER:
+                _undo_prepare_tags(root, job_id)
                 engine_journal.set_state(root, job_id, "cancelled",
                                          error="expiré après 24 h d'attente")
                 shutil.rmtree(work_root / job_id, ignore_errors=True)
                 handled.append(job_id)
     return handled
+
+
+def _undo_prepare_tags(journal_root: Path, job_id: str) -> None:
+    """Job annulé ou expiré SANS avoir été appliqué : sa préparation a pu
+    poser des étiquettes de retour arrière — et ``:latest`` désigner un build
+    non approuvé. Le démon les défait (au mieux : jamais une annulation en
+    échec pour une étiquette). Un job qui a atteint son point de restauration
+    n'est pas touché (:func:`engine_tx.undo_rollback_tags`)."""
+    try:
+        pat = engine_git.load_source_config(Path(journal_root).parent).pat
+        engine_tx.undo_rollback_tags(Path(journal_root), job_id,
+                                     secrets=(pat,) if pat else ())
+    except Exception:
+        pass
 
 
 def _next_runnable_job(journal_root: Path) -> dict | None:
@@ -1302,6 +1318,7 @@ class UpdateHandler(BaseHTTPRequestHandler):
             # jamais l'arrêt d'un exécutant vivant : le job seul décide
             if str(job.get("state")) in ("running", "rolling_back"):
                 return self._send_json(409, {"detail": "job en cours : annulation impossible"})
+            _undo_prepare_tags(journal, job_id)
             updated = engine_journal.set_state(journal, job_id, "cancelled",
                                                error="annulé")
             shutil.rmtree(self.server.work_root / job_id, ignore_errors=True)
