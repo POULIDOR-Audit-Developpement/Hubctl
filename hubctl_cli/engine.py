@@ -94,6 +94,15 @@ def run_job(job_id: str, *, state_root: Path | None = None) -> int:
     Retour : 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon ; le
     passage de témoin est tenté après l'état terminal.
     """
+    # Le démon tourne avec UMask=0077 (unité systemd durcie). Le JOB, lui,
+    # crée des fichiers du parc et des images : clones et worktrees de
+    # l'espace de travail — dont les images sont construites — et, à
+    # l'installation, l'arbre de l'app déplacé dans APPS/. Nés sous 0077,
+    # ils arrivaient en 0600 : l'api d'une app y tourne en utilisateur non
+    # root et ne pouvait pas lire son propre code (recette VM du 08/12).
+    # Umask d'un déploiement fait à la main ; ce qui doit rester privé —
+    # le ``.env``, le dump, sa sauvegarde — l'est par un chmod explicite.
+    os.umask(0o022)
     base = (Path(state_root) if state_root is not None
             else engine_journal.state_root())
     journal = engine_journal.journal_root(base)

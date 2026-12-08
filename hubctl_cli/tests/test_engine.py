@@ -30,6 +30,7 @@ docker — ``run_job`` lit le parc et les exécuteurs sur les modules à chaque
 appel, et les tests les remplacent pour la durée du test (``_engine_seams``).
 """
 import ast
+import os
 import shutil
 from pathlib import Path
 
@@ -209,6 +210,33 @@ def test_run_job_dispatches_app_update(tmp_path, monkeypatch):
         ["docker", "compose", "-p", "monapp", "images", "--format", "{{json .}}"],
         ["docker", "compose", "-p", "monapp", "stop"],
         ["docker", "compose", "-p", "monapp", "up", "-d"]]
+
+
+def test_run_job_sets_the_deployment_umask(tmp_path, monkeypatch):
+    """Le démon tourne avec ``UMask=0077`` (unité systemd durcie). Sans
+    correction, tout ce que le JOB crée — clones et worktrees de l'espace de
+    travail, donc les images construites et, à l'installation, l'arbre de
+    l'app déplacé dans le parc — naît en ``0600`` : l'api d'une app y tourne
+    en utilisateur non root et ne peut pas lire son propre code (recette VM
+    du 08/12 : ``PermissionError: /app/main.py``, boucle de redémarrage).
+    Le job pose le umask d'un déploiement fait à la main ; ce qui doit rester
+    privé l'est par un ``chmod`` explicite — le ``.env`` vivant reste en
+    ``0600``."""
+    previous = os.umask(0o077)                   # le contexte du démon
+    try:
+        fx = helpers.make_app_parc(tmp_path)
+        helpers.publish_app_release(fx, "4.11.0")
+        _engine_seams(monkeypatch, fx, "4.11.0")
+        assert os.stat(fx.app_dir / "VERSION").st_mode & 0o777 == 0o600   # né sous 077
+        job = jrn.create_job(fx.journal_root, kind="app", subject="monapp",
+                             request={"mode": "update", "identity": helpers.identity_request_of(fx),
+                                      "auto_approve": True})
+        assert engine.run_job(job["id"], state_root=fx.state_root) == 0
+        assert os.stat(fx.app_dir / "VERSION").st_mode & 0o777 == 0o644   # né sous le umask du job
+        assert os.stat(fx.app_dir / ".env").st_mode & 0o777 == 0o600      # privé, par chmod explicite
+        assert os.umask(0o022) == 0o022                                    # le job a posé 022
+    finally:
+        os.umask(previous)
 
 
 def test_run_job_app_without_identity_fails_cleanly(tmp_path):
