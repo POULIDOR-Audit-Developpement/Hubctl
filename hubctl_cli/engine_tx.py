@@ -2503,6 +2503,26 @@ def rollback_app(tx: AppTx, *, cause: str) -> None:
     shutil.rmtree(tx.work_dir, ignore_errors=True)
 
 
+FAILED_APP_LOG = "app_failed"
+
+
+def _capture_failed_app_logs(tx: AppTx, project: str, *,
+                             secrets: tuple[str, ...] = ()) -> None:
+    """Journal de l'app en échec, capturé AVANT son arrêt : une fois les
+    conteneurs arrêtés — retirés à l'installation — plus rien ne dit
+    pourquoi la porte de santé n'est pas passée (recette VM du 08/12 : api
+    en boucle de redémarrage sur un ``PermissionError``, invisible du journal
+    du job). Le verdict doit être expliqué (spéc §7-6 : étape en échec,
+    extrait de log, remède). Au mieux : rien ici ne retarde ni ne masque le
+    retour arrière — sort dans ``logs/app_failed.log``."""
+    try:
+        tx.run(["docker", "compose", "-p", project, "logs", "--no-color",
+                "--tail", "200"], cwd=tx.app_dir,
+               log_path=tx.log(FAILED_APP_LOG), timeout=60.0, secrets=secrets)
+    except Exception:
+        pass
+
+
 def _rollback_app_mechanics(tx: AppTx, manifest: dict) -> None:
     """La mécanique du retour arrière d'app ; toute ``TxError`` levée ici
     conduit à ``rollback_failed`` (point de restauration conservé). Chaque
@@ -2525,6 +2545,8 @@ def _rollback_app_mechanics(tx: AppTx, manifest: dict) -> None:
         raise TxError("rollback", f"dump absent du point de restauration : {dump}")
     if not env_bak.is_file():
         raise TxError("rollback", "env.bak absent du point de restauration")
+    # d'abord le journal de l'app en échec : l'arrêt l'emporterait
+    _capture_failed_app_logs(tx, project, secrets=secrets)
     # arrêt de tout le projet : plus aucune connexion de la nouvelle version
     result = tx.run(["docker", "compose", "-p", project, "stop"],
                     cwd=tx.app_dir, log_path=log, timeout=tx.budgets.up,
@@ -3072,7 +3094,11 @@ def _install_undo(tx: AppTx, *, cause: str) -> None:
     _save(tx, "rolling_back", step="install_undo")
     secrets = _pat_secrets(tx)
     notes: list[str] = []
+    captured = False
     if tx.app_dir.exists() or tx.app_dir.is_symlink():
+        # d'abord le journal de l'app : ``down`` retire ses conteneurs
+        _capture_failed_app_logs(tx, tx.project, secrets=secrets)
+        captured = True
         result = tx.run(["docker", "compose", "-p", tx.project, "down"],
                         cwd=tx.app_dir, log_path=tx.log("down"),
                         timeout=tx.budgets.up, secrets=secrets)
@@ -3094,6 +3120,9 @@ def _install_undo(tx: AppTx, *, cause: str) -> None:
                 "l'installation")
     detail = cause + (" — " + " ; ".join(notes) if notes else "")
     remedy = INSTALL_REMEDY
+    if captured:
+        remedy += (f" ; journal de l'app en échec : logs/{FAILED_APP_LOG}.log "
+                   "dans le dossier du job")
     if notes:
         remedy += " ; d'abord, à la main : " + " ; ".join(notes)
     _save(tx, "failed",

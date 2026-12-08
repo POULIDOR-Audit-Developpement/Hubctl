@@ -175,6 +175,24 @@ def test_install_health_failure_removes_created_app(tmp_path):
     assert not (fx.parc / "APPS" / "monapp").exists()
 
 
+def test_install_undo_captures_the_app_logs_before_down(tmp_path):
+    """Même règle qu'au retour arrière : le journal de l'app en échec est
+    capturé AVANT ``down`` — les conteneurs retirés emportent leur journal —
+    et le remède du verdict le cite."""
+    fx = helpers.make_app_parc(tmp_path)
+    _remove_live_app(fx)
+    runner, tx = _install_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy
+    assert txmod.execute_app(tx) == 1
+    up = next(i for i, (c, _kw) in enumerate(runner.calls)
+              if c[:2] == ["docker", "compose"] and "up" in c)
+    first_cmd, first_kw = runner.calls[up + 1]
+    assert first_cmd[:2] == ["docker", "compose"] and "logs" in first_cmd
+    assert first_kw["log_path"].name == "app_failed.log"
+    assert "down" in " ".join(runner.calls[up + 2][0])
+    assert "app_failed.log" in (tx.job["verdict"]["remedy"] or "")
+
+
 def _forbid_rollback_app(monkeypatch) -> list:
     """Interdit à ``rollback_app`` d'être appelée (un job d'installation n'a
     aucun état antérieur) ; retourne la liste des appels tentés."""
@@ -812,8 +830,9 @@ def test_install_up_failure_undoes_created_app(tmp_path, monkeypatch):
         None, "4.11.0")
     assert [c for c, _kw in _compose_calls(runner)] == [
         ["docker", "compose", "-p", "monapp", "up", "-d"],
+        ["docker", "compose", "-p", "monapp", "logs", "--no-color", "--tail", "200"],
         ["docker", "compose", "-p", "monapp", "down"]]
-    down_kw = _compose_calls(runner)[1][1]
+    down_kw = _compose_calls(runner)[2][1]
     assert down_kw["timeout"] == proc.Budgets().up
     assert seen == {"down_from_created_folder": True}
     assert not [c for c, _kw in runner.calls
@@ -911,6 +930,7 @@ def test_install_recovery_after_boundary_undoes_install(tmp_path, monkeypatch):
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "install"
     assert tx.job["verdict"]["detail"] == cause
     assert [c for c, _kw in _compose_calls(resumed)] == [
+        ["docker", "compose", "-p", "monapp", "logs", "--no-color", "--tail", "200"],
         ["docker", "compose", "-p", "monapp", "down"]]
     assert not tx.app_dir.exists() and not tx.work_dir.exists()
     assert _no_worktree_left(tx, fx.socle_dir)

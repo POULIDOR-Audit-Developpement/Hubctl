@@ -2210,6 +2210,47 @@ def test_app_health_timeout_rolls_back_with_db_restore(tmp_path):
     assert tx.job["state"] == "rolled_back" and helpers.app_head(fx) != tx.job["plan"]["target_sha"]
 
 
+def test_rollback_captures_the_failed_app_logs_before_stopping(tmp_path):
+    """Le verdict doit être expliqué (spéc §7-6 : étape en échec, extrait de
+    log, remède). Une fois l'app en échec arrêtée, plus rien ne dit pourquoi
+    la porte de santé n'est pas passée (recette VM du 08/12 : api en boucle
+    de redémarrage sur un ``PermissionError``, invisible du journal du job).
+    Son journal est capturé AVANT l'arrêt du projet ; un échec de capture ne
+    retarde ni ne masque le retour arrière."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)   # la nouvelle jamais saine, l'ancienne saine à son retour
+    assert txmod.execute_app(tx) == 3
+    after = _calls_after_switch_up(runner)
+    first_cmd, first_kw = after[0]
+    assert first_cmd[:2] == ["docker", "compose"] and "logs" in first_cmd
+    assert first_cmd[first_cmd.index("-p") + 1] == "monapp"
+    assert first_kw["cwd"] == fx.app_dir and first_kw["log_path"].name == "app_failed.log"
+    assert "stop" in " ".join(after[1][0])           # puis l'arrêt du projet
+    assert tx.job["state"] == "rolled_back"
+
+
+def test_rollback_survives_a_failing_log_capture(tmp_path):
+    """La capture est au mieux : un exécuteur qui lève n'empêche pas le
+    retour arrière d'aller au bout."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)
+    real_call = runner.__call__
+
+    def call(cmd, **kw):
+        if "logs" in cmd:
+            raise OSError("docker injoignable pour les journaux")
+        return real_call(cmd, **kw)
+
+    runner.call = call
+    monkey = dataclasses.replace(tx, run=call)
+    assert txmod.execute_app(monkey) == 3
+    assert tx.job["state"] == "rolled_back"
+
+
 def _calls_after_switch_up(runner) -> list:
     """Commandes enregistrées APRÈS le ``up -d`` de la bascule : celles du
     retour arrière (et de la fin de job)."""
@@ -2259,6 +2300,7 @@ def test_app_rollback_restores_db_env_repo_and_images(tmp_path):
     tail = _calls_after_switch_up(runner)
     docker = [(c, kw) for c, kw in tail if c[0] == "docker"]
     assert [c for c, _kw in docker] == [
+        ["docker", "compose", "-p", "monapp", "logs", "--no-color", "--tail", "200"],
         ["docker", "compose", "-p", "monapp", "stop"],
         ["docker", "compose", "-p", "monapp", "up", "-d", "postgres"],
         ["docker", "ps",
@@ -2280,10 +2322,13 @@ def test_app_rollback_restores_db_env_repo_and_images(tmp_path):
         ["docker", "compose", "-p", "monapp", "up", "-d"],
         ["docker", "rmi", "monapp-api:rollback-4.10.0"],
         ["docker", "rmi", "monapp-frontend:rollback-4.10.0"]]
-    replay_kw = docker[6][1]
+    replay_kw = next(kw for c, kw in docker if "ON_ERROR_STOP=1" in c)
     assert replay_kw["stdin_path"] == tx.job_dir / "restore" / "app_db.sql"
     assert replay_kw["timeout"] == proc.Budgets().dump           # budget dump
-    compose = [kw for c, kw in docker if c[:2] == ["docker", "compose"]]
+    logs_kw = docker[0][1]                 # journal de l'app en échec, borné à 60 s
+    assert logs_kw["cwd"] == fx.app_dir and logs_kw["timeout"] == 60.0
+    compose = [kw for c, kw in docker
+               if c[:2] == ["docker", "compose"] and "logs" not in c]
     assert all(kw["cwd"] == fx.app_dir and kw["timeout"] == proc.Budgets().up for kw in compose)
     assert [c for c, _kw in tail if c[0] == "git" and "worktree" not in c] == [
         ["git", "checkout", "main"],
@@ -2484,8 +2529,10 @@ def test_app_image_missing_fails_clean_or_rolls_back(tmp_path, vanished, code, s
         assert not (tx.job_dir / "restore").exists()
     else:
         # la bascule s'est arrêtée avant son stop : les seules commandes
-        # compose sont celles du retour arrière
+        # compose sont celles du retour arrière (journal de l'app en échec
+        # d'abord, puis l'arrêt)
         assert [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]] == [
+            ["docker", "compose", "-p", "monapp", "logs", "--no-color", "--tail", "200"],
             ["docker", "compose", "-p", "monapp", "stop"],
             ["docker", "compose", "-p", "monapp", "up", "-d", "postgres"],
             ["docker", "compose", "-p", "monapp", "up", "-d"]]
