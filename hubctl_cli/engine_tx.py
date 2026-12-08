@@ -2749,19 +2749,28 @@ def _existing_app_dir_error(tx: AppTx) -> TxError:
                "hubctl app install")
 
 
-def _install_pin(tx: AppTx, work_app: Path) -> str | None:
-    """Pin de socle d'une installation : ``APP_SOCLE_VERSION`` du
-    ``.env.example`` cloné quand il est renseigné ; sinon la version du socle
-    du parc — l'alignement que ``sync-env`` aurait appliqué ; ``None`` sans
-    aucun des deux (la tête du socle vivant sera prise)."""
-    pin = engine_env.parse_env(
-        _read_or_empty(work_app / ".env.example")).get(_SOCLE_PIN_KEY, "").strip()
-    if pin:
-        return pin
+def _parc_socle_version(tx: AppTx) -> str | None:
+    """Version du socle CONSTRUIT DU PARC (``VERSION`` du checkout vivant
+    ``HUBsocle``) ; ``None`` si le parc n'en a pas de lisible."""
     try:
-        return socle.socle_version(tx.socle_dir) or None
+        version = socle.socle_version(tx.socle_dir)
     except OSError:
         return None
+    return (version or "").strip() or None
+
+
+def _install_pin(tx: AppTx, work_app: Path) -> str | None:
+    """Pin de socle d'une installation : la version du socle construit du
+    parc — l'alignement que ``make sync-env`` appliquait
+    (``sync_socle_version.py`` : « aligne APP_SOCLE_VERSION sur le socle
+    construit localement »). La valeur de l'``.env.example`` cloné n'est
+    qu'un REPLI, quand le parc n'a pas de socle lisible : c'est un gabarit,
+    souvent périmé — le suivre installerait l'app sur un socle que le parc
+    n'a pas construit. ``None`` sans aucun des deux (la tête du socle vivant
+    sera prise)."""
+    example = engine_env.parse_env(
+        _read_or_empty(work_app / ".env.example")).get(_SOCLE_PIN_KEY, "").strip()
+    return _parc_socle_version(tx) or example or None
 
 
 def _render_install_env(tx: AppTx, work_app: Path, *, to_version: str | None,
@@ -2771,12 +2780,14 @@ def _render_install_env(tx: AppTx, work_app: Path, *, to_version: str | None,
     cloné, les valeurs de la requête et le compose ; puis les alignements que
     ``make sync-env`` aurait écrits et que la bascule ne rejouera jamais —
     ``APP_VERSION`` = ``VERSION`` de la source (la version cuite au build,
-    celle que la porte de santé attend), le pin de socle du parc quand
-    l'exemple n'en donne pas, et le slug de l'identité (le défaut de
-    l'exemple est un gabarit). Retourne
+    celle que la porte de santé attend), le pin de socle — celui du parc
+    construit, :func:`_install_pin` — dès que l'app déclare la clé, et le
+    slug de l'identité (le défaut de l'exemple est un gabarit). Retourne
     ``{"added", "removed", "missing_required"}`` pour le plan : toutes les
     clés naissent avec l'installation, aucune n'est retirée."""
     values = dict((tx.job.get("request") or {}).get("values") or {})
+    compose_texts = _compose_texts(work_app)
+    required = engine_env.required_vars(*compose_texts)
     text = engine_env.render_app_env(
         _read_or_empty(work_app / ".env.example"), values,
         _read_or_empty(work_app / _APP_COMPOSE))
@@ -2784,7 +2795,10 @@ def _render_install_env(tx: AppTx, work_app: Path, *, to_version: str | None,
     align = {}
     if to_version:
         align[_APP_VERSION_KEY] = to_version
-    if pin and not final.get(_SOCLE_PIN_KEY, "").strip():
+    if pin and (_SOCLE_PIN_KEY in final or _SOCLE_PIN_KEY in required):
+        # le pin fait loi sur la valeur de l'exemple (un gabarit, souvent
+        # périmé) dès que l'app déclare la clé — par l'exemple ou parce que
+        # son compose l'exige ; jamais de clé inventée sinon.
         align[_SOCLE_PIN_KEY] = pin
     slug = str(tx.identity.get("app_slug") or "").strip()
     if slug:
@@ -2795,7 +2809,6 @@ def _render_install_env(tx: AppTx, work_app: Path, *, to_version: str | None,
         align[engine_identity.APP_SLUG_KEY] = slug
     text = engine_env.apply_values(text, align)
     final = engine_env.parse_env(text)
-    required = engine_env.required_vars(*_compose_texts(work_app))
     env_path = work_app / ".env"
     env_path.write_text(text, encoding="utf-8")
     os.chmod(env_path, 0o600)
@@ -2879,7 +2892,12 @@ def prepare_app_install(tx: AppTx) -> dict | None:
         pin = _install_pin(tx, work_app)
 
         _save(tx, "preparing", step="socle")
-        socle_sha = _app_socle_sha(tx, run, pin, pat)
+        if pin and pin == _parc_socle_version(tx):
+            # le socle construit du parc EST le checkout vivant : sa tête, sans
+            # fetch réseau (ruling T15 — l'alignement de ``make sync-env``)
+            socle_sha = _app_socle_sha(tx, run, None, pat)
+        else:
+            socle_sha = _app_socle_sha(tx, run, pin, pat)
         work_socle = tx.work_dir / _SOCLE_DIRNAME
         # posé à partir d'ici : un échec ensuite le retirera du checkout vivant
         worktree_items = [(tx.socle_dir, socle_sha, work_socle)]

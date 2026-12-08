@@ -316,7 +316,11 @@ def test_install_prepare_clones_into_workspace_and_builds(tmp_path):
     assert values["FRONTEND_HTTPS_PORT"] == "4202"
     assert values["HTTPS_ENABLED"] == "true"
     assert values["APP_VERSION"] == "4.11.0"             # = VERSION : cuite au build
-    assert values["APP_SOCLE_VERSION"] == "2.46.0"       # pin du parc, faute de pin à l'exemple
+    # l'app ne déclare pas APP_SOCLE_VERSION (ni exemple, ni compose) : rien
+    # d'inventé dans le .env — le pin du plan et le socle du work space sont
+    # bien ceux du parc (ruling T15 : alignement de ``make sync-env``)
+    assert "APP_SOCLE_VERSION" not in values
+    assert plan["socle"] == {"pin": "2.46.0", "resolved": True}
     assert len(values["POSTGRES_PASSWORD"]) == 32 and values["POSTGRES_PASSWORD"] != "change"
     assert len(values["SECRETS_ENCRYPTION_KEY"]) == 44
     assert values["NEW_KEY"] == ""                       # clé de l'exemple, valeur de l'exemple
@@ -497,13 +501,42 @@ def _example_with_pin(pin: str) -> str:
     return f"API_PORT=\nPOSTGRES_PASSWORD=change\nAPP_SOCLE_VERSION={pin}\n"
 
 
-def test_install_prepare_honours_pin_of_the_example(tmp_path):
-    """L'exemple cloné épingle une version de socle : c'est ELLE — plus
-    ancienne que le socle vivant — que le work space checkout, que portent
-    les images garanties et que garde le ``.env`` ; le pin se résout dans
-    l'historique fetché de la source du socle, le socle vivant reste intact."""
+def test_install_pin_is_the_parc_socle_version_even_if_the_example_is_stale(tmp_path):
+    """Le pin d'une installation est le socle CONSTRUIT DU PARC —
+    l'alignement que ``make sync-env`` appliquait (``sync_socle_version.py`` :
+    « aligne APP_SOCLE_VERSION sur le socle construit localement »). La
+    valeur de l'exemple cloné est un gabarit, souvent périmé
+    (le template porte une version ancienne) : la suivre installerait l'app
+    sur un socle que le parc n'a pas construit — images à rebâtir, ou pull
+    Docker Hub refusé (offline-first). Le socle du parc EST le checkout
+    vivant : aucun fetch réseau."""
+    fx = helpers.make_app_parc(tmp_path)          # socle vivant du parc : 2.46.0
+    _remove_live_app(fx)
+    # 2.45.1 : un pin QUI EXISTE dans l'historique du socle, plus ancien que le parc
+    helpers.publish_app_release(fx, "4.11.0", env_example=_example_with_pin("2.45.1"))
+    runner = helpers.HybridRunner()
+    tx = _install_tx(fx, runner, values=INSTALL_VALUES)
+    plan = txmod.prepare_app_install(tx)
+    assert plan["socle"] == {"pin": "2.46.0", "resolved": True}
+    assert (tx.work_dir / "HUBsocle" / "VERSION").read_text().strip() == "2.46.0"
+    values = env.parse_env((tx.work_dir / "APPS" / "monapp" / ".env").read_text(
+        encoding="utf-8"))
+    assert values["APP_SOCLE_VERSION"] == "2.46.0"
+    assert _socle_image_inspects(runner) == ["poulidor/socle-api:2.46.0",
+                                             "poulidor/socle-web:2.46.0"]
+    assert not [c for c, kw in runner.calls           # le socle du parc : aucun fetch
+                if c[:2] == ["git", "fetch"] and kw.get("cwd") == fx.socle_dir]
+
+
+def test_install_pin_falls_back_to_the_example_without_parc_socle(tmp_path):
+    """Parc sans socle lisible (pas de ``VERSION`` dans le checkout vivant) :
+    repli sur le pin de l'exemple cloné — plus ancien que la tête du socle
+    vivant — que le work space checkout, que portent les images garanties et
+    que garde le ``.env`` ; le pin se résout dans l'historique fetché de la
+    source du socle, le socle vivant reste intact."""
     fx = helpers.make_app_parc(tmp_path)
     _remove_live_app(fx)
+    (fx.socle_dir / "VERSION").unlink()             # parc sans version de socle lisible
     helpers.publish_app_release(fx, "4.11.0", env_example=_example_with_pin("2.45.1"))
     runner = helpers.HybridRunner()
     tx = _install_tx(fx, runner, values=INSTALL_VALUES)
@@ -518,7 +551,7 @@ def test_install_prepare_honours_pin_of_the_example(tmp_path):
     fetches = [kw for c, kw in runner.calls
                if c[:2] == ["git", "fetch"] and kw.get("cwd") == fx.socle_dir]
     assert len(fetches) == 1                      # la source du socle, une fois
-    assert (fx.socle_dir / "VERSION").read_text().strip() == "2.46.0"
+    assert not (fx.socle_dir / "VERSION").exists()   # le vivant n'a pas été écrit
 
 
 def test_install_resolves_pin_on_fetched_socle_ref(tmp_path):
@@ -531,6 +564,7 @@ def test_install_resolves_pin_on_fetched_socle_ref(tmp_path):
     new_sha = _publish_socle_release(fx, "2.47.0")
     _git("checkout", "--detach", cwd=fx.socle_dir)
     _git("branch", "-D", "main", cwd=fx.socle_dir)       # plus de « main » local
+    (fx.socle_dir / "VERSION").unlink()                   # parc sans version lisible : pin de l'exemple
     helpers.publish_app_release(fx, "4.11.0", env_example=_example_with_pin("2.47.0"))
     runner = helpers.HybridRunner()
     tx = _install_tx(fx, runner, values=INSTALL_VALUES)
@@ -546,15 +580,17 @@ def test_install_resolves_pin_on_fetched_socle_ref(tmp_path):
                                              "poulidor/socle-web:2.47.0"]
     # le socle vivant reste détaché à son commit d'origine
     assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=fx.socle_dir) == "HEAD"
-    assert (fx.socle_dir / "VERSION").read_text().strip() == "2.46.0"
+    assert not (fx.socle_dir / "VERSION").exists()
 
 
 def test_install_pin_unresolvable_fails_socle(tmp_path):
-    """Le pin de l'exemple n'existe pas dans l'historique fetché de la source
-    du socle : ``failed`` raison ``socle``, remède ``./hubctl socle build``,
-    à l'étape socle — aucun worktree posé, rien de construit, rien en vivant."""
+    """En repli (parc sans socle lisible), le pin de l'exemple n'existe pas
+    dans l'historique fetché de la source du socle : ``failed`` raison
+    ``socle``, remède ``./hubctl socle build``, à l'étape socle — aucun
+    worktree posé, rien de construit, rien en vivant."""
     fx = helpers.make_app_parc(tmp_path)
     _remove_live_app(fx)
+    (fx.socle_dir / "VERSION").unlink()                   # parc sans version lisible : pin de l'exemple
     helpers.publish_app_release(fx, "4.11.0", env_example=_example_with_pin("0.0.0"))
     runner = helpers.HybridRunner()
     tx = _install_tx(fx, runner, values=INSTALL_VALUES)
