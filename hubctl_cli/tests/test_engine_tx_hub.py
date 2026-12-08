@@ -979,3 +979,20 @@ def test_hub_failure_before_switch_restores_the_live_tags(tmp_path):
                 f"hub_base-{service}:latest"] in docker
         assert ["docker", "rmi", f"hub_base-{service}:rollback-3.100.0"] in docker
     assert tx.job["state"] == "failed" and not (tx.job_dir / "restore").exists()
+
+
+def test_hub_rollback_replay_feeds_the_dump_to_psql(tmp_path):
+    """Le dump est rejoué par ``docker exec -i … psql`` : sans ``-i``,
+    ``docker exec`` ne transmet pas l'entrée standard, ``psql`` ne lit rien
+    et rend 0 — le moteur aurait annoncé un retour arrière réussi sur une
+    base VIDE, après ``DROP``/``CREATE`` (constaté sur la VM de recette du
+    08/12, jamais vu des tests unitaires : le docker factice n'exécute rien).
+    La garde est dans l'exécuteur factice lui-même : tout ``docker exec``
+    alimenté par ``stdin_path`` sans ``-i`` fait échouer le test."""
+    fx, runner, tx = _ready_to_approve(tmp_path)
+    tx.probe = _unhealthy_new_only(fx)   # la nouvelle jamais saine, l'ancienne saine à son retour
+    assert txmod.execute(tx) == 3
+    replays = [c for c, kw in runner.calls
+               if c[0] == "docker" and "ON_ERROR_STOP=1" in c]
+    assert replays == [["docker", "exec", "-i", "hub-db", "psql",
+                        "-U", "hubadmin", "-d", "hub_auth", "-v", "ON_ERROR_STOP=1"]]

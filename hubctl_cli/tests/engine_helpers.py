@@ -495,6 +495,15 @@ class HybridRunner:
     def __call__(self, cmd: list[str], **kw):
         recorded = (list(cmd), dict(kw))
         self.calls.append(recorded)
+        # Sémantique du vrai ``docker exec`` : sans ``-i``, l'entrée standard
+        # n'est PAS transmise au conteneur — un replay de dump (« psql … »
+        # avec ``stdin_path``) serait un no-op SILENCIEUX qui rend 0 (recette
+        # VM du 08/12 : base vide après un retour arrière « réussi »).
+        if (cmd[:2] == ["docker", "exec"] and kw.get("stdin_path")
+                and "-i" not in cmd[2:4]):
+            raise AssertionError(
+                "docker exec sans -i ignore stdin_path : le replay serait un "
+                "no-op silencieux — " + " ".join(map(str, cmd)))
         if self.before_call is not None:
             self.before_call(recorded[0], recorded[1])
         if cmd and cmd[0] == "git":

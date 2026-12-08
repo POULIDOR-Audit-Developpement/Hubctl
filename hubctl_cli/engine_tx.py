@@ -1892,8 +1892,11 @@ def _rollback_mechanics(tx: HubTx, manifest: dict) -> None:
     if result.returncode != 0:
         raise TxError("rollback", f"CREATE DATABASE impossible (code {result.returncode})")
     # replay du dump entier, code de retour vérifié
-    result = tx.run(["docker", "exec", container, "psql", "-U", user, "-d", name,
-                     "-v", "ON_ERROR_STOP=1"],
+    # ``-i`` OBLIGATOIRE : sans lui, ``docker exec`` ne transmet pas l'entrée
+    # standard, ``psql`` ne lit rien et rend 0 — un replay à vide SILENCIEUX
+    # après DROP/CREATE (recette VM du 08/12 : base vide, « rolled_back »).
+    result = tx.run(["docker", "exec", "-i", container, "psql", "-U", user,
+                     "-d", name, "-v", "ON_ERROR_STOP=1"],
                     log_path=log, stdin_path=tx.job_dir / "restore" / f"{name}.sql",
                     timeout=tx.budgets.dump, secrets=secrets)
     if result.returncode != 0 or result.timed_out:
@@ -2726,8 +2729,11 @@ def _rollback_app_mechanics(tx: AppTx, manifest: dict) -> None:
     if result.returncode != 0:
         raise TxError("rollback", f"CREATE DATABASE impossible (code {result.returncode})")
     # replay du dump entier, code de retour vérifié
-    result = tx.run(["docker", "exec", container, "psql", "-U", user, "-d", name,
-                     "-v", "ON_ERROR_STOP=1"],
+    # ``-i`` OBLIGATOIRE : sans lui, ``docker exec`` ne transmet pas l'entrée
+    # standard, ``psql`` ne lit rien et rend 0 — un replay à vide SILENCIEUX
+    # après DROP/CREATE (recette VM du 08/12 : base vide, « rolled_back »).
+    result = tx.run(["docker", "exec", "-i", container, "psql", "-U", user,
+                     "-d", name, "-v", "ON_ERROR_STOP=1"],
                     log_path=log, stdin_path=dump,
                     timeout=tx.budgets.dump, secrets=secrets)
     if result.returncode != 0 or result.timed_out:

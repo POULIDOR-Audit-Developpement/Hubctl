@@ -2458,8 +2458,8 @@ def test_app_rollback_restores_db_env_repo_and_images(tmp_path):
          "-d", "postgres", "-c", 'DROP DATABASE IF EXISTS "app_db"'],
         ["docker", "exec", "monapp-postgres", "psql", "-U", "app_user",
          "-d", "postgres", "-c", 'CREATE DATABASE "app_db" OWNER "app_user"'],
-        ["docker", "exec", "monapp-postgres", "psql", "-U", "app_user",
-         "-d", "app_db", "-v", "ON_ERROR_STOP=1"],
+        ["docker", "exec", "-i", "monapp-postgres", "psql", "-U", "app_user",
+         "-d", "app_db", "-v", "ON_ERROR_STOP=1"],   # -i : le dump arrive à psql
         ["docker", "tag", "monapp-api:rollback-4.10.0", "monapp-api:latest"],
         ["docker", "tag", "monapp-frontend:rollback-4.10.0", "monapp-frontend:latest"],
         ["docker", "compose", "-p", "monapp", "up", "-d"],
@@ -2811,3 +2811,19 @@ def test_app_rollback_old_version_unhealthy_reports_it(tmp_path):
     assert "procédure manuelle" in verdict["remedy"]
     assert (tx.job_dir / "restore").exists()          # conservé, pas purgé
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+
+
+def test_app_rollback_replay_feeds_the_dump_to_psql(tmp_path):
+    """Même garde que pour le Hub : le dump est rejoué par ``docker exec -i``
+    — sans ``-i``, ``psql`` ne reçoit rien, rend 0, et la base reste vide
+    après ``DROP``/``CREATE`` (recette VM du 08/12 : la table de contrôle
+    disparaissait au retour arrière)."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)
+    assert txmod.execute_app(tx) == 3
+    replays = [c for c, kw in runner.calls
+               if c[0] == "docker" and "ON_ERROR_STOP=1" in c]
+    assert replays == [["docker", "exec", "-i", "monapp-postgres", "psql",
+                        "-U", "app_user", "-d", "app_db", "-v", "ON_ERROR_STOP=1"]]
