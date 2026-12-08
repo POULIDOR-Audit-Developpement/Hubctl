@@ -1212,11 +1212,16 @@ def test_app_prepare_plan_shape_and_step_order(tmp_path):
     assert not [(c, kw) for c, kw in runner.calls
                 if c[0] == "docker" and kw.get("cwd")
                 and str(fx.app_dir) in str(kw["cwd"]) and str(tx.work_dir) not in str(kw["cwd"])]
-    # les tags qu'attendra le up -d sont vérifiés localement (outre le socle)
-    inspects = [c[3] for c, _kw in runner.calls
-                if c[:3] == ["docker", "image", "inspect"]
+    # AVANT le build : les images en service sont connues du démon (garde
+    # avant la première étiquette) ; APRÈS : les tags qu'attendra le up -d
+    # sont vérifiés localement (outre le socle)
+    docker = [c for c, _kw in runner.calls if c[0] == "docker"]
+    build = next(i for i, c in enumerate(docker) if "build" in c)
+    def inspects(cmds):
+        return [c[3] for c in cmds if c[:3] == ["docker", "image", "inspect"]
                 and not c[3].startswith("poulidor/socle-")]
-    assert inspects == ["monapp-api:latest", "monapp-frontend:latest"]
+    assert inspects(docker[:build]) == ["monapp-api:latest", "monapp-frontend:latest"]
+    assert inspects(docker[build:]) == ["monapp-api:latest", "monapp-frontend:latest"]
     # le vivant est intact : HEAD, VERSION, arbre suivi propre
     assert helpers.app_head(fx) == live_head
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
@@ -1366,8 +1371,8 @@ def test_app_prepare_expected_image_missing_ends_failed(tmp_path):
     helpers.publish_app_release(fx, "4.11.0")
 
     runner = helpers.HybridRunner(script={"docker": _app_docker()})   # l'app est en service
-    _docker_failing_all(runner, lambda cmd: cmd[1:3] == ["image", "inspect"]
-                        and cmd[3].endswith(":latest"))     # les tags attendus manquent
+    _docker_failing_after_build(runner, lambda cmd: cmd[1:3] == ["image", "inspect"]
+                                and cmd[3].endswith(":latest"))   # manquent APRÈS le build
     tx = _app_tx(fx, runner)
     assert txmod.prepare_app(tx) is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "image_missing"
@@ -1419,6 +1424,22 @@ def _docker_failing_all(runner, match, *, result=None):
 
     def docker(cmd, kw):
         if match(cmd):
+            return result if result is not None else proc.CmdResult(returncode=1)
+        return base(cmd, kw)
+
+    runner.script["docker"] = docker
+
+
+def _docker_failing_after_build(runner, match, *, result=None):
+    """Fait échouer les commandes docker vérifiant ``match`` seulement une
+    fois le build passé (les autres gardent le comportement programmé)."""
+    base = runner.script["docker"]
+    built = {"done": False}
+
+    def docker(cmd, kw):
+        if cmd[:2] == ["docker", "compose"] and "build" in cmd:
+            built["done"] = True
+        if built["done"] and match(cmd):
             return result if result is not None else proc.CmdResult(returncode=1)
         return base(cmd, kw)
 
@@ -2827,3 +2848,32 @@ def test_app_rollback_replay_feeds_the_dump_to_psql(tmp_path):
                if c[0] == "docker" and "ON_ERROR_STOP=1" in c]
     assert replays == [["docker", "exec", "-i", "monapp-postgres", "psql",
                         "-U", "app_user", "-d", "app_db", "-v", "ON_ERROR_STOP=1"]]
+
+
+def test_app_prepare_refuses_when_a_running_image_is_unknown_to_the_daemon(tmp_path):
+    """Même refus que pour le Hub : un conteneur lance une image que le
+    démon ne connaît plus (étiquette ``:latest`` reprise par un build
+    postérieur à son démarrage, sans recréation des conteneurs). Avant le
+    build, avant toute étiquette ; le service, la cause et la réparation."""
+    stdout = _images_stdout(
+        api={"ID": "sha256:abc123"},
+        frontend={"ID": "sha256:def456", "Repository": "monapp-frontend",
+                  "Tag": "latest"},
+        postgres={"ID": "sha256:3333", "Repository": "postgres", "Tag": "15-alpine"})
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = helpers.HybridRunner(script={"docker": _app_docker(images=stdout)})
+    _docker_failing_all(runner, lambda cmd: cmd[1:3] == ["image", "inspect"]
+                        and cmd[3] == "sha256:abc123")           # No such image
+    tx = _app_tx(fx, runner)
+    assert txmod.prepare_app(tx) is None
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "restore_point"
+    detail, remedy = tx.job["verdict"]["detail"], tx.job["verdict"]["remedy"]
+    assert "« api »" in detail and "« frontend »" not in detail
+    assert "le démon ne connaît plus" in detail
+    assert "docker compose -p monapp up -d" in remedy and str(fx.app_dir) in remedy
+    docker = _docker_cmds(runner)
+    assert not [c for c in docker if c[1] == "tag"]
+    assert not [c for c in docker if "build" in c]
+    assert not tx.work_dir.exists()
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"

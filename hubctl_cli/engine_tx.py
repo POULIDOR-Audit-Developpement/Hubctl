@@ -681,10 +681,59 @@ def _build(tx: HubTx | AppTx, target_dir: Path, *,
                       remedy="voir logs/build.log dans le dossier du job")
 
 
+def _unknown_images(tx: BaseTx, sources: dict[str, str], *,
+                     secrets: tuple[str, ...] = ()) -> list[tuple[str, str]]:
+    """``[(service, référence)]`` des images sources que le démon ne connaît
+    pas (``docker image inspect`` en échec) — lecture seule."""
+    unknown: list[tuple[str, str]] = []
+    for service, source in sources.items():
+        result = tx.run(["docker", "image", "inspect", source],
+                        log_path=tx.log("restore_images"),
+                        timeout=_IMAGE_INSPECT_TIMEOUT, secrets=secrets)
+        if result.returncode != 0:
+            unknown.append((service, source))
+    return unknown
+
+
+def _unknown_image_text(project: str, unknown: list[tuple[str, str]],
+                        workdir: Path | None) -> tuple[str, str]:
+    """(détail, remède) du refus « image source inconnue du démon » — une
+    image désignée par son identifiant a perdu son étiquette au profit d'un
+    build postérieur ; une image désignée par son nom n'existe pas."""
+    where = f"cd {workdir} && " if workdir is not None else ""
+    by_id = [(service, ref) for service, ref in unknown if ref.startswith("sha256:")]
+    by_name = [(service, ref) for service, ref in unknown if not ref.startswith("sha256:")]
+    parts: list[str] = []
+    if by_id:
+        parts.append(
+            "le conteneur de " + ", ".join(f"« {service} »" for service, _ref in by_id)
+            + " lance une image que le démon ne connaît plus ("
+            + ", ".join(ref[:19] + "…" for _service, ref in by_id)
+            + ") : son étiquette a été reprise par un build postérieur à son "
+              "démarrage, sans que les conteneurs soient recréés (build à la "
+              "main, ou plan à sec d'une version antérieure du moteur)")
+    if by_name:
+        parts.append(
+            "aucun conteneur en service pour "
+            + ", ".join(f"« {service} »" for service, _ref in by_name)
+            + " et image introuvable : " + ", ".join(ref for _service, ref in by_name))
+    detail = ("impossible de poser l'étiquette de retour arrière : "
+              + " ; ".join(parts)
+              + ". Sans l'image en service, un retour arrière n'aurait rien à restaurer.")
+    if by_name:
+        remedy = (f"construire puis démarrer le projet, et relancer : {where}"
+                  f"docker compose -p {project} up -d --build")
+    else:
+        remedy = ("recréer les conteneurs depuis les images en cours (le service "
+                  f"redémarre), puis relancer : {where}docker compose -p {project} up -d")
+    return detail, remedy
+
+
 def _tag_rollback_images(tx: BaseTx, project: str, built: list[str],
                          running: dict[str, str], from_version: str, *,
                          secrets: tuple[str, ...] = (),
-                         fallback_to_names: bool = False) -> list[list[str]]:
+                         fallback_to_names: bool = False,
+                         workdir: Path | None = None) -> list[list[str]]:
     """Pose AVANT le build l'étiquette de retour arrière de chaque service
     construit : ``<projet>-<service>:rollback-<version courante>``, sur
     l'image que son conteneur lance RÉELLEMENT (``running``, lu par
@@ -719,6 +768,20 @@ def _tag_rollback_images(tx: BaseTx, project: str, built: list[str],
                    f"(docker compose -p {project} ps), puis relancer — sans "
                    "l'image en service, le retour arrière n'aurait rien à "
                    "restaurer")
+    # Chaque source doit être connue du démon, et le contrôle passe AVANT le
+    # premier tag : un conteneur peut lancer une image que le démon ne connaît
+    # plus. Sur le magasin containerd d'une installation cliente, un build —
+    # même entièrement en cache — donne à ``:latest`` une nouvelle identité
+    # (l'index OCI porte une attestation de provenance régénérée) : les
+    # conteneurs déjà lancés gardent l'ancienne, que le démon ne sait plus
+    # désigner. Un build à la main sans recréation, ou un plan à sec sous le
+    # moteur 0.29.0, suffisent (recette VM du 08/12). Nommer l'image sans
+    # pouvoir la marquer, c'est promettre un retour arrière qui n'aurait rien
+    # à restaurer : refus expliqué, rien n'est posé.
+    unknown = _unknown_images(tx, sources, secrets=secrets)
+    if unknown:
+        detail, remedy = _unknown_image_text(project, unknown, workdir)
+        raise TxError("restore_point", detail, remedy=remedy)
     images: list[list[str]] = []
     for service in built:
         source = sources[service]
@@ -929,7 +992,8 @@ def prepare(tx: HubTx) -> dict | None:
         rollback_images = _tag_rollback_images(
             tx, tx.project, build_services(compose_text),
             _running_images(tx, tx.project, tx.hub_dir, secrets=hub_secrets),
-            str(from_version), secrets=hub_secrets, fallback_to_names=True)
+            str(from_version), secrets=hub_secrets, fallback_to_names=True,
+            workdir=tx.hub_dir)
         plan["rollback_images"] = rollback_images
         _build(tx, target_hub)
         _save(tx, "preparing", step="images")
@@ -1380,7 +1444,8 @@ def prepare_app(tx: AppTx) -> dict | None:
         rollback_images = _tag_rollback_images(
             tx, tx.project,
             build_services(_read_or_empty(work_app / _APP_COMPOSE)),
-            images_expected, str(from_version), secrets=secrets)
+            images_expected, str(from_version), secrets=secrets,
+            workdir=tx.app_dir)
         if pin:
             _ensure_socle_images(tx, run, pin, work_socle)   # d'abord les images de base
         _build(tx, work_app, secrets=secrets)

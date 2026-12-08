@@ -181,9 +181,16 @@ def test_prepare_builds_plan_without_touching_live_tree(tmp_path):
     assert not [(c, kw) for c, kw in runner.calls
                 if c[0] == "docker" and "images" not in c
                 and kw.get("cwd") and str(fx.hub_dir) in str(kw["cwd"])]
-    # les images attendues sont vérifiées localement avant l'approbation
-    inspects = [c for c, _ in runner.calls if c[:3] == ["docker", "image", "inspect"]]
-    assert [c[3] for c in inspects] == ["hub_base-hub-api:latest",
+    # AVANT le build : les images en service sont connues du démon (garde
+    # avant la première étiquette) ; APRÈS : les images attendues sont
+    # vérifiées localement avant l'approbation
+    docker = [c for c, _ in runner.calls if c[0] == "docker"]
+    build = next(i for i, c in enumerate(docker) if "build" in c)
+    def inspects(cmds):
+        return [c[3] for c in cmds if c[:3] == ["docker", "image", "inspect"]]
+    assert inspects(docker[:build]) == ["hub_base-hub-api:latest",
+                                        "hub_base-hub-frontend:latest"]
+    assert inspects(docker[build:]) == ["hub_base-hub-api:latest",
                                         "hub_base-hub-frontend:latest"]
     # plan figé sur disque et dans le job
     assert json.loads((tx.job_dir / "plan.json").read_text(encoding="utf-8")) == plan
@@ -254,20 +261,28 @@ def test_prepare_build_failure_ends_failed(tmp_path):
 
 
 def test_prepare_expected_image_missing_ends_failed(tmp_path):
+    """Le build réussit mais un tag attendu par le ``up -d`` manque ENSUITE :
+    ``failed`` raison ``image_missing``. (Une image en service inconnue du
+    démon AVANT le build est un autre refus, plus précoce :
+    ``test_hub_prepare_without_running_containers_names_the_missing_image``.)"""
     fx = helpers.make_hub_parc(tmp_path)
     helpers.publish_release(fx, "3.101.0")
+    built = {"done": False}
 
-    def no_images(cmd, kw):
-        return proc.CmdResult(returncode=1) if cmd[1:3] == ["image", "inspect"] \
-            else proc.CmdResult(returncode=0)
+    def no_images_after_build(cmd, kw):
+        if cmd[:2] == ["docker", "compose"] and "build" in cmd:
+            built["done"] = True
+        if built["done"] and cmd[1:3] == ["image", "inspect"]:
+            return proc.CmdResult(returncode=1)
+        return proc.CmdResult(returncode=0)
 
-    runner = helpers.HybridRunner(script={"docker": no_images})
+    runner = helpers.HybridRunner(script={"docker": no_images_after_build})
     tx = _tx(fx, runner)
     plan = txmod.prepare(tx)
     assert plan is None
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "image_missing"
     inspects = [c for c, _ in runner.calls if c[:3] == ["docker", "image", "inspect"]]
-    assert len(inspects) == 2  # chaque image attendue a été contrôlée
+    assert len(inspects) == 4  # 2 images en service contrôlées avant le build, 2 attendues après
 
 
 def test_dry_run_releases_workspace_and_succeeds(tmp_path):
@@ -996,3 +1011,58 @@ def test_hub_rollback_replay_feeds_the_dump_to_psql(tmp_path):
                if c[0] == "docker" and "ON_ERROR_STOP=1" in c]
     assert replays == [["docker", "exec", "-i", "hub-db", "psql",
                         "-U", "hubadmin", "-d", "hub_auth", "-v", "ON_ERROR_STOP=1"]]
+
+
+def _docker_unknown_image(runner, reference: str, stdout: str) -> None:
+    """Le démon ne connaît plus l'image ``reference`` (« No such image » sur
+    ``docker image inspect``) ; les autres commandes docker gardent la sortie
+    ``stdout``."""
+    def docker(cmd, kw):
+        if cmd[1:3] == ["image", "inspect"] and cmd[3] == reference:
+            return proc.CmdResult(returncode=1)
+        return proc.CmdResult(returncode=0, timed_out=False, duration=0.0, stdout=stdout)
+    runner.script["docker"] = docker
+
+
+def test_hub_prepare_refuses_when_a_running_image_is_unknown_to_the_daemon(tmp_path):
+    """Un conteneur lance une image que le démon ne connaît plus : son
+    étiquette ``:latest`` a été reprise par un build POSTÉRIEUR à son
+    démarrage — sur le magasin containerd d'une installation cliente, un
+    build même entièrement en cache change l'identité de l'image (recette VM
+    du 08/12 : le Hub y a été laissé ainsi par le plan à sec du moteur
+    0.29.0). Le moteur ne peut pas promettre un retour arrière sur une image
+    qu'il ne sait pas désigner : refus AVANT le build et avant toute
+    étiquette, avec le service, la cause et la réparation ; rien ne bouge."""
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner()
+    _docker_unknown_image(runner, _API_ID, _HUB_RUNNING)
+    tx = _tx(fx, runner)
+    assert txmod.prepare(tx) is None
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "restore_point"
+    detail, remedy = tx.job["verdict"]["detail"], tx.job["verdict"]["remedy"]
+    assert "« hub-api »" in detail and "« hub-frontend »" not in detail   # le service fautif, lui seul
+    assert "le démon ne connaît plus" in detail and "sha256:aaaa" in detail
+    assert "docker compose -p hub_base up -d" in remedy and str(fx.hub_dir) in remedy
+    docker = _docker_cmds(runner)
+    assert not [c for c in docker if c[1] == "tag"]           # aucune étiquette posée
+    assert not [c for c in docker if "build" in c]            # aucun build
+    assert not tx.work_dir.exists()
+    assert (fx.hub_dir / "VERSION").read_text().strip() == "3.100.0"
+
+
+def test_hub_prepare_without_running_containers_names_the_missing_image(tmp_path):
+    """Hub arrêté (aucune image en service) et image conventionnelle abscente
+    du démon : même refus propre — l'image introuvable est nommée, avec la
+    commande qui construit et démarre le projet."""
+    fx = helpers.make_hub_parc(tmp_path)
+    helpers.publish_release(fx, "3.101.0")
+    runner = helpers.HybridRunner()
+    _docker_unknown_image(runner, "hub_base-hub-api:latest", "[]")
+    tx = _tx(fx, runner)
+    assert txmod.prepare(tx) is None
+    assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "restore_point"
+    detail, remedy = tx.job["verdict"]["detail"], tx.job["verdict"]["remedy"]
+    assert "hub_base-hub-api:latest" in detail and "hub_base-hub-frontend:latest" not in detail
+    assert "docker compose -p hub_base up -d --build" in remedy
+    assert not [c for c in _docker_cmds(runner) if c[1] == "tag" or "build" in c]
