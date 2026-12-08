@@ -463,16 +463,22 @@ def compose_images(run, workdir: Path, project: str, *,
     l'``ID`` de l'image quand elle n'est plus étiquetée (après un build,
     celle de l'ancien conteneur).
 
-    ``docker compose -p <projet> images --format '{{json .}}'`` ; la sortie
-    varie selon la version de compose et toutes se lisent ici, en stdlib :
-    objet cléé par nom de conteneur (compose ≥ 5), tableau d'objets, ou un
-    objet JSON par ligne. Seules les versions anciennes nomment le service :
-    sinon il se déduit du nom du conteneur et des services déclarés par le
-    ``docker-compose.yml`` de ``workdir`` ; à défaut, l'image reste rapportée
-    sous le nom du conteneur. ``TxError("images")`` si la commande échoue ou
-    si sa sortie n'est pas du JSON."""
+    ``docker compose -p <projet> images --format json`` — la forme
+    MOT-CLÉ : un gabarit Go (``--format '{{json .}}'``) est REFUSÉ par
+    ``docker compose images``, même sur Compose v5.8.1 (« format value
+    "{{json .}}" could not be parsed: parsing failed », code 1 — constaté
+    sur le poste de dev et sur la VM de recette du 08/12, où toute mise à
+    jour d'app s'arrêtait en ``image_missing``). La sortie varie selon la
+    version de compose et toutes se lisent ici, en stdlib : tableau
+    d'objets (v5.8.1 : ``ContainerName``, ``ID``, ``Repository``, ``Tag``),
+    objet cléé par nom de conteneur, ou un objet JSON par ligne. Seules les
+    versions anciennes nomment le service : sinon il se déduit du nom du
+    conteneur et des services déclarés par le ``docker-compose.yml`` de
+    ``workdir`` ; à défaut, l'image reste rapportée sous le nom du
+    conteneur. ``TxError("images")`` si la commande échoue ou si sa sortie
+    n'est pas du JSON."""
     result = run(["docker", "compose", "-p", project, "images", "--format",
-                  "{{json .}}"],
+                  "json"],
                  cwd=Path(workdir), log_path=log_path, capture=True,
                  timeout=_DOCKER_READ_TIMEOUT)
     if result.returncode != 0:

@@ -328,9 +328,10 @@ def test_apptx_health_url_without_api_port_fails_loudly(tmp_path):
 
 # ── compose_images : les images réellement en service ────────────────────────
 
-# Sortie réelle de ``docker compose images --format '{{json .}}'`` avec compose
-# v5.8.1 (celui du parc) : un objet JSON indenté, cléé par nom de conteneur —
-# ni « Service » ni « Image » à l'intérieur : le service se déduit du nom du
+# Une des formes que ``docker compose images --format json`` peut rendre :
+# objet cléé par nom de conteneur (lue en défense ; la forme de v5.8.1,
+# relevée sur une VM de recette, est le tableau d'objets ci-dessous). Ni
+# « Service » ni « Image » à l'intérieur : le service se déduit du nom du
 # conteneur et des services déclarés par le compose.
 _COMPOSE_V5_IMAGES = """{
     "monapp-api": {
@@ -392,9 +393,45 @@ def test_compose_images_parses_json(tmp_path):
     assert images == _IMAGES_EXPECTED
     cmd, kwargs = runner.calls[0]
     assert cmd == ["docker", "compose", "-p", "monapp", "images",
-                   "--format", "{{json .}}"]
+                   "--format", "json"]
     assert kwargs["cwd"] == fx.app_dir and kwargs["log_path"] == log_path
     assert kwargs["capture"] is True  # sans capture, run() ne rend pas stdout
+
+
+# Sortie RÉELLE de ``docker compose -p testapp images --format json`` sur la
+# VM de recette (Docker Compose v5.8.1, 08/12/2026), après le build de la
+# nouvelle version dans l'espace de travail : les images des services
+# construits ont perdu leur étiquette au profit des images neuves —
+# ``Repository`` et ``Tag`` vides — et sont référencées par leur ``ID``.
+_COMPOSE_V581_JSON = (
+    '[{"ID":"sha256:c026df207bcefa3e39e6180fb639aaa34e33da2bc4d7fdb586647ae944a741b7",'
+    '"ContainerName":"testapp-api","Repository":"","Tag":"","Platform":"unknown","Size":0},'
+    '{"ID":"sha256:ab6dbb9b242296fc98f29d6b1912ae44c9f00cfde7314f593df754e5eea29e8e",'
+    '"ContainerName":"testapp-frontend","Repository":"","Tag":"","Platform":"unknown","Size":0},'
+    '{"ID":"71280c83ff4f237f613c69f706729310e1ab65f70f6c06824bc53ba6b7480875",'
+    '"ContainerName":"testapp-postgres","Repository":"postgres","Tag":"15-alpine",'
+    '"Platform":"linux/amd64","Size":416564364,'
+    '"Created":"2026-11-18T21:33:45.131150152Z",'
+    '"LastTagTime":"2026-12-08T00:54:53.770019072Z"}]\n')
+
+
+def test_compose_images_reads_the_real_v581_output_after_a_build(tmp_path):
+    """``--format '{{json .}}'`` est REFUSÉ par ``docker compose images`` —
+    même sur Compose v5.8.1, la version du parc (« format value "{{json .}}"
+    could not be parsed: parsing failed », code 1) : constaté sur le poste
+    de dev ET sur la VM de recette du 08/12, où toute mise à jour d'app
+    s'arrêtait en ``image_missing``. La forme mot-clé ``--format json`` rend
+    un tableau d'objets ; après un build, l'image en service d'un service
+    construit n'est plus étiquetée : elle est référencée par son ``ID``."""
+    fx = helpers.make_app_parc(tmp_path, folder="testapp", slug="testapp")
+    runner, _log_path, images = _compose_images(fx, _COMPOSE_V581_JSON,
+                                                 project="testapp")
+    assert runner.calls[0][0] == ["docker", "compose", "-p", "testapp",
+                                  "images", "--format", "json"]
+    assert images == {
+        "api": "sha256:c026df207bcefa3e39e6180fb639aaa34e33da2bc4d7fdb586647ae944a741b7",
+        "frontend": "sha256:ab6dbb9b242296fc98f29d6b1912ae44c9f00cfde7314f593df754e5eea29e8e",
+        "postgres": "postgres:15-alpine"}
 
 
 def test_compose_images_is_authoritative_over_declared_image(tmp_path):
@@ -1174,7 +1211,7 @@ def test_app_prepare_plan_shape_and_step_order(tmp_path):
     compose = [(c, kw) for c, kw in runner.calls if c[:2] == ["docker", "compose"]]
     assert [c for c, _kw in compose] == [
         ["docker", "compose", "-p", "monapp", "build"],
-        ["docker", "compose", "-p", "monapp", "images", "--format", "{{json .}}"]]
+        ["docker", "compose", "-p", "monapp", "images", "--format", "json"]]
     assert all(kw["cwd"] == work_app for _c, kw in compose)
     assert not [(c, kw) for c, kw in runner.calls
                 if c[0] == "docker" and kw.get("cwd")
