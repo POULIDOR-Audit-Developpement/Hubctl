@@ -1043,7 +1043,11 @@ def test_hub_prepare_refuses_when_a_running_image_is_unknown_to_the_daemon(tmp_p
     detail, remedy = tx.job["verdict"]["detail"], tx.job["verdict"]["remedy"]
     assert "« hub-api »" in detail and "« hub-frontend »" not in detail   # le service fautif, lui seul
     assert "le démon ne connaît plus" in detail and "sha256:aaaa" in detail
-    assert "docker compose -p hub_base up -d" in remedy and str(fx.hub_dir) in remedy
+    # le remède FORCE la recréation du seul service fautif : sans --force-recreate,
+    # « up -d » ne recrée rien quand :latest contient le même manifeste que le
+    # conteneur (build en cache) — recette VM du 08/12 : remède rendu 0, état inchangé
+    assert remedy.endswith(f"cd {fx.hub_dir} && docker compose -p hub_base up -d "
+                           "--force-recreate hub-api")
     docker = _docker_cmds(runner)
     assert not [c for c in docker if c[1] == "tag"]           # aucune étiquette posée
     assert not [c for c in docker if "build" in c]            # aucun build
@@ -1064,5 +1068,5 @@ def test_hub_prepare_without_running_containers_names_the_missing_image(tmp_path
     assert tx.job["state"] == "failed" and tx.job["verdict"]["reason"] == "restore_point"
     detail, remedy = tx.job["verdict"]["detail"], tx.job["verdict"]["remedy"]
     assert "hub_base-hub-api:latest" in detail and "hub_base-hub-frontend:latest" not in detail
-    assert "docker compose -p hub_base up -d --build" in remedy
+    assert remedy.endswith(f"cd {fx.hub_dir} && docker compose -p hub_base up -d --build hub-api")
     assert not [c for c in _docker_cmds(runner) if c[1] == "tag" or "build" in c]

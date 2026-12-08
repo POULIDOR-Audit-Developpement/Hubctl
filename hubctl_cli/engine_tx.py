@@ -711,7 +711,9 @@ def _unknown_image_text(project: str, unknown: list[tuple[str, str]],
             + ", ".join(ref[:19] + "…" for _service, ref in by_id)
             + ") : son étiquette a été reprise par un build postérieur à son "
               "démarrage, sans que les conteneurs soient recréés (build à la "
-              "main, ou plan à sec d'une version antérieure du moteur)")
+              "main, ou plan à sec d'une version antérieure du moteur) — le "
+              "plus souvent sans changement, mais le moteur ne peut pas le "
+              "prouver")
     if by_name:
         parts.append(
             "aucun conteneur en service pour "
@@ -720,12 +722,19 @@ def _unknown_image_text(project: str, unknown: list[tuple[str, str]],
     detail = ("impossible de poser l'étiquette de retour arrière : "
               + " ; ".join(parts)
               + ". Sans l'image en service, un retour arrière n'aurait rien à restaurer.")
+    # --force-recreate est OBLIGATOIRE : quand :latest contient le même
+    # manifeste que le conteneur (build en cache : l'index seul a changé),
+    # « up -d » ne recrée rien — remède rendu 0, état inchangé (recette VM du
+    # 08/12). Limité aux services fautifs : la base et les autres services ne
+    # redémarrent pas pour autant.
     if by_name:
-        remedy = (f"construire puis démarrer le projet, et relancer : {where}"
-                  f"docker compose -p {project} up -d --build")
+        remedy = (f"construire puis démarrer les services absents, et relancer : {where}"
+                  f"docker compose -p {project} up -d --build "
+                  + " ".join(service for service, _ref in by_name))
     else:
-        remedy = ("recréer les conteneurs depuis les images en cours (le service "
-                  f"redémarre), puis relancer : {where}docker compose -p {project} up -d")
+        remedy = ("recréer ces conteneurs depuis les images en cours (ils redémarrent), "
+                  f"puis relancer : {where}docker compose -p {project} up -d "
+                  "--force-recreate " + " ".join(service for service, _ref in by_id))
     return detail, remedy
 
 

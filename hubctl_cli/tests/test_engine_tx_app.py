@@ -2871,7 +2871,8 @@ def test_app_prepare_refuses_when_a_running_image_is_unknown_to_the_daemon(tmp_p
     detail, remedy = tx.job["verdict"]["detail"], tx.job["verdict"]["remedy"]
     assert "« api »" in detail and "« frontend »" not in detail
     assert "le démon ne connaît plus" in detail
-    assert "docker compose -p monapp up -d" in remedy and str(fx.app_dir) in remedy
+    assert remedy.endswith(f"cd {fx.app_dir} && docker compose -p monapp up -d "
+                           "--force-recreate api")
     docker = _docker_cmds(runner)
     assert not [c for c in docker if c[1] == "tag"]
     assert not [c for c in docker if "build" in c]
