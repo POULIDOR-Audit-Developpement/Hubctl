@@ -1,3 +1,30 @@
+## [0.32.0] - 9 décembre 2026
+
+### ⚡ Retour manuel d'une mise à jour — `kind=rollback` (livraison 4)
+
+- **Soumission d'un retour manuel** : `POST /jobs` accepte
+  `kind="rollback"` avec `request={"restore_of": <job-id>}`. Gardes avant
+  toute écriture : origine inconnue ou sans point de restauration conservé
+  (409), identifiant invalide (400), drapeaux `dry_run`/`auto_approve`
+  refusés (400 — un retour manuel n'a pas de simulation), sujet incohérent
+  avec le job d'origine (400), origine `kind=rollback` refusée (409),
+  job actif sur le sujet (409).
+- **Exécution** : le `restore/` du job d'origine est copié sous le dossier
+  du nouveau job (jamais déplacé), puis le flux de restauration éprouvé est
+  rejoué tel quel (base restaurée par DROP/replay, `.env` restauré, images
+  `:rollback-<from>` remises, porte de santé sur la version d'origine).
+  Après un succès, le point de restauration d'origine est **conservé** —
+  seul le remède normal de rétention (prochaine mise à jour réussie du
+  sujet) le remplace. Verdicts `rolled_back` / `rollback_failed` aux clés
+  canoniques (`from_version`/`to_version`).
+- **Reprise** : un rollback manuel interrompu en `rolling_back` est repris
+  par le worker générique (testé : conclusion `rolled_back`, point
+  d'origine intact).
+- Pour une app, la demande de rollback porte l'identité du job d'origine
+  (ajoutée par le démon) — le Hub n'envoie que `restore_of`.
+- Tests : 96 ciblés serve/rollback, 275 tx/safety, suite complète verte
+  sur le commit de release.
+
 ## [0.31.0] - 9 décembre 2026
 
 ### ⚡ Réglage « Source » côté démon, post-verdict d'installation dans le job, client consolidé (livraison 3)
