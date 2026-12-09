@@ -16,10 +16,15 @@ from hubctl_cli import hub_state
 
 # Garde-fou d'installation réelle : sans coffre local (clone frais, CI publique),
 # les tests d'existence n'ont pas de sens.
-pytestmark = pytest.mark.skipif(
-    not hub_state.vault_path().exists(),
-    reason="coffre local absent (parc.vault.enc non versionné) — test d'installation réelle",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not hub_state.vault_path().exists(),
+        reason="coffre local absent (parc.vault.enc non versionné) — test "
+               "d'installation réelle"),
+    # Ces tests éprouvent la résolution RÉELLE du chemin : la garde « aucun
+    # coffre réel » de conftest.py ne s'applique pas à eux.
+    pytest.mark.real_vault_path,
+]
 
 
 def test_vault_dir_prefers_package_vault(tmp_path):
