@@ -612,6 +612,259 @@ def test_update_app_dry_run_auto_approves(tmp_path, monkeypatch):
     assert fake.created[0]["auto_approve"] is True and fake.approved is False
 
 
+# ── action_rollback : retour manuel (livraison 5, tâche 5) ──
+# L'origine vient du JOURNAL du démon (GET /jobs?compact=1), jamais de la
+# table miroir du Hub ; --confirm est exigé sans prompt en plus (ruling 4) ;
+# le texte §13 exact accompagne la garde ; la soumission est kind=rollback +
+# restore_of, avec dry_run/auto_approve toujours falsy (le moteur les
+# refuse, fix 6129a8b) ; verdict rolled_back → 0.
+
+
+class _RollbackClient(_SpyClient):
+    """Espion du retour manuel : ``list_jobs`` sert la vue compacte du
+    journal (jobs du plus récent au plus ancien) et ``create_job`` accepte
+    ``create_code=409`` (garde de file du moteur : job actif du sujet)."""
+
+    def __init__(self, jobs, *, states=None, create_code: int = 202,
+                 verdicts: dict[str, dict] | None = None):
+        super().__init__(
+            None,
+            states=states if states is not None
+            else ["preparing", "rolling_back", "rolled_back"])
+        self._jobs = list(jobs)
+        self.create_code = create_code
+        self.verdicts = dict(verdicts or {})   # état → champs du verdict
+
+    def get_job(self, job_id):
+        self.calls.append(f"get:{job_id}")
+        state = self.states.pop(0) if self.states else "succeeded"
+        verdict = {"detail": f"verdict : {state}"}
+        verdict.update(self.verdicts.get(state) or {})
+        return {"id": job_id, "state": state, "plan": self.plan,
+                "request": {}, "verdict": verdict}
+
+    def list_jobs(self, *, active=None):
+        return list(self._jobs)
+
+    def create_job(self, kind, subject, *, dry_run=False, auto_approve=False,
+                   request=None):
+        self.created.append({"kind": kind, "subject": subject,
+                             "dry_run": dry_run, "auto_approve": auto_approve,
+                             "request": request})
+        if self.create_code == 409:
+            return 409, {"detail": "un job est en cours sur monapp : retour "
+                                   "manuel refusé",
+                         "job": {"id": "job-actif", "state": "running"}}
+        job_id = f"job-{len(self.created)}"
+        self.calls.append(f"create:{subject}")
+        return 202, {"job": {"id": job_id, "state": "queued",
+                             "plan": None, "request": {}}}
+
+
+def _job_view(job_id, *, kind="app", subject="monapp", state="succeeded",
+              restore_point=""):
+    """Un job du journal du démon, tel que GET /jobs?compact=1 le rend."""
+    return {"id": job_id, "kind": kind, "subject": subject, "state": state,
+            "restore_point": restore_point,
+            "versions": {"from": "4.10.0", "to": "4.11.0"},
+            "verdict": {"from_version": "4.10.0", "detail": "ok"},
+            "created_at": "2026-12-09T10:00:00+00:00"}
+
+
+def test_rollback_without_confirm_refuses_with_loss_text(tmp_path, monkeypatch):
+    """Sans --confirm : la cible (« retour vers »), le texte §13 exact REMPLI
+    à la version cible (pas l'id de job — comme le centre,
+    ``rollbackConfirmText``) et la consigne, retour 2 — AUCUN job soumis au
+    moteur ; l'id de l'origine n'apparaît qu'au résumé post-``--confirm``."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    fake = _RollbackClient(
+        [_job_view("job-origine", restore_point="/r/job-origine")])
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=False,
+                                 yes=True, client=fake)
+    text = _console_text(out)
+    assert rc == 2 and fake.created == []          # aucun POST /jobs
+    assert ("retour vers : 4.10.0" in text
+            and text.index("retour vers : 4.10.0")
+            < text.index("la base et la configuration"))
+    assert ("la base et la configuration reviennent à l'état d'avant la mise "
+            "à jour 4.10.0 ; ce qui a été écrit depuis est perdu ; "
+            "indisponibilité ~1-2 min") in text
+    assert "les volumes (uploads/storage) ne sont pas restaurés." in text
+    assert "relancez avec --confirm pour confirmer." in text
+    assert "job-origine" not in text               # l'id reste au résumé
+
+
+def test_rollback_target_prefers_versions_from_over_verdict(
+        tmp_path, monkeypatch):
+    """La cible suit le MIROIR (``_rollback_target``, updates.py:626-636) :
+    le « from » du champ ``versions`` d'abord, sinon le ``from_version`` du
+    verdict — versions.from=4.10.0 gagne sur verdict.from_version=9.9.9, à
+    la garde (« retour vers ») comme au §13."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    job = _job_view("job-origine", restore_point="/r/job-origine")
+    job["versions"] = {"from": "4.10.0", "to": "4.11.0"}
+    job["verdict"] = {"from_version": "9.9.9", "detail": "ok"}
+    fake = _RollbackClient([job])
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=False,
+                                 yes=True, client=fake)
+    text = _console_text(out)
+    assert rc == 2
+    assert "retour vers : 4.10.0" in text
+    assert "9.9.9" not in text
+
+
+def test_rollback_without_restore_point_refuses(tmp_path, monkeypatch):
+    """Aucune origine éligible (dernier terminal du sujet sans point
+    conservé) : refus nominal avec son remède, retour 1 — RIEN de soumis
+    (jamais un job qui meurt en 400/409 incompréhensible, Review Focus 3)."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    fake = _RollbackClient([_job_view("job-recent", state="failed")])
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=True,
+                                 yes=True, client=fake)
+    text = _console_text(out)
+    assert rc == 1 and fake.created == []
+    assert "aucun point de restauration conservé pour monapp" in text
+    assert ("le point est créé par la prochaine mise à jour réussie et "
+            "disparaît après un retour réussi") in text
+
+
+def test_rollback_selects_last_succeeded_update_with_restore_point(
+        tmp_path, monkeypatch):
+    """Trois jobs terminaux du sujet (plus récent d'abord) : update réussie
+    avec point, ancien retour réussi, vieille update — l'origine soumise est
+    la DERNIÈRE mise à jour réussie avec point conservé."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    fake = _RollbackClient([
+        _job_view("job-2", restore_point="/r/job-2"),
+        _job_view("job-rb", kind="rollback", state="rolled_back"),
+        _job_view("job-1", restore_point="/r/job-1"),
+    ])
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=True,
+                                 yes=True, client=fake)
+    assert rc == 0
+    assert fake.created[0]["request"] == {"restore_of": "job-2"}
+    assert "job-2" in _console_text(out)          # l'origine au résumé
+
+
+def test_rollback_submits_kind_rollback_with_restore_of(tmp_path, monkeypatch):
+    """Le corps de POST /jobs est exactement {kind: rollback, subject: slug,
+    restore_of: origine, dry_run: False, auto_approve: False} (le moteur
+    refuse tout drapeau truthy sur un retour, 6129a8b) ; verdict
+    rolled_back → 0, avec le rappel du ruling L4-2 (point conservé, pas de
+    nouveau retour avant la prochaine mise à jour réussie) et le résumé
+    avant soumission (ruling 4 : origine, cible, point)."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    fake = _RollbackClient(
+        [_job_view("job-origine", restore_point="/r/job-origine")])
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=True,
+                                 yes=True, client=fake)
+    text = _console_text(out)
+    assert rc == 0
+    assert fake.created == [{"kind": "rollback", "subject": "monapp",
+                             "dry_run": False, "auto_approve": False,
+                             "request": {"restore_of": "job-origine"}}]
+    assert "point d'origine conservé" in text
+    assert "prochaine mise à jour réussie" in text
+    # le résumé avant soumission : origine (versions de → à), cible, point
+    assert "4.10.0 → 4.11.0" in text
+    assert "version d'origine 4.10.0" in text
+    assert "/r/job-origine" in text
+
+
+def test_rollback_failed_prints_verdict_remedy(tmp_path, monkeypatch):
+    """Verdict ``rollback_failed`` : retour 1 ET le remède du démon (« procédure
+    manuelle : le point de restauration est conservé… ») est affiché — le
+    suivi seul n'imprime que le detail du verdict, jamais son remède."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    fake = _RollbackClient(
+        [_job_view("job-origine", restore_point="/r/job-origine")],
+        states=["preparing", "rolling_back", "rollback_failed"],
+        verdicts={"rollback_failed": {
+            "remedy": "procédure manuelle : le point de restauration est "
+                      "conservé sous /restore — replay du dump via psql"}})
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=True,
+                                 yes=True, client=fake)
+    text = _console_text(out)
+    assert rc == 1
+    assert "rollback_failed" in text               # le verdict (suivi)
+    assert "procédure manuelle" in text            # son remède (rappel)
+
+
+def test_rollback_reports_active_job(tmp_path, monkeypatch):
+    """409 job actif du sujet : retour 1, l'identifiant du job en cours est
+    montré (cf. submit_and_follow, garde de file du moteur)."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    fake = _RollbackClient([_job_view("job-origine", restore_point="/r/o")],
+                           create_code=409)
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=True,
+                                 yes=True, client=fake)
+    assert rc == 1
+    assert "job-actif" in _console_text(out)
+
+
+def test_rollback_subject_hub_skips_app_identity(tmp_path, monkeypatch):
+    """``rollback hub`` : sujet « hub » sans AUCUNE résolution d'app — un
+    parc vide ou cassé ne peut pas faire échouer la commande."""
+    def forbidden(slug):
+        raise AssertionError("hub ne doit résoudre aucune identité d'app")
+
+    monkeypatch.setattr(actions, "resolve_app_update_identity", forbidden)
+    fake = _RollbackClient([_job_view("job-hub", kind="hub", subject="hub",
+                                      restore_point="/r/hub")])
+    out = _console()
+    rc = actions.action_rollback(out, target="hub", confirm=True,
+                                 yes=True, client=fake)
+    assert rc == 0
+    assert fake.created[0]["kind"] == "rollback"
+    assert fake.created[0]["subject"] == "hub"
+
+
+def test_rollback_unknown_app_prints_detail_and_remedy(tmp_path, monkeypatch):
+    """Slug inconnu : le détail + le remède de l'IdentityError, retour 1 —
+    le moteur n'est jamais contacté."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    fake = _RollbackClient([])
+    out = _console()
+    rc = actions.action_rollback(out, target="absente", confirm=True,
+                                 yes=True, client=fake)
+    text = _console_text(out)
+    assert rc == 1 and fake.created == []
+    assert "APP_SLUG=absente" in text              # le détail
+    assert "remède" in text                        # le remède
+
+
+def test_rollback_unreachable_daemon_returns_4(tmp_path, monkeypatch):
+    """Moteur injoignable avant toute sélection : message avec la consigne,
+    retour 4 — jamais d'exécution locale parallèle."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+
+    def unreachable():
+        raise engine_client.EngineUnreachable("aucun démon joignable (test)")
+
+    monkeypatch.setattr(engine_client, "connect", unreachable)
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=True,
+                                 yes=True, client=None)
+    assert rc == 4
+    assert "systemctl status hubctl-update" in _console_text(out)
+
+
 # ── action_apps_scan : rapport d'adoption du parc ──
 
 

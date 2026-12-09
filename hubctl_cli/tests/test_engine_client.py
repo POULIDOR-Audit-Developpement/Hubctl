@@ -475,6 +475,28 @@ def test_update_hub_busy_job_reports_and_returns_1():
     assert "déjà en cours" in out.text
 
 
+def test_409_with_daemon_detail_without_job_shows_the_detail():
+    """409 non-busy (``detail`` du démon SANS ``job`` — origine inconnue,
+    point purgé, cycle de réparation…) : le message PRÉCIS du démon fait
+    foi, pas le générique « un job est déjà en cours » — lequel reste
+    réservé au 409 busy (payload avec ``job``), à l'octet près."""
+    class _NonBusy(_FakeClient):
+        def create_job(self, kind, subject, *, dry_run=False,
+                       auto_approve=False):
+            self.created = {"kind": kind, "subject": subject,
+                            "dry_run": dry_run, "auto_approve": auto_approve}
+            return 409, {"detail": "point de restauration purgé"}
+
+    fake = _NonBusy()
+    out = _console()
+    assert client.submit_and_follow(out, fake, kind="hub", subject="hub",
+                                    request=None, dry_run=False,
+                                    yes=True) == 1
+    assert fake.approved is False
+    assert "point de restauration purgé" in out.text
+    assert "déjà en cours" not in out.text
+
+
 def test_unreachable_daemon_returns_4_with_remedy(monkeypatch):
     """Démon injoignable → message avec la consigne de diagnostic, retour 4."""
     def unreachable():
@@ -918,3 +940,130 @@ def test_hub_secret_named_missing_value_is_still_asked(monkeypatch):
     assert rc == 0
     assert fake.approved_values == {"HUB_PASSWORD": "une-valeur"}
     assert ".env de l'app" not in out.text
+
+
+# ── Lecture du journal : EngineClient.list_jobs (livraison 5, tâche 5) ───────
+
+
+def test_list_jobs_requests_compact_view():
+    """``list_jobs`` lit ``GET /jobs?compact=1`` (vue sans ``log_tail``,
+    limite serveur 50) et rend la liste des jobs ; ``active=1`` se combine
+    au compact (les vues arrivent du plus récent au plus ancien)."""
+    jobs = [{"id": "job-1", "kind": "app", "subject": "monapp",
+             "state": "succeeded", "restore_point": "/r/job-1"}]
+    with _http_stub({"/jobs": {"jobs": jobs}}) as (base, recorded):
+        assert client.EngineClient(base, "t").list_jobs() == jobs
+    assert recorded["path"] == "/jobs?compact=1"
+
+    with _http_stub({"/jobs": {"jobs": jobs}}) as (base, recorded):
+        assert client.EngineClient(base, "t").list_jobs(active=True) == jobs
+    assert recorded["path"] == "/jobs?compact=1&active=1"
+
+
+def test_list_jobs_tolerates_a_body_without_jobs():
+    """Un corps sans liste ``jobs`` (démon inattendu) → liste vide, jamais
+    une exception : l'appelant tranche sur une liste, pas sur un type."""
+    with _http_stub({"/jobs": {}}) as (base, _rec):
+        assert client.EngineClient(base, "t").list_jobs() == []
+
+
+# ── Sélection de l'origine d'un retour manuel (livraison 5, tâche 5) ─────────
+# Réplique exacte du ruling du centre (HUB_base updates.py:613-623) : le
+# DERNIER job terminal du sujet, éligible s'il est ``succeeded`` ∧ kind
+# app|hub ∧ point de restauration conservé. Un ``kind=rollback`` plus vieux
+# dans l'historique n'est pas une origine ; un retour réussi est le dernier
+# terminal → il FERME le sujet jusqu'à la prochaine mise à jour réussie
+# (ruling L4-2 — « un rollback ne s'annule pas », can_rollback=false au
+# centre après un retour réussi).
+
+
+def _journal_job(job_id, *, kind="app", subject="monapp", state="succeeded",
+                 restore_point="", versions=None, verdict=None):
+    """Un job tel que la vue compacte de ``GET /jobs`` le rend."""
+    return {"id": job_id, "kind": kind, "subject": subject, "state": state,
+            "restore_point": restore_point,
+            "versions": versions if versions is not None
+            else {"from": "4.10.0", "to": "4.11.0"},
+            "verdict": verdict or {},
+            "created_at": "2026-12-09T10:00:00+00:00"}
+
+
+def test_find_last_rollback_origin_selects_last_succeeded_update():
+    """Historique réaliste (plus récent d'abord) : une update réussie avec
+    point, un ancien retour réussi, une plus vieille update — l'origine est
+    la DERNIÈRE mise à jour réussie du sujet ; le ``kind=rollback`` plus
+    vieux n'est pas confondu avec une origine."""
+    jobs = [
+        _journal_job("job-2", restore_point="/r/job-2"),
+        _journal_job("job-rb", kind="rollback", state="rolled_back"),
+        _journal_job("job-1", restore_point="/r/job-1"),
+    ]
+    origin = client.find_last_rollback_origin(jobs, "monapp")
+    assert origin is not None and origin["id"] == "job-2"
+
+
+def test_find_last_rollback_origin_closes_after_a_successful_rollback():
+    """Dernier terminal du sujet = retour réussi (``kind=rollback``,
+    ``rolled_back``) → ``None``, même si une update réussie plus ancienne
+    garde son point : un retour ne se retourne pas."""
+    jobs = [
+        _journal_job("job-rb", kind="rollback", state="rolled_back"),
+        _journal_job("job-1", restore_point="/r/job-1"),
+    ]
+    assert client.find_last_rollback_origin(jobs, "monapp") is None
+
+
+def test_find_last_rollback_origin_refuses_when_last_terminal_is_not_eligible():
+    """Dernier terminal en échec (pas de point), dernier terminal non
+    terminal, journal vide → ``None`` : le refus est NOMINAL (exit 1 avec
+    remède), jamais un job soumis qui meurt en 400/409."""
+    assert client.find_last_rollback_origin(
+        [_journal_job("job-f", state="failed")], "monapp") is None
+    assert client.find_last_rollback_origin(
+        [_journal_job("job-nu", state="running", restore_point="/r/n")],
+        "monapp") is None
+    assert client.find_last_rollback_origin(
+        [_journal_job("job-annule", state="cancelled",
+                      restore_point="/r/a")], "monapp") is None
+    assert client.find_last_rollback_origin([], "monapp") is None
+
+
+def test_find_last_rollback_origin_ignores_other_subjects():
+    """Les jobs d'un autre sujet ne comptent pas : l'origine est celle de CE
+    sujet."""
+    jobs = [_journal_job("job-autre", subject="autreapp",
+                         restore_point="/r/a")]
+    assert client.find_last_rollback_origin(jobs, "monapp") is None
+    jobs.append(_journal_job("job-1", restore_point="/r/1"))
+    assert client.find_last_rollback_origin(jobs, "monapp")["id"] == "job-1"
+
+
+def test_find_last_rollback_origin_accepts_the_hub_subject():
+    """Le Hub est un sujet comme les autres (``kind=hub``,
+    ``subject="hub"``) — même éligibilité."""
+    jobs = [_journal_job("job-hub", kind="hub", subject="hub",
+                         restore_point="/r/hub")]
+    assert client.find_last_rollback_origin(jobs, "hub")["id"] == "job-hub"
+
+
+# ── submit_and_follow : les états gagnants deviennent un paramètre ───────────
+
+
+def test_submit_and_follow_success_states():
+    """``success_states`` définit les états VAINQUEURS (le retour manuel :
+    ``rolled_back`` → 0) ; le DÉFAUT reste inchangé : ``succeeded`` → 0,
+    ``rolled_back`` → 3, sinon 1."""
+    fake = _fake_client(states=["preparing", "rolling_back", "rolled_back"])
+    rc = client.submit_and_follow(
+        _console(), fake, kind="rollback", subject="monapp",
+        request={"restore_of": "j1"}, dry_run=False, yes=True,
+        isatty=lambda: False, success_states=frozenset({"rolled_back"}))
+    assert rc == 0
+
+    for final, expected in (("succeeded", 0), ("rolled_back", 3),
+                            ("failed", 1)):
+        fake = _fake_client(states=["preparing", "running", final])
+        assert client.submit_and_follow(
+            _console(), fake, kind="app", subject="monapp",
+            request={"mode": "update"}, dry_run=False, yes=True,
+            isatty=lambda: False) == expected

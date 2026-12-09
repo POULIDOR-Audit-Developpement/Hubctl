@@ -482,6 +482,45 @@ def test_cli_parser_has_app_and_apps_scan(capsys):
     assert "hubctl update apps-scan" in help_text
 
 
+# ── Livraison 5 : `hubctl rollback {hub,<slug>} [--confirm] [--yes]` ─────────
+
+
+def test_cli_parser_rollback_target_and_flags(capsys):
+    """``rollback <cible> [--confirm] [--yes]`` : la cible est positionnelle
+    (hub ou slug d'app), les deux drapeaux existent et valent False par
+    défaut."""
+    p = build_parser()
+    a = p.parse_args(["rollback", "monapp", "--confirm", "--yes"])
+    assert a.command == "rollback" and a.target == "monapp"
+    assert a.rollback_confirm is True and a.rollback_yes is True
+    b = p.parse_args(["rollback", "hub"])
+    assert b.target == "hub"
+    assert b.rollback_confirm is False and b.rollback_yes is False
+    with pytest.raises(SystemExit):
+        p.parse_args(["rollback"])          # la cible est obligatoire
+    capsys.readouterr()
+
+
+def test_cli_rollback_dispatches_to_action(monkeypatch):
+    """La commande rollback appelle ``action_rollback`` avec la cible et les
+    drapeaux — aucun autre chemin."""
+    seen: dict = {}
+
+    def fake_rollback(console, *, target, confirm, yes, **_kw):
+        seen.update(target=target, confirm=confirm, yes=yes)
+        return 0
+
+    monkeypatch.setattr(m, "action_rollback", fake_rollback)
+    assert m.main(["rollback", "hub", "--confirm", "--yes"]) == 0
+    assert seen == {"target": "hub", "confirm": True, "yes": True}
+
+    seen.clear()
+    monkeypatch.setattr(m, "action_rollback",
+                        lambda console, **kw: seen.update(rc=kw) or 3)
+    assert m.main(["rollback", "monapp"]) == 3
+    assert seen["rc"] == {"target": "monapp", "confirm": False, "yes": False}
+
+
 def test_update_without_target_prints_help(monkeypatch, capsys):
     """``hubctl update`` sans cible : l'aide liste les trois formes — ``hub``,
     ``app <slug>``, ``apps-scan`` — ; rien n'est exécuté, rc 1."""

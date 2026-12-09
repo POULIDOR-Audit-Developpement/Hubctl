@@ -41,6 +41,7 @@ from hubctl_cli.engine_client import (
     action_update_source,
     submit_and_follow,
 )
+from hubctl_cli import engine_client
 
 import string as _string_module
 
@@ -3463,6 +3464,154 @@ def action_update(console=None, targets: list[str] | None = None, *,
 def action_update_all(console=None, *, dry_run: bool = False) -> None:
     """(menu) Met à jour le Hub et toutes les apps actives : git pull + rebuild."""
     action_update(console, ["*"], dry_run=dry_run)
+
+
+# ── rollback : retour manuel depuis le dernier point conservé (livraison 5) ──
+
+# Le §13 du design, à l'octet près (contrainte globale du plan L5) : le texte
+# de pertes accompagne la garde --confirm ET le run confirmé — la commande
+# est destructive, l'admin la lit avant chaque soumission. {version} est la
+# version cible (le « retour vers », miroir ``_rollback_target``) — le
+# centre remplit X pareil (``rollbackConfirmText``, updates-model.js).
+_ROLLBACK_LOSS_TEXT = (
+    "la base et la configuration reviennent à l'état d'avant la mise à "
+    "jour {version} ; ce qui a été écrit depuis est perdu ; "
+    "indisponibilité ~1-2 min")
+_ROLLBACK_VOLUMES_TEXT = (
+    "les volumes (uploads/storage) ne sont pas restaurés.")
+_ROLLBACK_NO_ORIGIN_TEXT = (
+    "aucun point de restauration conservé pour {subject} — le point est "
+    "créé par la prochaine mise à jour réussie et disparaît après un "
+    "retour réussi")
+
+
+def action_rollback(console, *, target: str, confirm: bool, yes: bool = False,
+                    client=None, isatty=None) -> int:
+    """``hubctl rollback {hub,<slug>} [--confirm] [--yes]`` — retour manuel
+    d'un sujet depuis son DERNIER point de restauration conservé (livraison
+    5, tâche 5) : la CLI réplique hors du Hub le chemin du centre
+    (``POST /jobs kind=rollback`` + ``restore_of``) en lisant le JOURNAL du
+    démon (``GET /jobs?compact=1``), jamais la table miroir.
+
+    L'origine est le dernier job terminal du sujet, éligible s'il est une
+    mise à jour réussie avec point conservé
+    (:func:`engine_client.find_last_rollback_origin`, réplique exacte du
+    ruling du centre) ; ``target="hub"`` nomme le sujet « hub » sans
+    AUCUNE résolution d'app. Sans origine → refus nominal avec son remède
+    (jamais un job qui meurt en 400/409). Sans ``--confirm`` : le texte §13
+    (pertes, volumes non restaurés) et la consigne, sortie 2, AUCUN POST —
+    pas d'autre prompt (ruling 4). Le résumé origine/cible/point s'affiche
+    avant la soumission, ``dry_run``/``auto_approve`` partent toujours
+    falsy (le moteur les refuse sur un retour, fix 6129a8b) ; le suivi est
+    celui de :func:`submit_and_follow` (un retour n'attend jamais
+    d'approbation). Après un verdict ``rolled_back`` : rappel du ruling
+    L4-2 — le point d'origine reste conservé, un nouveau retour ne sera
+    possible qu'après la prochaine mise à jour réussie.
+
+    Retour : 0 retour réussi, 1 refus (identité, origine, garde de file,
+    verdict ``rollback_failed`` — le verdict est affiché par le suivi et
+    son remède est rappelé à sa suite), 2 sans ``--confirm``, 4 moteur
+    injoignable.
+    """
+    con = console or _console
+    if target == "hub":
+        subject = "hub"                    # AUCUNE résolution d'app
+    else:
+        try:
+            identity = resolve_app_update_identity(target)
+        except ident.IdentityError as error:
+            _show_identity_error(con, error, target)
+            return 1
+        subject = identity.slug     # le slug résolu (APP_SLUG déclaré)
+    if client is None:
+        # Même traitement que le début de submit_and_follow (L396-429) :
+        # la découverte a lieu AVANT la lecture du journal, les mêmes
+        # messages avec leur consigne, sortie 4.
+        try:
+            client = engine_client.connect()
+        except engine_client.EngineUnreachable as error:
+            con.print(f"✗ {error}")
+            if engine_client.STATUS_REMEDY not in str(error):
+                con.print(f"  consigne : {engine_client.STATUS_REMEDY}")
+            return 4
+        except engine_client.LegacyDaemonError as error:
+            con.print(f"✗ {error}")
+            if engine_client.RESTART_REMEDY not in str(error):
+                con.print(f"  consigne : {engine_client.RESTART_REMEDY}")
+            return 4
+    try:
+        jobs = client.list_jobs()
+    except engine_client.EngineUnreachable as error:
+        con.print(f"✗ {error}")
+        return 4
+    except engine_client.EngineError as error:
+        con.print(f"✗ lecture du journal du démon impossible : {error}")
+        return 1
+    origin = engine_client.find_last_rollback_origin(jobs, subject)
+    if origin is None:
+        no_origin = _ROLLBACK_NO_ORIGIN_TEXT.format(subject=escape(subject))
+        con.print(f"[red]✗ {no_origin}[/red]")
+        return 1
+
+    origin_id = str(origin.get("id") or "")
+    versions = origin.get("versions")
+    versions = versions if isinstance(versions, dict) else {}
+    verdict = origin.get("verdict")
+    verdict = verdict if isinstance(verdict, dict) else {}
+    # La version cible du retour — fidèle au MIROIR (``_rollback_target``,
+    # updates.py:626-636) : le « from » du champ versions d'abord, sinon le
+    # from_version du verdict ; absente → « ? ». Le §13 et la garde
+    # (« retour vers ») partagent CE calcul, comme la ligne « cible ».
+    target_version = (str(versions.get("from") or "")
+                      or str(verdict.get("from_version") or "") or "?")
+
+    loss_lines = [
+        _ROLLBACK_LOSS_TEXT.format(version=target_version),
+        _ROLLBACK_VOLUMES_TEXT,
+    ]
+    if not confirm:
+        # Garde --confirm (miroir du 409 du Hub, updates.py:706-710) : la
+        # cible AVANT les pertes, puis la consigne — AUCUN POST /jobs (le
+        # résumé complet — origine, point — n'apparaît qu'après --confirm).
+        con.print(f"retour vers : {target_version}")
+        for line in loss_lines:
+            con.print(line)
+        con.print("relancez avec --confirm pour confirmer.")
+        return 2
+
+    # Résumé avant soumission (ruling 4 : --confirm fait foi sans prompt
+    # en plus, l'admin voit ce qui part et vers quelle version).
+    con.print(f"[bold]retour manuel de « {escape(subject)} » :[/bold]")
+    con.print(f"  origine : {origin_id} ({origin.get('kind') or '?'}, "
+              f"{versions.get('from') or '?'} → {versions.get('to') or '?'}, "
+              f"{origin.get('created_at') or '?'})")
+    con.print(f"  cible : version d'origine {target_version}")
+    con.print(f"  point de restauration : {origin.get('restore_point') or '?'}")
+    for line in loss_lines:
+        con.print(line)
+
+    verdict_seen: dict = {}
+    code = submit_and_follow(
+        con, client, kind="rollback", subject=subject,
+        request={"restore_of": origin_id},
+        dry_run=False, yes=yes, isatty=isatty,
+        on_verdict=verdict_seen.update,
+        success_states=frozenset({"rolled_back"}))
+    if code == 0:
+        # Ruling L4-2 : le point d'origine est COPIÉ, jamais déplacé —
+        # conservé après le retour, mais un nouveau retour attendra la
+        # prochaine mise à jour réussie (elle le purgera).
+        con.print("✓ point d'origine conservé — un nouveau retour ne sera "
+                  "possible qu'après la prochaine mise à jour réussie.")
+    elif verdict_seen.get("remedy"):
+        # Le suivi n'imprime que le detail du verdict ; un retour qui a
+        # échoué (``rollback_failed``) porte le remède du démon — procédure
+        # manuelle, le point de restauration est conservé — imprimé à sa
+        # suite, jamais doublon du rappel L4-2 ci-dessus (mutuellement
+        # exclusifs : 0 vs ≠ 0).
+        con.print(f"  [yellow]remède : "
+                  f"{escape(str(verdict_seen['remedy']))}[/yellow]")
+    return code
 
 
 def action_doctor(console=None, *, fix: bool = False, assume_yes: bool = False,
