@@ -7,7 +7,7 @@
 import json
 import os
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -318,3 +318,97 @@ def test_journal_runner_alive_matches_demon_contract(tmp_path):
     _note_runner(tmp_path, job["id"], os.getpid())
     assert jrn.runner_alive(tmp_path, job["id"]) is True
     assert jrn.runner_alive(tmp_path, "job-inconnu") is False
+
+
+# ── Durées par étape (Livraison 5, tâche 6 ; spec §15) ──────────────────────
+#
+# Les durées sont agrégées des événements au verdict — aucun événement
+# nouveau : le front (updates-model.js) lit {étape → secondes}, l'ordre des
+# clés étant l'ordre d'exécution, et écarte une valeur illisible.
+
+_T0 = datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def _event(seq: int, step: str | None, moment: datetime,
+           type: str = "state_changed") -> dict:
+    """Événement factice, même forme que ce qu'append_event écrit (ts ISO
+    UTC, seq croissant, step non nul pour un state_changed d'étape)."""
+    return {"ts": moment.isoformat(), "seq": seq, "type": type, "step": step}
+
+
+def test_aggregate_timings_orders_by_first_appearance():
+    """L'algorithme fixé (plan L5, tâche 6) : chaque intervalle [ts_i,
+    ts_next) dont l'étape est non nule crédite ts_next − ts_i au cumul du
+    step ; le dernier événement (le verdict) ne close rien ; arrondi à
+    0,1 s ; clés dans l'ordre de PREMIÈRE apparition — celui que le front
+    lit comme ordre d'exécution."""
+    events = [
+        _event(1, None, _T0, type="job_created"),
+        _event(2, "prechecks", _T0 + timedelta(seconds=0.5)),
+        _event(3, "fetch", _T0 + timedelta(seconds=15.86)),  # prechecks 15,36 → 15,4
+        _event(4, "build", _T0 + timedelta(seconds=20.86)),  # fetch 5,0
+        _event(5, "build", _T0 + timedelta(seconds=30.36)),  # build 9,5 ; verdict, borne
+    ]
+    timings = jrn.aggregate_step_timings(events)
+    assert timings == {"prechecks": 15.4, "fetch": 5.0, "build": 9.5}
+    assert list(timings) == ["prechecks", "fetch", "build"]
+
+
+def test_aggregate_timings_sums_repeated_steps():
+    """Un step répété (switch repris après coupure, rollback) CUMULE ses
+    intervalles — jamais un écrasement par la dernière valeur."""
+    events = [
+        _event(1, None, _T0, type="job_created"),
+        _event(2, "switch", _T0 + timedelta(seconds=10)),
+        _event(3, "rollback", _T0 + timedelta(seconds=20)),  # switch +10
+        _event(4, "switch", _T0 + timedelta(seconds=30)),    # rollback +10
+        _event(5, "switch", _T0 + timedelta(seconds=45)),    # switch +15 ; verdict, borne
+    ]
+    timings = jrn.aggregate_step_timings(events)
+    assert timings == {"switch": 25.0, "rollback": 10.0}
+    assert list(timings) == ["switch", "rollback"]
+
+
+def test_aggregate_timings_ignores_events_without_step():
+    """job_created, approval_reset… ne portent pas d'étape : aucun intervalle
+    ne leur est crédité — ni ouverture (leur propre step est nul) ni
+    clôture (ils ne sont que la borne du suivant, qui ne compte pas plus)."""
+    events = [
+        _event(1, None, _T0, type="job_created"),
+        _event(2, None, _T0 + timedelta(seconds=8), type="approval_reset"),
+        _event(3, "prechecks", _T0 + timedelta(seconds=15)),
+        _event(4, None, _T0 + timedelta(seconds=25), type="approval_reset"),
+        _event(5, None, _T0 + timedelta(seconds=40)),  # verdict sans étape : rien de plus
+    ]
+    assert jrn.aggregate_step_timings(events) == {"prechecks": 10.0}
+
+
+def test_record_timings_writes_job_json_without_new_event(tmp_path):
+    """Un job terminal : job.json['timings'] rempli depuis les événements,
+    events.jsonl INCHANGÉ (pas de set_state : aucun state_changed parasite),
+    et l'opération est idempotente."""
+    job = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, job["id"], "preparing", step="prechecks")
+    jrn.set_state(tmp_path, job["id"], "succeeded")
+    journal_dir = tmp_path / job["id"]
+    events_before = (journal_dir / jrn.EVENTS_FILE).read_bytes()
+    timings = jrn.record_timings(tmp_path, job["id"])
+    assert isinstance(timings, dict) and list(timings) == ["prechecks"]
+    assert timings["prechecks"] >= 0.0
+    assert jrn.read_job(tmp_path, job["id"])["timings"] == timings
+    assert (journal_dir / jrn.EVENTS_FILE).read_bytes() == events_before
+    assert jrn.record_timings(tmp_path, job["id"]) == timings       # idempotent
+    assert (journal_dir / jrn.EVENTS_FILE).read_bytes() == events_before
+
+
+def test_record_timings_leaves_non_terminal_job_untouched(tmp_path):
+    """Un job non terminal (running) : None, job.json et events.jsonl tels
+    quels — les durées ne s'écrivent qu'au verdict, qui en est la borne."""
+    job = jrn.create_job(tmp_path, kind="hub", subject="hub", request={})
+    jrn.set_state(tmp_path, job["id"], "running", step="switch")
+    journal_dir = tmp_path / job["id"]
+    job_before = (journal_dir / jrn.JOB_FILE).read_bytes()
+    events_before = (journal_dir / jrn.EVENTS_FILE).read_bytes()
+    assert jrn.record_timings(tmp_path, job["id"]) is None
+    assert (journal_dir / jrn.JOB_FILE).read_bytes() == job_before
+    assert (journal_dir / jrn.EVENTS_FILE).read_bytes() == events_before
