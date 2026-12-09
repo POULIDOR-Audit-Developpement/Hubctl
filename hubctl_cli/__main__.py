@@ -14,7 +14,7 @@ from hubctl_cli.actions import (
     action_start_all, action_stop_all, action_restart, action_update_all, action_update,
     action_atelier, action_atelier_close_all, action_bootstrap, action_vpn,
     action_doctor, action_repair, action_uninstall, action_app_install, action_app_remove,
-    action_apps_scan,
+    action_apps_scan, action_rollback,
 )
 from hubctl_cli.canvas import Canvas
 from hubctl_cli.coffre import Vault
@@ -108,6 +108,37 @@ def build_parser() -> argparse.ArgumentParser:
                                default=False,
                                help="Sans cible : afficher la source configurée "
                                     "(la valeur du PAT n'est jamais affichée)")
+
+    # rollback — retour manuel (livraison 5, tâche 5) : depuis le dernier
+    # point de restauration conservé, le même moteur que le centre (spec
+    # §13). Sans --confirm : les pertes seulement, rien n'est soumis.
+    rollback_parser = sub.add_parser(
+        "rollback",
+        help="Retour manuel d'un sujet (hub ou app) depuis son dernier "
+             "point de restauration conservé — exige --confirm",
+        description=(
+            "Retour manuel — le même moteur que le centre de mises à jour.\n"
+            "\n"
+            "Formes :\n"
+            "  hubctl rollback hub               [--confirm] [--yes]\n"
+            "  hubctl rollback <slug>            [--confirm] [--yes]\n"
+            "\n"
+            "L'origine (dernière mise à jour réussie avec point conservé) est "
+            "lue dans le journal du démon ; sans --confirm, la commande "
+            "n'affiche que les pertes (§13) et ne soumet rien."),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    rollback_parser.add_argument("target", metavar="CIBLE",
+                                 help="hub | <slug de l'app>")
+    rollback_parser.add_argument("--confirm", dest="rollback_confirm",
+                                 action="store_true", default=False,
+                                 help="Confirmer le retour arrière (sans lui, "
+                                      "la commande affiche les pertes et ne "
+                                      "soumet rien)")
+    rollback_parser.add_argument("--yes", dest="rollback_yes",
+                                 action="store_true", default=False,
+                                 help="Parité avec update : un retour manuel "
+                                      "n'attend jamais d'approbation du "
+                                      "moteur")
 
     # engine — point d'entrée INTERNE du moteur de jobs (tâche 12) : le
     # démon lance chaque job dans un sous-processus neuf `hubctl engine
@@ -660,6 +691,20 @@ def _run(args) -> int:
                                  dry_run=global_dry_run, yes=args.update_yes)
         except Exception as e:
             print(f"❌ update a echoue : {e}")
+            return 1
+
+    if args.command == "rollback":
+        # Retour manuel (livraison 5) : même UX que update — la cible est
+        # résolue, l'origine lue dans le journal du démon, la soumission
+        # gardée par --confirm (aucun prompt en plus, ruling 4).
+        from rich.console import Console as RichConsole
+        console = RichConsole()
+        try:
+            return action_rollback(console, target=args.target,
+                                   confirm=args.rollback_confirm,
+                                   yes=args.rollback_yes)
+        except Exception as e:
+            print(f"❌ rollback a echoue : {e}")
             return 1
 
     if args.command == "doctor":

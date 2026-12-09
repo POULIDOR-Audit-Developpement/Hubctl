@@ -230,6 +230,24 @@ class EngineClient:
             return []
         return [event for event in events if isinstance(event, dict)]
 
+    def list_jobs(self, *, active: bool | None = None) -> list[dict]:
+        """Les derniers jobs du journal (livraison 5, tâche 5), du plus
+        récent au plus ancien — vue COMPACTE (``GET /jobs?compact=1`` : sans
+        ``log_tail``, le client n'a pas à payer 50 journaux par lecture ;
+        limite serveur 50 jobs). ``active=True`` : non terminaux seuls
+        (``&active=1``, combinable au compact). Un corps sans liste (démon
+        inattendu) rend une liste vide : l'appelant tranche sur une liste."""
+        query = "compact=1"
+        if active:
+            query += "&active=1"
+        status, body = self._request("GET", f"/jobs?{query}")
+        if status != 200 or not isinstance(body, dict):
+            raise EngineError(status, body)
+        jobs = body.get("jobs")
+        if not isinstance(jobs, list):
+            return []
+        return [job for job in jobs if isinstance(job, dict)]
+
     def approve(self, job_id: str, values: dict[str, str]) -> tuple[int, dict]:
         status, body = self._request("POST", f"/jobs/{job_id}/approve",
                                      payload={"values": dict(values)})
@@ -258,6 +276,37 @@ def connect() -> EngineClient:
     client = EngineClient(base, read_token())
     client.health()
     return client
+
+
+# ── Origine d'un retour manuel (livraison 5, tâche 5) ────────────────────────
+
+
+def find_last_rollback_origin(jobs: list[dict], subject: str) -> dict | None:
+    """Le job d'origine d'un retour manuel de ``subject``, ou ``None``.
+
+    Réplique exacte du ruling du centre (miroir Hub, ``_rollback_open``) :
+    parmi les jobs de CE sujet (la liste de :meth:`EngineClient.list_jobs`,
+    du plus récent au plus ancien), le DERNIER job TERMINAL fait foi —
+    rollback possible seulement s'il est ``succeeded`` ∧ ``kind`` ``app``/
+    ``hub`` ∧ ``restore_point`` conservé. Un ``kind=rollback`` plus vieux
+    dans l'historique n'est jamais une origine ; un retour réussi étant
+    alors le dernier terminal, il FERME le sujet jusqu'à la prochaine mise
+    à jour réussie (ruling L4-2 : un rollback ne s'annule pas, le point
+    d'origine reste conservé mais ne se soumet plus). La garde DISQUE du
+    démon (``restore/manifest.json``) reste la foi au moment de la
+    soumission : un point purgé entre la lecture et la soumission est un
+    refus 409 du moteur, restitué tel quel."""
+    for job in jobs:                       # plus récent d'abord
+        if str(job.get("subject") or "") != subject:
+            continue
+        if not engine_journal.is_terminal(str(job.get("state") or "")):
+            continue                       # un job actif ne fait pas foi
+        if (str(job.get("state") or "") == "succeeded"
+                and str(job.get("kind") or "") in ("app", "hub")
+                and str(job.get("restore_point") or "").strip()):
+            return job
+        return None                        # dernier terminal : non éligible
+    return None
 
 
 # ── Suivi d'un job : `update hub` et `update app` ───────────────────────────
@@ -378,7 +427,9 @@ def submit_and_follow(console, client: "EngineClient | None", *, kind: str,
                       dry_run: bool, yes: bool,
                       isatty: Callable[[], bool] | None = None,
                       render_plan: Callable[[dict], str] | None = None,
-                      on_verdict: Callable[[dict], None] | None = None
+                      on_verdict: Callable[[dict], None] | None = None,
+                      success_states: frozenset[str] = frozenset(
+                          {"succeeded"})
                       ) -> int:
     """Soumet un job au moteur et le suit jusqu'à son verdict — l'UNIQUE
     chemin du client (contrat tâche 15, étendu aux apps en livraison 2).
@@ -397,13 +448,21 @@ def submit_and_follow(console, client: "EngineClient | None", *, kind: str,
     installation y range son certificat et son coffre). Rien n'est remis
     sans état terminal : démon injoignable, soumission refusée, plan refusé.
 
+    ``success_states`` (livraison 5, tâche 5) : les états VAINQUEURS, ceux
+    qui rendent 0 — ``{"succeeded"}`` par défaut (mises à jour, comportement
+    inchangé) ; le retour manuel passe ``{"rolled_back"}``, seul état où
+    « défaire » a réussi. Hors vainqueur, la lecture reste celle des mises à
+    jour : un ``rolled_back`` (retour arrière automatique) rend 3, tout
+    autre état terminal 1.
+
     Soumet un job (``auto_approve = dry_run``), affiche le plan à
     l'approbation, demande les valeurs manquantes une à une si terminal
     (échec avec message sinon), confirme ``[O/n]`` au terminal (``--yes``
     requis sinon, sortie 2), approuve puis suit les événements jusqu'à
     l'état terminal. Étapes hôte → liste + ``sudo ./install.sh``, sortie 1
-    sans rien approuver. Retour : 0 ``succeeded``, 3 ``rolled_back``, 1
-    sinon ; démon injoignable ou ancien démon → message + consigne, 4.
+    sans rien approuver. Retour : 0 si l'état terminal est dans
+    ``success_states``, 3 ``rolled_back`` (hors vainqueurs), 1 sinon ;
+    démon injoignable ou ancien démon → message + consigne, 4.
     """
     con = console
     interactive = (isatty if isatty is not None else sys.stdin.isatty)()
@@ -527,7 +586,7 @@ def submit_and_follow(console, client: "EngineClient | None", *, kind: str,
         con.print(f"verdict : {state} — {detail}")
     if on_verdict is not None:
         on_verdict(verdict)
-    if state == "succeeded":
+    if state in success_states:
         return 0
     if state == "rolled_back":
         return 3
