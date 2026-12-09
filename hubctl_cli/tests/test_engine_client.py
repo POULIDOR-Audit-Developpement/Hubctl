@@ -671,6 +671,77 @@ def test_submit_and_follow_default_plan_is_the_hub_plan():
     assert rc == 0 and "plan : 4.10.0 → 4.11.0" in out.text
 
 
+# ── Le verdict du job remonte à l'appelant (livraison 3, tâche 1) ────────────
+# `hubctl app install` affiche l'état du certificat et du coffre que le JOB a
+# produits (``verdict.finalize``) : ``submit_and_follow`` remet le verdict du
+# job terminal à ``on_verdict`` — sans changer son contrat de retour (le code).
+
+
+def test_submit_and_follow_hands_the_verdict_to_on_verdict():
+    """Un job suivi jusqu'à son état terminal : ``on_verdict`` reçoit son
+    verdict, une fois — ici celui, complet, d'une installation."""
+    verdict = {"reason": "installed", "from_version": None, "to_version": "4.11.0",
+               "detail": "App monapp installée : 4.11.0", "remedy": None,
+               "finalize": {"cert": "ok", "coffre": "synced"}, "warnings": []}
+    fake = _fake_client()
+    fake.get_job = lambda job_id: {"id": job_id, "state": "succeeded",
+                                   "plan": fake.plan, "request": {}, "verdict": verdict}
+    seen = []
+    rc = client.submit_and_follow(_console(), fake, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False, yes=True,
+                                  isatty=lambda: False, on_verdict=seen.append)
+    assert rc == 0
+    assert seen == [verdict]
+
+
+def test_submit_and_follow_on_verdict_gets_an_empty_dict_without_verdict():
+    """Un job terminal sans verdict (annulé, coupé) : ``{}`` — jamais ``None`` :
+    l'appelant lit des clés."""
+    fake = _fake_client(states=["awaiting_approval", "cancelled"])
+    fake.get_job = lambda job_id: {"id": job_id, "state": "cancelled",
+                                   "plan": fake.plan, "request": {}, "verdict": None}
+    seen = []
+    rc = client.submit_and_follow(_console(), fake, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False, yes=True,
+                                  isatty=lambda: False, on_verdict=seen.append)
+    assert rc == 1
+    assert seen == [{}]
+
+
+def test_submit_and_follow_on_verdict_is_silent_without_a_terminal_state(monkeypatch):
+    """Aucun verdict n'est atteint — démon injoignable, soumission refusée,
+    plan refusé : ``on_verdict`` n'est pas appelé."""
+    seen = []
+
+    def unreachable():
+        raise client.EngineUnreachable("aucun démon (test)")
+
+    monkeypatch.setattr(client, "connect", unreachable)
+    rc = client.submit_and_follow(_console(), None, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False, yes=True,
+                                  isatty=lambda: False, on_verdict=seen.append)
+    assert rc == 4 and seen == []
+
+    class _Refusing(_SpyClient):
+        def create_job(self, kind, subject, **kw):
+            raise client.EngineError(400, {"erreur": "subject invalide"})
+
+    rc = client.submit_and_follow(_console(), _Refusing(), kind="app",
+                                  subject="invalide", request=_APP_REQUEST,
+                                  dry_run=False, yes=True, isatty=lambda: False,
+                                  on_verdict=seen.append)
+    assert rc == 1 and seen == []
+
+    typed = iter(["n"])
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(typed))
+    fake = _fake_client(states=["awaiting_approval"])
+    rc = client.submit_and_follow(_console(), fake, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False, yes=False,
+                                  isatty=lambda: True, on_verdict=seen.append)
+    assert rc == 1 and fake.cancelled and seen == []
+
+
 # ── Règle 8 : un secret ne voyage jamais dans une demande de job ─────────────
 # Le démon répond 400 à toute valeur (ou clé) secrète — à la soumission comme
 # à l'approbation. Pour un job d'app, la CLI donne la consigne utile (écrire

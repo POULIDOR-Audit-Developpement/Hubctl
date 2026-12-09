@@ -375,7 +375,8 @@ def submit_and_follow(console, client: "EngineClient | None", *, kind: str,
                       subject: str, request: dict | None,
                       dry_run: bool, yes: bool,
                       isatty: Callable[[], bool] | None = None,
-                      render_plan: Callable[[dict], str] | None = None
+                      render_plan: Callable[[dict], str] | None = None,
+                      on_verdict: Callable[[dict], None] | None = None
                       ) -> int:
     """Soumet un job au moteur et le suit jusqu'à son verdict — l'UNIQUE
     chemin du client (contrat tâche 15, étendu aux apps en livraison 2).
@@ -386,6 +387,13 @@ def submit_and_follow(console, client: "EngineClient | None", *, kind: str,
     corps) ; ``render_plan`` formate le plan du job à l'approbation (le plan
     Hub par défaut) ; ``client`` vaut ``None`` : le démon est découvert et
     authentifié ici.
+
+    ``on_verdict`` (livraison 3, tâche 1) : appelé avec le VERDICT du job
+    quand le suivi atteint un état terminal — ``{}`` s'il n'en a pas — avant
+    le retour, et une seule fois. Il ne change pas le contrat de retour : le
+    code seul dit l'issue, le verdict dit ce que le job a fait (une
+    installation y range son certificat et son coffre). Rien n'est remis
+    sans état terminal : démon injoignable, soumission refusée, plan refusé.
 
     Soumet un job (``auto_approve = dry_run``), affiche le plan à
     l'approbation, demande les valeurs manquantes une à une si terminal
@@ -510,10 +518,13 @@ def submit_and_follow(console, client: "EngineClient | None", *, kind: str,
                            app=app, folder=folder)
         return 1
 
-    verdict = dict(current.get("verdict") or {})
+    final = current.get("verdict")
+    verdict = dict(final) if isinstance(final, dict) else {}
     detail = verdict.get("detail") or current.get("error")
     if detail:
         con.print(f"verdict : {state} — {detail}")
+    if on_verdict is not None:
+        on_verdict(verdict)
     if state == "succeeded":
         return 0
     if state == "rolled_back":
