@@ -1,3 +1,25 @@
+## [0.31.0] - 9 décembre 2026
+
+### ⚡ Réglage « Source » côté démon, post-verdict d'installation dans le job, client consolidé (livraison 3)
+
+- **Réglage « Source »** : `GET /source` et `PUT /source` sur le démon —
+  l'URL et le PAT s'écrivent côté hôte (`update_source.json`,
+  `update_source.pat` en 0600, atomique) ; `GET /source` ne rend jamais la
+  valeur du PAT ; `PUT /source` refuse une URL non HTTPS ou à identifiants
+  incorporés. La CLI `--set-source` délègue à la même écriture (parité
+  CLI/démon prouvée par tests octets et mode).
+- **Post-verdict d'installation dans le job** : relance de l'api puis du
+  frontend (certificat de la CA du Hub : cert_sync au démarrage de l'api,
+  nginx charge les certificats au sien), synchronisation du coffre au mieux,
+  avertissements au verdict. La CLI `app install` n'agit plus après le
+  verdict (elle l'affiche). Variantes de clés historiques du `.env.example`
+  appliquées par le moteur ; `HOST_UID` par défaut = uid du processus moteur.
+- **Listes de jobs** : `GET /jobs?compact=1` (vues sans journal) et
+  `?active=1` (états non terminaux) — pour le miroir du Hub et le garde-fou
+  atelier.
+- La CLI `--set-source` délègue à `save_source_config` (mêmes contrôles que
+  le démon — fini le second écrivain sans validation).
+
 ## [0.30.0] - 8 décembre 2026
 
 ### ⚡ Mise à jour et installation des apps par le moteur transactionnel (livraison 2)
