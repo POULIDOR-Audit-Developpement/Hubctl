@@ -111,15 +111,16 @@ def test_run_job_unknown_id_returns_2(tmp_path):
 
 
 def test_run_job_wrong_kind_marks_failed(tmp_path):
-    """Un ``kind`` ni ``hub`` ni ``app`` (le retour manuel, livraison 4) :
-    ``failed`` et retour 1, sans verdict ni transaction."""
+    """Un ``kind`` hors du dispatch (``hub``, ``app`` et ``rollback`` sont
+    les trois gérés — le retour manuel depuis la livraison 4) : ``failed``
+    et retour 1, sans verdict ni transaction."""
     journal = tmp_path / "journal"
-    job = jrn.create_job(journal, kind="rollback", subject="monapp", request={})
+    job = jrn.create_job(journal, kind="autre", subject="monapp", request={})
     rc = engine.run_job(job["id"], state_root=tmp_path)
     assert rc == 1
     final = jrn.read_job(journal, job["id"])
     assert final["state"] == "failed"
-    assert "rollback" in str(final.get("error"))
+    assert "autre" in str(final.get("error"))
     assert final["verdict"] is None
 
 

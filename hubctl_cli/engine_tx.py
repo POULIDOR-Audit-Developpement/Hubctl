@@ -1979,13 +1979,20 @@ def check_health(tx: HubTx, *, expected: str) -> engine_proc.HealthResult:
 # ── Retour arrière automatique, base comprise (tâche 10, spéc §13) ────────────
 
 
-def rollback(tx: HubTx, *, cause: str) -> None:
+def rollback(tx: HubTx, *, cause: str, verdict_from: str | None = None,
+             verdict_to: str | None = None) -> None:
     """Retour arrière automatique : arrêt de la nouvelle version (``hub-db``
     reste debout), base restaurée proprement — connexions résiduelles
     terminées, puis ``DROP``/``CREATE`` et replay du dump avec code de
     retour vérifié (jamais de replay à vif) —, ``.env`` restauré, méta et
     sous-modules remis à leur état d'origine, images précédentes
     re-marquées, ``up -d``, porte de santé rejouée sur la version d'origine.
+
+    ``verdict_from``/``verdict_to`` : le voyage porté au verdict du succès —
+    par défaut (retour arrière automatique) les versions ``from``/``to`` de
+    la TRANSACTION avortée, lues dans le manifeste ; le retour MANUEL
+    (:func:`run_manual_rollback`) les fournit explicitement : il part de la
+    version d'origine défaite et rend la version d'origine.
 
     Issues : ``rolled_back`` (la restauration mécanique a réussi ET
     l'ancienne version repasse la porte de santé ; le point de restauration,
@@ -2018,8 +2025,10 @@ def rollback(tx: HubTx, *, cause: str) -> None:
         _rollback_failed(tx, cause, "", health=(from_version, health.detail))
         return
     _save(tx, "rolled_back",
-          verdict=_verdict("rolled_back", cause, from_version=from_version,
-                           to_version=to_version, remedy=None),
+          verdict=_verdict("rolled_back", cause,
+                           from_version=verdict_from or from_version,
+                           to_version=verdict_to or to_version,
+                           remedy=None),
           error=cause)
     _discard_restore_point(tx, manifest)
     # même libération que ``succeed`` (revue I3) : worktrees retirés des
@@ -2850,7 +2859,8 @@ def execute_app(tx: AppTx) -> int:
                   rollback=rollback_app, finish_dry_run=_finish_dry_run_app)
 
 
-def rollback_app(tx: AppTx, *, cause: str) -> None:
+def rollback_app(tx: AppTx, *, cause: str, verdict_from: str | None = None,
+                 verdict_to: str | None = None) -> None:
     """Retour arrière automatique d'une app (tâche 8, spéc §13) : arrêt du
     projet, base seule relancée puis restaurée proprement — connexions
     résiduelles terminées, ``DROP``/``CREATE`` et replay du dump avec code de
@@ -2858,6 +2868,11 @@ def rollback_app(tx: AppTx, *, cause: str) -> None:
     remis à son état d'origine (``checkout <branche>`` puis ``reset --hard``
     — retour arrière seul), images précédentes re-marquées, ``up -d``, porte
     de santé rejouée sur la version d'origine.
+
+    ``verdict_from``/``verdict_to`` : le voyage porté au verdict du succès —
+    par défaut (retour arrière automatique) les versions ``from``/``to`` de
+    la TRANSACTION avortée, lues dans le manifeste ; le retour MANUEL
+    (:func:`run_manual_rollback`) les fournit explicitement.
 
     Issues : ``rolled_back`` (la restauration mécanique a réussi ET
     l'ancienne version repasse la porte de santé ; le point de restauration,
@@ -2895,8 +2910,10 @@ def rollback_app(tx: AppTx, *, cause: str) -> None:
         _rollback_failed_app(tx, cause, "", health=(from_version, health.detail))
         return
     _save(tx, "rolled_back",
-          verdict=_verdict("rolled_back", cause, from_version=from_version,
-                           to_version=to_version, remedy=None),
+          verdict=_verdict("rolled_back", cause,
+                           from_version=verdict_from or from_version,
+                           to_version=verdict_to or to_version,
+                           remedy=None),
           error=cause)
     secrets = _pat_secrets(tx)
     _discard_restore_point(tx, manifest, secrets=secrets)
@@ -3053,6 +3070,122 @@ def _rollback_failed_app(tx: AppTx, cause: str, detail: str, *,
         repo_step=", remise du dépôt de l'app à son SHA d'origine "
                   "(git.branch et git.sha du manifeste)",
         health=health)
+
+
+# ── Retour manuel d'une mise à jour (livraison 4, spéc §13) ──────────────────
+#
+# Le Hub (miroir) soumet ``kind=rollback`` avec ``request.restore_of`` : le
+# job d'origine de la mise à jour à défaire, dont le point de restauration
+# est conservé. Le point d'origine n'est JAMAIS déplacé : il est COPIÉ sous
+# le ``job_dir`` du nouveau job — les primitives de restauration lisent
+# ``tx.job_dir/"restore"`` (:func:`_read_manifest`, dump, ``env.bak``) — puis
+# le flux de restauration EXISTANT est rejoué depuis cette copie (aucune
+# nouvelle primitive : :func:`rollback` pour le Hub, :func:`rollback_app`
+# pour une app). Un retour manuel réussi ne consomme que la copie
+# (:func:`_discard_restore_point` ne touche que ``tx.job_dir``) : le point
+# d'origine reste « le précédent », purgé par la prochaine mise à jour
+# réussie du sujet (rétention = 1, ruling mainteneur du 09/12) — la purge,
+# appelée seulement par ``succeed``/``succeed_app``, est INCHANGÉE.
+
+
+def rollback_tx(*, parc_root: Path, state_root: Path, job: dict, run,
+                probe, host_check, budgets, dry_run: bool) -> BaseTx:
+    """Transaction d'un retour manuel (entrée ``"rollback"`` du dispatch) :
+    :class:`HubTx` ou :class:`AppTx` selon le kind du job d'origine
+    (``request.restore_of``) — le kind du job lui-même ne dit que
+    « rollback », c'est l'ORIGINE qui porte la mécanique à rejouer.
+    Origine illisible → :class:`AppTx` : rien n'est lancé, le pilote conclut
+    ``rollback_failed`` avant toute commande."""
+    origin_id = str((job.get("request") or {}).get("restore_of") or "")
+    origin_kind = ""
+    if origin_id:
+        try:
+            origin_kind = str(engine_journal.read_job(
+                engine_journal.journal_root(state_root), origin_id
+            ).get("kind") or "")
+        except engine_journal.JobNotFoundError:
+            origin_kind = ""
+    cls = HubTx if origin_kind == "hub" else AppTx
+    return cls(parc_root=parc_root, state_root=state_root, job=job, run=run,
+               probe=probe, host_check=host_check, budgets=budgets,
+               dry_run=dry_run)
+
+
+def _copy_restore_point(tx: BaseTx, origin_id: str) -> None:
+    """Copie le point de restauration du job d'origine sous le ``job_dir`` de
+    CE job — ``TxError("rollback")`` s'il n'a plus de point conservé (le
+    disque a pu bouger entre la garde de soumission et l'exécution : une
+    mise à jour réussie du même sujet purge les points antérieurs). Une
+    reprise repart propre : la copie partielle d'un essai précédent est
+    remplacée — jamais un mélange de deux points."""
+    origin = engine_journal.job_dir(tx.journal_root, origin_id) / "restore"
+    if not (origin / "manifest.json").is_file():
+        raise TxError("rollback",
+                      f"le job d'origine {origin_id} n'a plus de point de "
+                      "restauration conservé")
+    target = tx.job_dir / "restore"
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(origin, target)
+
+
+def run_manual_rollback(tx: BaseTx, origin_job: dict) -> int:
+    """Retour manuel d'une mise à jour (``kind=rollback``, livraison 4) :
+    copie le ``restore/`` du job d'origine sous CE job puis rejoue le flux
+    de restauration de son kind — :func:`rollback` pour le Hub,
+    :func:`rollback_app` pour une app. Le verdict dit le VOYAGE du retour :
+    ``from_version`` = la version d'où il part (le ``to_version`` d'origine),
+    ``to_version`` = la version d'origine retrouvée ; le détail nomme la mise
+    à jour défaite. La porte de santé est rejouée avec la version d'origine
+    attendue (lue dans la copie du manifeste, par le flux existant). Retourne
+    3 si ``rolled_back``, 1 sinon — ``rollback_failed`` : copie impossible,
+    mécanique en échec ou porte de santé non repassée ; la copie reste alors
+    consultable, le point d'origine aussi."""
+    origin_id = str(origin_job.get("id") or "")
+    cause = f"retour manuel depuis la mise à jour {origin_id}"
+    replay_hub = str(origin_job.get("kind") or "") == "hub"
+    try:
+        _copy_restore_point(tx, origin_id)
+    except TxError as error:
+        (_rollback_failed if replay_hub else _rollback_failed_app)(
+            tx, cause, error.detail or error.reason)
+        return 1
+    versions = dict((_read_manifest(tx) or {}).get("versions") or {})
+    replay = rollback if replay_hub else rollback_app
+    replay(tx, cause=cause,
+           verdict_from=versions.get("to"),   # d'où PART ce retour
+           verdict_to=versions.get("from"))   # la version d'origine retrouvée
+    return 3 if str(tx.job.get("state")) == "rolled_back" else 1
+
+
+def execute_manual_rollback(tx: BaseTx) -> int:
+    """Pilote un job ``kind=rollback`` (dispatch du moteur) : retrouve le job
+    d'origine (``request.restore_of``) puis :func:`run_manual_rollback`. Une
+    requête d'app sans identité complète — l'identité de l'origine n'a pas pu
+    être reprise — ne lance RIEN (même le projet compose de l'app serait
+    inconnu). Origine introuvable à l'exécution (elle était gardée à la
+    soumission, le disque a pu bouger) → ``rollback_failed`` explicite,
+    jamais une trace Python."""
+    request = dict(tx.job.get("request") or {})
+    origin_id = str(request.get("restore_of") or "")
+    cause = f"retour manuel depuis la mise à jour {origin_id or 'inconnue'}"
+    if isinstance(tx, AppTx):
+        problem = app_request_problem(request)
+        if problem is not None:
+            _rollback_failed(tx, cause, problem.detail or problem.reason)
+            return 1
+    origin = None
+    if origin_id:
+        try:
+            origin = engine_journal.read_job(tx.journal_root, origin_id)
+        except engine_journal.JobNotFoundError:
+            origin = None
+    if origin is None:
+        _rollback_failed(
+            tx, cause,
+            f"le job d'origine {origin_id!r} est introuvable : son point de "
+            "restauration n'est plus disponible")
+        return 1
+    return run_manual_rollback(tx, origin)
 
 
 # ── Installation d'une app (livraison 2, tâche 9, spéc §12) ──────────────────
