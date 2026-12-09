@@ -674,11 +674,13 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
       moteur ; la racine d'état est le parent du ``journal_root`` ;
     - un retour manuel (``kind="rollback"``, livraison 4) est gardé AVANT
       toute écriture (cf. :func:`_refuse_rollback_request`) : ``restore_of``
-      absent → 400 ; job d'origine inconnu ou sans point de restauration
-      conservé → 409 ; un job ACTIF du sujet → 409 (garde de file, validation
-      L4 : la fenêtre « runner mort » est close avant le balayage
-      ``recover_jobs``). Accepté, le job porte en plus l'identité de l'app
-      d'origine dans sa demande (le payload doit tout porter, spec §7-0) ;
+      absent → 400 ; ``dry_run``/``auto_approve`` → 400 (ni simulation ni
+      approbation sur un retour manuel) ; job d'origine inconnu ou sans
+      point de restauration conservé → 409 ; un job ACTIF du sujet → 409
+      (garde de file, validation L4 : la fenêtre « runner mort » est close
+      avant le balayage ``recover_jobs``). Accepté, le job porte en plus
+      l'identité de l'app d'origine dans sa demande (le payload doit tout
+      porter, spec §7-0) ;
     - sinon, toute demande d'attente dépassée du même sujet (``queued``,
       ``awaiting_approval``, ``blocked_host_step``, ``interrupted``) est
       ``cancelled`` et son espace de travail supprimé ;
@@ -753,6 +755,9 @@ def _refuse_rollback_request(root: Path, subject: str,
     AVANT toute écriture — ``(code, payload)`` pour refuser, ``None`` pour
     passer :
 
+    - ``dry_run`` et ``auto_approve`` : un retour manuel n'a NI simulation
+      NI approbation à obtenir → 400 (revue finale) — un drapeau accepté
+      puis ignoré ferait croire à une restauration simulée ;
     - ``request.restore_of`` : l'identifiant du job d'origine — absent ou
       vide → ``(400, {"erreur": …})`` ; job inconnu du journal → 409 ;
     - le point de restauration de l'origine doit être conservé
@@ -762,6 +767,12 @@ def _refuse_rollback_request(root: Path, subject: str,
       déjà mort, le sujet n'est pas dans un état où le défaire a un sens —
       409 (garde de file, validation L4 : la fenêtre « runner mort » est
       close avant le balayage ``recover_jobs``)."""
+    flags = ", ".join(name for name in ("dry_run", "auto_approve")
+                      if bool(request.get(name)))
+    if flags:
+        return (400, {"erreur": f"un retour manuel n'a ni simulation ni "
+                                f"approbation à obtenir : {flags} refusé(s) "
+                                "sur kind=rollback"})
     origin_id = str(request.get("restore_of") or "")
     if not origin_id:
         return (400, {"erreur": 'body JSON invalide : {"restore_of": '

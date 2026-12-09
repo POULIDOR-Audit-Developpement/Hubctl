@@ -954,6 +954,65 @@ def test_create_job_refuses_unknown_restore_of(server, port):
     assert [job["id"] for job in jrn.list_jobs(server.journal_root)] == [nu["id"]]
 
 
+def test_create_job_refuses_dry_run_and_auto_approve_on_rollback(server, port):
+    """Un retour manuel n'a ni simulation ni approbation à obtenir (revue
+    finale, Important 1) : ``dry_run`` ou ``auto_approve`` à true → 400 AVANT
+    toute écriture — jamais une restauration destructive lancée sous un
+    drapeau qui affirme le contraire."""
+    origin = _origin_with_restore_point(server)
+    for drapeau in ("dry_run", "auto_approve"):
+        body = {"kind": "rollback", "subject": "hub",
+                "restore_of": origin["id"], drapeau: True}
+        code, payload = _request(port, "POST", "/jobs", body=body)
+        assert code == 400, (drapeau, payload)
+        assert "retour manuel" in payload["erreur"]
+        assert drapeau in payload["erreur"]
+    # rien d'écrit : le seul job du journal est le job d'origine
+    assert [job["id"] for job in jrn.list_jobs(server.journal_root)] \
+        == [origin["id"]]
+
+
+def test_create_job_crosschecks_the_origin_subject(server, port):
+    """Recoupement du sujet (revue finale, T1-2) : un POST artisanal dont le
+    sujet ne correspond pas au job d'origine → 400 — la garde de file (pas
+    de job actif du sujet) ne peut plus être contournée par un sujet
+    incohérent. Cohérent, le même retour passe."""
+    origin = _origin_with_restore_point(server)      # job d'origine du « hub »
+    code, payload = _request(port, "POST", "/jobs",
+                             body={"kind": "rollback", "subject": "autre",
+                                   "restore_of": origin["id"]})
+    assert code == 400 and "ne correspond pas" in payload["erreur"]
+    # rien d'écrit : le seul job du journal est le job d'origine
+    assert [job["id"] for job in jrn.list_jobs(server.journal_root)] \
+        == [origin["id"]]
+
+    # le même retour, au bon sujet : accepté
+    code, payload = _request(port, "POST", "/jobs",
+                             body={"kind": "rollback", "subject": "hub",
+                                   "restore_of": origin["id"]})
+    assert code == 202, payload
+
+
+def test_create_job_refuses_rollback_of_a_rollback(server, port):
+    """Une origine qui n'est pas une mise à jour → 409 (revue finale,
+    Minor 2) : un retour ÉCHOUÉ garde sa copie — soumettre « le retour de ce
+    retour » conclurait côté Hub un ``rollback_failed`` au remède mensonger ;
+    le job d'origine d'un retour manuel est TOUJOURS une mise à jour."""
+    echoue = jrn.create_job(server.journal_root, kind="rollback",
+                            subject="hub", request={"restore_of": "x"})
+    jrn.set_state(server.journal_root, echoue["id"], "rollback_failed")
+    restore = server.journal_root / echoue["id"] / "restore"
+    restore.mkdir(parents=True)
+    (restore / "manifest.json").write_text("{}", encoding="utf-8")
+    code, payload = _request(port, "POST", "/jobs",
+                             body={"kind": "rollback", "subject": "hub",
+                                   "restore_of": echoue["id"]})
+    assert code == 409 and "mise à jour" in payload["detail"]
+    # rien de créé : le seul job du journal est le retour échoué
+    assert [job["id"] for job in jrn.list_jobs(server.journal_root)] \
+        == [echoue["id"]]
+
+
 def test_create_job_accepts_rollback_with_kept_restore_point(server, port):
     """Un retour manuel dont l'origine existe et garde son point de
     restauration est accepté : job ``queued`` ``kind=rollback`` portant
