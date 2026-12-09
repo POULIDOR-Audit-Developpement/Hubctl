@@ -760,6 +760,10 @@ def _refuse_rollback_request(root: Path, subject: str,
       puis ignoré ferait croire à une restauration simulée ;
     - ``request.restore_of`` : l'identifiant du job d'origine — absent ou
       vide → ``(400, {"erreur": …})`` ; job inconnu du journal → 409 ;
+      job connu mais d'un AUTRE sujet que ``subject`` → 400 (revue finale,
+      T1-2 : la garde de file ne se contourne pas en nommant un sujet sans
+      job actif — la restauration d'un sujet ne part que du job de CE
+      sujet) ;
     - le point de restauration de l'origine doit être conservé
       (``restore/manifest.json`` lisible) : c'est LUI que le job copiera —
       sinon 409 (une mise à jour réussie du sujet a pu le purger) ;
@@ -778,13 +782,17 @@ def _refuse_rollback_request(root: Path, subject: str,
         return (400, {"erreur": 'body JSON invalide : {"restore_of": '
                                 '"<id du job d\'origine>"} attendu'})
     try:
-        engine_journal.read_job(root, origin_id)
+        origin = engine_journal.read_job(root, origin_id)
     except ValueError:
         return (400, {"erreur": "restore_of invalide : identifiant de job "
                                 "attendu"})
     except engine_journal.JobNotFoundError:
         return (409, {"detail": f"le job d'origine {origin_id} est inconnu "
                                 "du journal"})
+    if str(origin.get("subject") or "") != subject:
+        return (400, {"erreur": f"le sujet {subject!r} ne correspond pas au "
+                                f"job d'origine {origin_id} "
+                                f"({origin.get('subject')!r})"})
     if not (engine_journal.job_dir(root, origin_id) / "restore"
             / "manifest.json").is_file():
         return (409, {"detail": f"le job d'origine {origin_id} n'a pas de "
