@@ -475,6 +475,28 @@ def test_update_hub_busy_job_reports_and_returns_1():
     assert "déjà en cours" in out.text
 
 
+def test_409_with_daemon_detail_without_job_shows_the_detail():
+    """409 non-busy (``detail`` du démon SANS ``job`` — origine inconnue,
+    point purgé, cycle de réparation…) : le message PRÉCIS du démon fait
+    foi, pas le générique « un job est déjà en cours » — lequel reste
+    réservé au 409 busy (payload avec ``job``), à l'octet près."""
+    class _NonBusy(_FakeClient):
+        def create_job(self, kind, subject, *, dry_run=False,
+                       auto_approve=False):
+            self.created = {"kind": kind, "subject": subject,
+                            "dry_run": dry_run, "auto_approve": auto_approve}
+            return 409, {"detail": "point de restauration purgé"}
+
+    fake = _NonBusy()
+    out = _console()
+    assert client.submit_and_follow(out, fake, kind="hub", subject="hub",
+                                    request=None, dry_run=False,
+                                    yes=True) == 1
+    assert fake.approved is False
+    assert "point de restauration purgé" in out.text
+    assert "déjà en cours" not in out.text
+
+
 def test_unreachable_daemon_returns_4_with_remedy(monkeypatch):
     """Démon injoignable → message avec la consigne de diagnostic, retour 4."""
     def unreachable():

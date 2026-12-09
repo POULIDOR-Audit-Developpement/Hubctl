@@ -501,6 +501,16 @@ def submit_and_follow(console, client: "EngineClient | None", *, kind: str,
         return 1
     if code == 409:
         job = (payload.get("job") or {}) if isinstance(payload, dict) else {}
+        if not job and isinstance(payload, dict):
+            # 409 NON-busy : le démon a refusé pour une raison propre
+            # (origine inconnue, point purgé, cycle de réparation…) — son
+            # ``detail`` (ou ``erreur``) fait foi ; le message générique
+            # reste réservé à la garde de file (payload avec ``job``).
+            reason = str(payload.get("detail")
+                         or payload.get("erreur") or "").strip()
+            if reason:
+                con.print(f"✗ {reason}")
+                return 1
         con.print("✗ un job est déjà en cours : "
                   f"{job.get('id') or '?'} ({job.get('state') or '?'}) — "
                   "attendez sa fin avant d'en soumettre un autre.")

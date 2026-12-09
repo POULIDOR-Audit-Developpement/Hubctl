@@ -625,13 +625,23 @@ class _RollbackClient(_SpyClient):
     journal (jobs du plus récent au plus ancien) et ``create_job`` accepte
     ``create_code=409`` (garde de file du moteur : job actif du sujet)."""
 
-    def __init__(self, jobs, *, states=None, create_code: int = 202):
+    def __init__(self, jobs, *, states=None, create_code: int = 202,
+                 verdicts: dict[str, dict] | None = None):
         super().__init__(
             None,
             states=states if states is not None
             else ["preparing", "rolling_back", "rolled_back"])
         self._jobs = list(jobs)
         self.create_code = create_code
+        self.verdicts = dict(verdicts or {})   # état → champs du verdict
+
+    def get_job(self, job_id):
+        self.calls.append(f"get:{job_id}")
+        state = self.states.pop(0) if self.states else "succeeded"
+        verdict = {"detail": f"verdict : {state}"}
+        verdict.update(self.verdicts.get(state) or {})
+        return {"id": job_id, "state": state, "plan": self.plan,
+                "request": {}, "verdict": verdict}
 
     def list_jobs(self, *, active=None):
         return list(self._jobs)
@@ -662,8 +672,10 @@ def _job_view(job_id, *, kind="app", subject="monapp", state="succeeded",
 
 
 def test_rollback_without_confirm_refuses_with_loss_text(tmp_path, monkeypatch):
-    """Sans --confirm : le texte §13 exact (pertes, volumes NON restaurés)
-    et la consigne, retour 2 — AUCUN job soumis au moteur."""
+    """Sans --confirm : la cible (« retour vers »), le texte §13 exact REMPLI
+    à la version cible (pas l'id de job — comme le centre,
+    ``rollbackConfirmText``) et la consigne, retour 2 — AUCUN job soumis au
+    moteur ; l'id de l'origine n'apparaît qu'au résumé post-``--confirm``."""
     fx = helpers.make_app_parc(tmp_path)
     _park(monkeypatch, fx)
     fake = _RollbackClient(
@@ -673,11 +685,36 @@ def test_rollback_without_confirm_refuses_with_loss_text(tmp_path, monkeypatch):
                                  yes=True, client=fake)
     text = _console_text(out)
     assert rc == 2 and fake.created == []          # aucun POST /jobs
+    assert ("retour vers : 4.10.0" in text
+            and text.index("retour vers : 4.10.0")
+            < text.index("la base et la configuration"))
     assert ("la base et la configuration reviennent à l'état d'avant la mise "
-            "à jour job-origine ; ce qui a été écrit depuis est perdu ; "
+            "à jour 4.10.0 ; ce qui a été écrit depuis est perdu ; "
             "indisponibilité ~1-2 min") in text
     assert "les volumes (uploads/storage) ne sont pas restaurés." in text
     assert "relancez avec --confirm pour confirmer." in text
+    assert "job-origine" not in text               # l'id reste au résumé
+
+
+def test_rollback_target_prefers_versions_from_over_verdict(
+        tmp_path, monkeypatch):
+    """La cible suit le MIROIR (``_rollback_target``, updates.py:626-636) :
+    le « from » du champ ``versions`` d'abord, sinon le ``from_version`` du
+    verdict — versions.from=4.10.0 gagne sur verdict.from_version=9.9.9, à
+    la garde (« retour vers ») comme au §13."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    job = _job_view("job-origine", restore_point="/r/job-origine")
+    job["versions"] = {"from": "4.10.0", "to": "4.11.0"}
+    job["verdict"] = {"from_version": "9.9.9", "detail": "ok"}
+    fake = _RollbackClient([job])
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=False,
+                                 yes=True, client=fake)
+    text = _console_text(out)
+    assert rc == 2
+    assert "retour vers : 4.10.0" in text
+    assert "9.9.9" not in text
 
 
 def test_rollback_without_restore_point_refuses(tmp_path, monkeypatch):
@@ -742,6 +779,27 @@ def test_rollback_submits_kind_rollback_with_restore_of(tmp_path, monkeypatch):
     assert "4.10.0 → 4.11.0" in text
     assert "version d'origine 4.10.0" in text
     assert "/r/job-origine" in text
+
+
+def test_rollback_failed_prints_verdict_remedy(tmp_path, monkeypatch):
+    """Verdict ``rollback_failed`` : retour 1 ET le remède du démon (« procédure
+    manuelle : le point de restauration est conservé… ») est affiché — le
+    suivi seul n'imprime que le detail du verdict, jamais son remède."""
+    fx = helpers.make_app_parc(tmp_path)
+    _park(monkeypatch, fx)
+    fake = _RollbackClient(
+        [_job_view("job-origine", restore_point="/r/job-origine")],
+        states=["preparing", "rolling_back", "rollback_failed"],
+        verdicts={"rollback_failed": {
+            "remedy": "procédure manuelle : le point de restauration est "
+                      "conservé sous /restore — replay du dump via psql"}})
+    out = _console()
+    rc = actions.action_rollback(out, target="monapp", confirm=True,
+                                 yes=True, client=fake)
+    text = _console_text(out)
+    assert rc == 1
+    assert "rollback_failed" in text               # le verdict (suivi)
+    assert "procédure manuelle" in text            # son remède (rappel)
 
 
 def test_rollback_reports_active_job(tmp_path, monkeypatch):

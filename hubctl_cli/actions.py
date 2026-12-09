@@ -3470,10 +3470,12 @@ def action_update_all(console=None, *, dry_run: bool = False) -> None:
 
 # Le §13 du design, à l'octet près (contrainte globale du plan L5) : le texte
 # de pertes accompagne la garde --confirm ET le run confirmé — la commande
-# est destructive, l'admin la lit avant chaque soumission.
+# est destructive, l'admin la lit avant chaque soumission. {version} est la
+# version cible (le « retour vers », miroir ``_rollback_target``) — le
+# centre remplit X pareil (``rollbackConfirmText``, updates-model.js).
 _ROLLBACK_LOSS_TEXT = (
     "la base et la configuration reviennent à l'état d'avant la mise à "
-    "jour {origin_id} ; ce qui a été écrit depuis est perdu ; "
+    "jour {version} ; ce qui a été écrit depuis est perdu ; "
     "indisponibilité ~1-2 min")
 _ROLLBACK_VOLUMES_TEXT = (
     "les volumes (uploads/storage) ne sont pas restaurés.")
@@ -3507,8 +3509,9 @@ def action_rollback(console, *, target: str, confirm: bool, yes: bool = False,
     possible qu'après la prochaine mise à jour réussie.
 
     Retour : 0 retour réussi, 1 refus (identité, origine, garde de file,
-    verdict ``rollback_failed`` — le verdict et son remède sont déjà
-    affichés par le suivi), 2 sans ``--confirm``, 4 moteur injoignable.
+    verdict ``rollback_failed`` — le verdict est affiché par le suivi et
+    son remède est rappelé à sa suite), 2 sans ``--confirm``, 4 moteur
+    injoignable.
     """
     con = console or _console
     if target == "hub":
@@ -3555,16 +3558,22 @@ def action_rollback(console, *, target: str, confirm: bool, yes: bool = False,
     versions = versions if isinstance(versions, dict) else {}
     verdict = origin.get("verdict")
     verdict = verdict if isinstance(verdict, dict) else {}
-    target_version = (str(verdict.get("from_version") or "")
-                      or str(versions.get("from") or "") or "?")
+    # La version cible du retour — fidèle au MIROIR (``_rollback_target``,
+    # updates.py:626-636) : le « from » du champ versions d'abord, sinon le
+    # from_version du verdict ; absente → « ? ». Le §13 et la garde
+    # (« retour vers ») partagent CE calcul, comme la ligne « cible ».
+    target_version = (str(versions.get("from") or "")
+                      or str(verdict.get("from_version") or "") or "?")
 
     loss_lines = [
-        _ROLLBACK_LOSS_TEXT.format(origin_id=origin_id),
+        _ROLLBACK_LOSS_TEXT.format(version=target_version),
         _ROLLBACK_VOLUMES_TEXT,
     ]
     if not confirm:
-        # Garde --confirm (miroir du 409 du Hub, updates.py:706-710) :
-        # les pertes puis la consigne — AUCUN POST /jobs.
+        # Garde --confirm (miroir du 409 du Hub, updates.py:706-710) : la
+        # cible AVANT les pertes, puis la consigne — AUCUN POST /jobs (le
+        # résumé complet — origine, point — n'apparaît qu'après --confirm).
+        con.print(f"retour vers : {target_version}")
         for line in loss_lines:
             con.print(line)
         con.print("relancez avec --confirm pour confirmer.")
@@ -3581,10 +3590,12 @@ def action_rollback(console, *, target: str, confirm: bool, yes: bool = False,
     for line in loss_lines:
         con.print(line)
 
+    verdict_seen: dict = {}
     code = submit_and_follow(
         con, client, kind="rollback", subject=subject,
         request={"restore_of": origin_id},
         dry_run=False, yes=yes, isatty=isatty,
+        on_verdict=verdict_seen.update,
         success_states=frozenset({"rolled_back"}))
     if code == 0:
         # Ruling L4-2 : le point d'origine est COPIÉ, jamais déplacé —
@@ -3592,6 +3603,14 @@ def action_rollback(console, *, target: str, confirm: bool, yes: bool = False,
         # prochaine mise à jour réussie (elle le purgera).
         con.print("✓ point d'origine conservé — un nouveau retour ne sera "
                   "possible qu'après la prochaine mise à jour réussie.")
+    elif verdict_seen.get("remedy"):
+        # Le suivi n'imprime que le detail du verdict ; un retour qui a
+        # échoué (``rollback_failed``) porte le remède du démon — procédure
+        # manuelle, le point de restauration est conservé — imprimé à sa
+        # suite, jamais doublon du rappel L4-2 ci-dessus (mutuellement
+        # exclusifs : 0 vs ≠ 0).
+        con.print(f"  [yellow]remède : "
+                  f"{escape(str(verdict_seen['remedy']))}[/yellow]")
     return code
 
 
