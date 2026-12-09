@@ -1,3 +1,56 @@
+## [0.33.0] - 10 décembre 2026
+
+### 📣 Pour les utilisateurs
+- **Ajouté** : `hubctl rollback <app|hub> --confirm` — le retour arrière d'une
+  mise à jour se fait désormais aussi depuis le terminal, avec le même parcours
+  que `hubctl update` : résumé avant confirmation (origine, version retrouvée,
+  point de restauration), texte réglementaire de perte de données, suivi en
+  direct, verdict détaillé. Sans point de restauration conservé, la commande
+  refuse avec le remède ; après un retour réussi, le point d'origine est
+  conservé jusqu'à la prochaine mise à jour réussie.
+- **Ajouté** : les durées par étape (préparation, récupération, construction,
+  bascule…) sont désormais mesurées et affichées par le centre de mises à jour
+  pour chaque mise à jour.
+- **Amélioré** : en cas de retour arrière en échec, la CLI affiche la procédure
+  manuelle complète (le point de restauration est conservé).
+- **Corrigé** : les refus précis du moteur (origine inconnue, point purgé,
+  cycle de réparation en cours) sont affichés tels quels au lieu du message
+  générique « un job est déjà en cours ».
+
+### ⚡ CLI `hubctl rollback <app|hub> --confirm` (livraison 5)
+- `EngineClient.list_jobs` (`GET /jobs?compact=1`) et
+  `find_last_rollback_origin` : sélection du dernier job terminal du sujet,
+  retour possible seulement si `succeeded`, kind app/hub et point conservé —
+  réplique exacte du `can_rollback` du miroir Hub (`_rollback_open`) ; un
+  sujet fermé par un retour réussi refuse avec remède (ruling L4-2).
+- `action_rollback` : résolution d'identité comme `update app`
+  (`resolve_app_update_identity`, `hub` sans résolution), garde `--confirm`
+  explicite (texte §13 verbatim rempli à la version cible + volumes non
+  restaurés, exit 2 sans aucun POST), résumé origine/cible/point avant
+  soumission, `kind=rollback` + `restore_of` avec `dry_run`/`auto_approve`
+  toujours falsy (fix 6129a8b), suivi `submit_and_follow` avec le nouveau
+  paramètre `success_states` (défaut inchangé : `rolled_back` reste 3 pour une
+  mise à jour, devient 0 pour un rollback).
+- Rappel post-succès : point d'origine conservé, nouveau retour impossible
+  avant la prochaine mise à jour réussie ; sur `rollback_failed`, le remède du
+  verdict (procédure manuelle) est rappelé à la suite du verdict.
+- 409 non-busy du démon (origine inconnue, point purgé, réparation nocturne) :
+  le message précis du démon est affiché ; le 409 job actif garde son message.
+- Câblage argparse : sous-parseur `rollback {hub,<slug>} [--confirm] [--yes]`.
+
+### ⚡ Durées par étape (§15)
+- `aggregate_step_timings` + `record_timings` (`engine_journal.py`) :
+  agrégation des événements `events.jsonl` au verdict —
+  `{étape → durée en secondes}`, ordre d'exécution conservé (première
+  apparition), steps répétés cumulés, arrondi 0,1 s, tolérant aux horodatages
+  illisibles (l'intervalle est écarté, jamais d'exception).
+- Branchement dans `run_job` après le verdict et avant la passation de témoin :
+  `job.json["timings"]` est rempli sans aucun événement journalisé
+  (idempotent, déterministe) ; échecs très précoces → `{}` (dégradation sobre
+  déjà gérée par le centre).
+- L'ordre des clés traverse le miroir du Hub jusqu'au front (colonne SQL
+  `json`, jamais `jsonb` — vérifié modèle + migration 074).
+
 ## [0.32.0] - 9 décembre 2026
 
 ### ⚡ Retour manuel d'une mise à jour — `kind=rollback` (livraison 4)
