@@ -96,7 +96,11 @@ def run_job(job_id: str, *, state_root: Path | None = None) -> int:
     (``rollback_failed`` si l'état était ``rolling_back`` — jamais pour une
     installation, qui n'a pas de retour arrière) avec la cause dans
     ``error`` — le journal reste la source de vérité, jamais une trace
-    Python.
+    Python. Au verdict, les durées par étape sont agrégées des événements et
+    écrites sans nouvel événement (livraison 5, tâche 6 ; spec §15) — les
+    échecs très précoces (``kind`` non géré, requête sans identité) rendent
+    la main avant : leurs ``timings`` restent ``{}``, dégradation sobre que
+    le front sait rendre.
 
     Retour : 0 si ``succeeded``, 3 si ``rolled_back``, 1 sinon ; le
     passage de témoin est tenté après l'état terminal.
@@ -156,6 +160,9 @@ def run_job(job_id: str, *, state_root: Path | None = None) -> int:
         rolling_back = str(tx.job.get("state")) == "rolling_back"
         state = "rollback_failed" if rolling_back and not install else "failed"
         engine_journal.set_state(journal, job_id, state, error=str(error))
+    # les durées par étape, du verdict (livraison 5, tâche 6 ; spec §15) :
+    # écrit SANS événement — le state final y est terminal, la passation suit
+    engine_journal.record_timings(journal, job_id)
     handover()
     final = str(engine_journal.read_job(journal, job_id).get("state") or "")
     if final == "succeeded":

@@ -281,6 +281,28 @@ def set_state(journal_root: Path, job_id: str, state: str, **fields) -> dict:
     return job
 
 
+def record_timings(journal_root: Path, job_id: str) -> dict | None:
+    """Remplit les durées par étape d'un job TERMINAL (livraison 5, tâche 6 ;
+    spec §15) : agrégées des événements (:func:`aggregate_step_timings`) et
+    réécrites dans job.json — SANS ``set_state`` ni ``append_event`` : un
+    ``state_changed`` parasite fausserait le journal, qui porte les bornes
+    mêmes des durées qu'on y lit.
+
+    Un job non terminal (``queued``, ``running``…) est laissé tel quel —
+    ``None``, rien n'est écrit : le verdict est la borne. Idempotent par
+    construction : le recalcul ne dépend que des événements, rejouer rend le
+    même dict. Format écrit — celui que le Hub miroite puis que le front
+    rend (``updates-model.js``, qui écarte une valeur illisible) :
+    ``{étape → secondes}``, clés dans l'ordre d'exécution. Retourne les
+    durées, ``None`` si le job n'est pas terminal."""
+    job = read_job(journal_root, job_id)
+    if not is_terminal(str(job.get("state") or "")):
+        return None
+    job["timings"] = aggregate_step_timings(read_events(journal_root, job_id))
+    write_json_atomic(job_dir(journal_root, job_id) / JOB_FILE, job)
+    return job["timings"]
+
+
 def append_event(journal_root: Path, job_id: str, type: str, *,
                  step: str | None = None, **data) -> dict:
     """Ajoute un événement {ts, seq, type, step, …data} dans events.jsonl
@@ -313,6 +335,42 @@ def read_events(journal_root: Path, job_id: str, *, after: int = 0) -> list[dict
         if isinstance(event, dict) and event.get("seq", 0) > after:
             events.append(event)
     return events
+
+
+def _parse_ts(value) -> datetime | None:
+    """Horodatage ISO 8601 du journal (``_now_iso`` : UTC, tzinfo présent)
+    → datetime ; ``None`` s'il est illisible ou naïf — une borne fausse ne
+    doit coûter que l'intervalle qu'elle borne, jamais une exception."""
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def aggregate_step_timings(events: list[dict]) -> dict[str, float]:
+    """Durées par étape agrégées des événements (livraison 5, tâche 6 ;
+    spec §15) — algorithme fixé par le plan : parcours dans l'ordre de
+    lecture (``seq`` croissant) ; chaque intervalle ``[ts_i, ts_next)`` dont
+    l'étape est non nule crédite ``ts_next − ts_i`` secondes au cumul de ce
+    step ; le DERNIER événement ne close rien (le verdict est la borne) ;
+    un step répété (switch repris, rollback) CUMULE ; arrondi à 0,1 s. Les
+    clés sortent dans l'ordre de PREMIÈRE apparition (dict d'insertion,
+    sérialisé tel quel par ``json.dumps`` : le front lit l'ordre
+    d'exécution). Les événements sans étape (``job_created``,
+    ``approval_reset``…) et les bornes illisibles ne créditent rien."""
+    durations: dict[str, float] = {}
+    for current, following in zip(events, events[1:]):
+        step = current.get("step")
+        if not step:
+            continue
+        start = _parse_ts(current.get("ts"))
+        end = _parse_ts(following.get("ts"))
+        if start is None or end is None:
+            continue
+        durations[str(step)] = (durations.get(str(step), 0.0)
+                                + (end - start).total_seconds())
+    return {step: round(total, 1) for step, total in durations.items()}
 
 
 def _next_seq(journal_root: Path, job_id: str) -> int:

@@ -157,6 +157,34 @@ def test_run_job_exception_during_rollback_marks_rollback_failed(monkeypatch, tm
     assert jrn.read_job(journal, job["id"])["state"] == "rollback_failed"
 
 
+def test_run_job_fills_timings_on_terminal_state(monkeypatch, tmp_path):
+    """Livraison 5, tâche 6 (spec §15) : au verdict — et AVANT la passation
+    de témoin — ``run_job`` remplit ``job['timings']`` depuis les événements,
+    sans en écrire aucun. Un run factice qui traverse preparing →
+    awaiting_approval → running → succeeded donne des durées non vides,
+    dans l'ordre des étapes, « prechecks » en tête ; l'échec précoce
+    (``kind`` non géré) ne passe pas par là : timings reste ``{}``."""
+    journal = tmp_path / "journal"
+    job = jrn.create_job(journal, kind="hub", subject="hub", request={})
+
+    def fake_execute(tx):
+        jrn.set_state(tx.journal_root, str(tx.job["id"]),
+                      "preparing", step="prechecks")
+        jrn.set_state(tx.journal_root, str(tx.job["id"]), "awaiting_approval")
+        jrn.set_state(tx.journal_root, str(tx.job["id"]),
+                      "running", step="switch")
+        jrn.set_state(tx.journal_root, str(tx.job["id"]), "succeeded")
+
+    monkeypatch.setattr(txmod, "execute", fake_execute)
+    assert engine.run_job(job["id"], state_root=tmp_path) == 0
+    final = jrn.read_job(journal, job["id"])
+    assert final["state"] == "succeeded"
+    timings = final["timings"]
+    assert timings and "prechecks" in timings
+    assert list(timings) == ["prechecks", "switch"]
+    assert all(isinstance(sec, float) and sec >= 0.0 for sec in timings.values())
+
+
 # ── run_job — dispatch par kind (livraison 2, tâche 11) ──────────────────────
 
 # L'exécuteur git réel, saisi à l'import : les tests remplacent
