@@ -22,9 +22,12 @@ Hub). Logique de fusion :
 L'installation d'une app (livraison 2, tâche 9) n'a aucun ``.env`` vivant à
 fusionner : le sien NAÎT de son ``.env.example`` par
 :func:`render_app_env` — valeurs décisionnelles de la requête, secrets
-générés une fois, port HTTPS déduit.
+générés une fois, port HTTPS déduit, et les clés que l'hôte sait mieux que
+l'appelant (livraison 3, tâche 1 : variantes historiques des clés,
+``HOST_UID``).
 """
 
+import os
 import re
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -133,6 +136,17 @@ INSTALL_GENERATED_SECRETS = ("POSTGRES_PASSWORD", "SECRETS_ENCRYPTION_KEY")
 _HTTPS_PORT_KEY = "FRONTEND_HTTPS_PORT"
 _HTTP_PORT_KEY = "FRONTEND_PORT"
 
+# Variantes historiques des clés du ``.env``, que des apps héritées déclarent
+# (anciens gabarits) : {variante: clé canonique}. L'appelant — la CLI comme
+# le Hub — ne connaît que les clés canoniques (``API_PORT``, ``HOST_IP``) ;
+# l'ancien ``.env`` de la CLI remplaçait ces lignes (livraison 3, tâche 1 :
+# le moteur les pose par défaut).
+KEY_VARIANTS = {"APP_PORT": "API_PORT", "APP_PORT_API": "API_PORT",
+                "APP_HOST": "HOST_IP", "SERVER_IP": "HOST_IP"}
+# uid du compte qui fait tourner le moteur (volumes montés) : la CLI
+# l'envoyait toujours dans sa requête ; le Hub ne l'envoie pas.
+HOST_UID_KEY = "HOST_UID"
+
 
 def _blank(value: str | None) -> bool:
     """Vrai si la valeur est absente ou ne contient que des espaces."""
@@ -158,7 +172,11 @@ def render_app_env(example_text: str, values: dict[str, str],
     ordre — les valeurs déjà choisies gagnent toujours :
 
     1. les valeurs ``values`` de la requête (décisionnel fourni par l'appelant
-       : ``APP_SLUG``, ports, ``HUB_HOST``, ``APP_SUBNET``…) ;
+       : ``APP_SLUG``, ports, ``HUB_HOST``, ``APP_SUBNET``…), puis les clés
+       que l'appelant ne fournit pas et que l'hôte sait : chaque variante de
+       :data:`KEY_VARIANTS` que l'exemple déclare prend la valeur de sa clé
+       canonique (jamais une clé inventée) et ``HOST_UID`` vaut le uid du
+       compte du moteur ;
     2. les secrets générés par leur nom (:data:`INSTALL_GENERATED_SECRETS`,
        via :func:`app_secrets.random_secret`) quand ``values`` ne les fournit
        pas — la valeur de l'exemple est publique, elle n'est jamais gardée ;
@@ -174,6 +192,10 @@ def render_app_env(example_text: str, values: dict[str, str],
     """
     provided = {str(key): str(value or "").strip() for key, value in (values or {}).items()}
     text = apply_values(example_text, dict(values or {}))
+    # 1. clés que l'hôte sait : variantes historiques (seulement celles que
+    #    l'exemple déclare — le moteur n'invente aucune clé) et HOST_UID
+    text = apply_values(text, _host_keys(parse_env(example_text), parse_env(text),
+                                         provided))
     # 2. secrets nommés : générés sauf valeur fournie par l'appelant
     text = apply_values(text, {
         name: app_secrets.random_secret(name)
@@ -209,6 +231,25 @@ def render_app_env(example_text: str, values: dict[str, str],
     if "HTTPS_ENABLED" not in parse_env(text):
         text = apply_values(text, {"HTTPS_ENABLED": "true"})
     return text
+
+
+def _host_keys(example: dict[str, str], final: dict[str, str],
+               provided: dict[str, str]) -> dict[str, str]:
+    """Valeurs que l'hôte pose quand ``provided`` ne les donne pas (livraison 3,
+    tâche 1) : pour chaque variante de :data:`KEY_VARIANTS` que l'``example``
+    déclare, la valeur de sa clé canonique dans l'``.env`` en cours (rien si
+    elle est vide) ; et ``HOST_UID`` = uid du compte du moteur. ``{}`` quand
+    l'appelant a tout fourni."""
+    host: dict[str, str] = {}
+    for variant, canonical in KEY_VARIANTS.items():
+        if variant not in example or variant in provided:
+            continue
+        value = final.get(canonical, "").strip()
+        if value:
+            host[variant] = value
+    if HOST_UID_KEY not in provided:
+        host[HOST_UID_KEY] = str(os.getuid())
+    return host
 
 
 def _database_url(final: dict[str, str], defaults: dict[str, str], *,

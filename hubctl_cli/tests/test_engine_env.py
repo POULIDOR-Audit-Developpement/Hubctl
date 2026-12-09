@@ -11,7 +11,14 @@ sont ajoutées en fin, les clés retirées sont signalées mais restent (jamais
 de perte de secret), et les variables obligatoires (``${VAR:?…}`` des
 composes) dont la valeur finale est vide sont demandées à l'approbation —
 jamais un démarrage qui échoue.
+
+Le ``.env`` d'une installation naît de l'``.env.example``
+(:func:`engine_env.render_app_env`) : secrets générés, port HTTPS déduit, et
+les clés que l'hôte sait mieux que l'appelant (livraison 3, tâche 1) —
+variantes historiques des clés, ``HOST_UID``.
 """
+import os
+
 from hubctl_cli import engine_env as env
 
 
@@ -207,3 +214,51 @@ def test_render_app_env_https_port_rules_and_shape():
         env.render_app_env("APP_SLUG=\n", {}, ""))          # pas de port HTTP
     assert "FRONTEND_HTTPS_PORT" not in env.parse_env(
         env.render_app_env("FRONTEND_PORT=auto\n", {}, ""))  # port HTTP illisible
+
+
+# ── Clés que l'hôte sait : variantes historiques et HOST_UID (livraison 3, tâche 1) ──
+# Le Hub (ajout depuis le catalogue) n'envoie ni l'une ni l'autre : le moteur
+# les fournit — ce que la CLI mettait dans la requête, par défaut côté moteur.
+
+
+def test_render_app_env_applies_key_variants():
+    text = env.render_app_env("APP_SLUG=\nAPI_PORT=\nAPP_PORT=\n", {"APP_SLUG": "a", "API_PORT": "9101"}, "")
+    assert env.parse_env(text)["APP_PORT"] == "9101"
+
+
+def test_render_app_env_defaults_host_uid():
+    text = env.render_app_env("APP_SLUG=\nHOST_UID=\n", {"APP_SLUG": "a"}, "")
+    assert env.parse_env(text)["HOST_UID"] == str(os.getuid())
+
+
+def test_render_app_env_key_variants_follow_their_canonical_key():
+    """Chaque variante déclarée par l'exemple prend la valeur de sa clé
+    canonique — celle des ``values`` sinon celle de l'exemple ; une variante
+    que l'exemple ne déclare pas ne naît jamais, une variante fournie par
+    l'appelant garde sa valeur, et sans valeur canonique rien n'est posé."""
+    example = ("API_PORT=\nAPP_PORT=1\nAPP_PORT_API=2\n"
+               "HOST_IP=\nAPP_HOST=ailleurs\nSERVER_IP=ailleurs\n")
+    parsed = env.parse_env(env.render_app_env(
+        example, {"API_PORT": "9101", "HOST_IP": "192.0.2.10"}, ""))
+    assert (parsed["APP_PORT"], parsed["APP_PORT_API"]) == ("9101", "9101")
+    assert (parsed["APP_HOST"], parsed["SERVER_IP"]) == ("192.0.2.10", "192.0.2.10")
+    # la valeur canonique de l'exemple, sans valeur fournie
+    example_port = "API_PORT=9000\nAPP_PORT=1\n"
+    assert env.parse_env(env.render_app_env(example_port, {}, ""))["APP_PORT"] == "9000"
+    # fournie par l'appelant : gardée telle quelle
+    assert env.parse_env(env.render_app_env(
+        example_port, {"API_PORT": "9101", "APP_PORT": "7000"}, ""))["APP_PORT"] == "7000"
+    # non déclarée par l'exemple : jamais inventée
+    assert "APP_PORT" not in env.parse_env(env.render_app_env("API_PORT=\n", {"API_PORT": "9101"}, ""))
+    # aucune valeur canonique : la ligne de l'exemple reste
+    assert env.parse_env(env.render_app_env("APP_PORT=1\n", {}, ""))["APP_PORT"] == "1"
+
+
+def test_render_app_env_host_uid_wins_only_when_not_provided():
+    """``HOST_UID`` vaut le uid du compte qui fait tourner le moteur — même
+    quand l'exemple ne le déclare pas (la CLI l'envoyait toujours dans sa
+    requête) ; une valeur fournie par l'appelant gagne toujours."""
+    parsed = env.parse_env(env.render_app_env("APP_SLUG=\n", {"APP_SLUG": "a"}, ""))
+    assert parsed["HOST_UID"] == str(os.getuid())
+    parsed = env.parse_env(env.render_app_env("HOST_UID=1000\n", {"HOST_UID": "1042"}, ""))
+    assert parsed["HOST_UID"] == "1042"
