@@ -3,7 +3,8 @@
 
 """Tests de engine_git — source git HTTPS+PAT, cible figée, worktrees
 (tâche 3 du plan « refonte du système de mise à jour », spéc §7-1 et §10),
-puis fetch d'un SHA explicite, clone et résolution du pin socle (livraison 2).
+puis fetch d'un SHA explicite, clone et résolution du pin socle (livraison 2),
+et le réglage de la source écrit par le démon (livraison 3, tâche 2).
 
 Chaque scénario monte des dépôts git LOCAUX (chemins de fichiers, jamais le
 réseau) : un dépôt bare sert d'origine, un clone vivant joue le dépôt du
@@ -16,6 +17,10 @@ tests utilisent ``real_run``, double local du contrat ``engine_proc.run``
 (tâche 1) — cette branche d'isolation précède la fusion de engine_proc.
 """
 import base64
+import errno
+import json
+import os
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -463,6 +468,178 @@ def test_load_source_config_reads_url_and_pat(tmp_path):
     cfg = git.load_source_config(tmp_path)
     assert cfg.url == "https://github.com/org/repo.git"
     assert cfg.pat == "ghpXYZ"
+
+
+# ── Réglage de la source : l'écriture hôte (livraison 3, tâche 2) ─────────────
+# Le Hub ne peut pas écrire sur l'hôte : PUT /source fait écrire le réglage au
+# démon — update_source.json et update_source.pat (0600, atomique). Le PAT ne
+# transite que par le corps de la requête et ce fichier : jamais dans une
+# erreur, jamais dans un reste de fichier temporaire.
+
+_PAT = "ghp_" + "x" * 36
+_URL = "https://github.com/org/repo.git"
+_JSON = "update_source.json"
+_PAT_FILE = "update_source.pat"
+
+
+def test_save_source_config_writes_url_and_pat(tmp_path):
+    git.save_source_config(tmp_path, url=_URL, pat=_PAT)
+    assert json.loads((tmp_path / _JSON).read_text(encoding="utf-8")) == {"url": _URL}
+    assert (tmp_path / _PAT_FILE).read_text(encoding="utf-8") == _PAT
+    assert git.load_source_config(tmp_path) == git.SourceConfig(url=_URL, pat=_PAT)
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o077])
+def test_save_source_config_pat_file_is_0600_whatever_the_umask(tmp_path, umask):
+    """Le mode est celui de l'écriture, jamais hérité du umask : le démon
+    tourne sous UMask=0077, un lancement à la main sous 0022 — même fichier."""
+    previous = os.umask(umask)
+    try:
+        git.save_source_config(tmp_path, url=None, pat=_PAT)
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE((tmp_path / _PAT_FILE).stat().st_mode) == 0o600
+
+
+def test_save_source_config_none_leaves_each_file_untouched(tmp_path):
+    (tmp_path / _JSON).write_text('{"url": "https://old.example/a.git"}\n', encoding="utf-8")
+    (tmp_path / _PAT_FILE).write_text("ancien-jeton\n", encoding="utf-8")
+    git.save_source_config(tmp_path, url=None, pat=None)      # rien à changer : rien n'est écrit
+    assert (tmp_path / _JSON).read_text(encoding="utf-8") == '{"url": "https://old.example/a.git"}\n'
+    assert (tmp_path / _PAT_FILE).read_text(encoding="utf-8") == "ancien-jeton\n"
+    git.save_source_config(tmp_path, url=_URL, pat=None)      # l'un sans l'autre
+    assert (tmp_path / _PAT_FILE).read_text(encoding="utf-8") == "ancien-jeton\n"
+    git.save_source_config(tmp_path, url=None, pat=_PAT)
+    assert json.loads((tmp_path / _JSON).read_text(encoding="utf-8")) == {"url": _URL}
+    # rien à écrire, rien d'écrit : un état neuf reste neuf
+    neuf = tmp_path / "neuf"
+    neuf.mkdir()
+    git.save_source_config(neuf, url=None, pat=None)
+    assert list(neuf.iterdir()) == []
+
+
+def test_save_source_config_empty_pat_removes_the_file(tmp_path):
+    (tmp_path / _PAT_FILE).write_text("ancien-jeton\n", encoding="utf-8")
+    git.save_source_config(tmp_path, url=None, pat="")        # « plus de PAT » : dépôt public
+    assert not (tmp_path / _PAT_FILE).exists()
+    git.save_source_config(tmp_path, url=None, pat="   ")     # vide d'espaces : idem
+    git.save_source_config(tmp_path, url=None, pat="")        # déjà absent : pas d'erreur
+    assert not (tmp_path / _PAT_FILE).exists()
+
+
+def test_save_source_config_replaces_the_pat_whole_and_leaves_no_temp_file(tmp_path, monkeypatch):
+    """Le PAT est remplacé ENTIER, par ``os.replace`` sur un fichier temporaire
+    déjà private — l'ancien reste lisible intact jusqu'au remplacement (jamais
+    un PAT tronqué vu d'un job concurrent), aucun reste à côté, et un fichier
+    d'abord trop ouvert (posé à la main en 0644) finit en 0600."""
+    old = tmp_path / _PAT_FILE
+    old.write_text("ancien-jeton\n", encoding="utf-8")
+    os.chmod(old, 0o644)
+    seen = []
+    real_replace = os.replace
+
+    def replace(src, dst):
+        seen.append((Path(src).read_text(encoding="utf-8"), Path(dst),
+                     Path(dst).read_text(encoding="utf-8"), Path(src).parent == tmp_path,
+                     stat.S_IMODE(Path(src).stat().st_mode)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(git.os, "replace", replace)
+    git.save_source_config(tmp_path, url=None, pat=_PAT)
+    assert len(seen) == 1
+    content, destination, old_content, same_dir, temp_mode = seen[0]
+    assert (content, destination, old_content, same_dir, temp_mode) == (
+        _PAT, old, "ancien-jeton\n", True, 0o600)
+    assert old.read_text(encoding="utf-8") == _PAT
+    assert stat.S_IMODE(old.stat().st_mode) == 0o600
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == [_PAT_FILE]
+
+
+def test_save_source_config_failure_writes_nothing_at_all(tmp_path, monkeypatch):
+    """L'URL et le PAT se changent ensemble ou pas : un réglage à moitié
+    appliqué enverrait un jeton au mauvais hôte. Ici l'écriture du PAT
+    échoue (disque plein) alors que l'URL était demandée aussi — ni l'un ni
+    l'autre ne bouge, aucun temporaire ne reste."""
+    (tmp_path / _JSON).write_text('{"url": "https://old.example/a.git"}\n', encoding="utf-8")
+    (tmp_path / _PAT_FILE).write_text("ancien-jeton\n", encoding="utf-8")
+
+    def full(*_a, **_k):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(git.tempfile, "mkstemp", full)
+    with pytest.raises(OSError):
+        git.save_source_config(tmp_path, url=_URL, pat=_PAT)
+    assert git.load_source_config(tmp_path) == git.SourceConfig(
+        url="https://old.example/a.git", pat="ancien-jeton")
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == [_JSON, _PAT_FILE]
+
+
+@pytest.mark.parametrize("given, attendu", [
+    (_URL, _URL),
+    ("  git@github.com:org/repo.git ", _URL),                # syntaxe scp : normalisée
+    ("ssh://git@github.com/org/repo.git", _URL),
+    ("https://github.com/org/repo", "https://github.com/org/repo"),
+], ids=["https", "scp", "ssh", "https-sans-git"])
+def test_save_source_config_normalizes_the_url(tmp_path, given, attendu):
+    git.save_source_config(tmp_path, url=given, pat=None)
+    assert json.loads((tmp_path / _JSON).read_text(encoding="utf-8")) == {"url": attendu}
+
+
+@pytest.mark.parametrize("given", [
+    "http://github.com/org/repo.git",                        # jamais de PAT sur du HTTP
+    "https://us3r:chut-ne-pas-echo@github.com/org/repo.git",  # identifiants incorporés
+    "us3r:chut-ne-pas-echo@github.com:org/repo.git",
+    "ssh://us3r:chut-ne-pas-echo@github.com/org/repo.git",
+    "https://@github.com/org/repo.git",
+    "file:///srv/depot.git", "/chemin/local/depot.git", "git://github.com/org/repo.git",
+    "https:///org/repo.git", "pas une url", "", "   ",
+    "https://github.com/org/repo git",                       # une espace dedans
+    5, ["https://github.com/org/repo.git"],
+], ids=["http", "https-userinfo", "scp-userinfo", "ssh-userinfo", "userinfo-vide",
+        "file", "chemin", "git", "sans-hôte", "pas-une-url", "vide", "blancs",
+        "espace", "nombre", "liste"])
+def test_save_source_config_rejects_url_that_is_not_bare_https(tmp_path, given):
+    """L'URL doit être HTTPS, sans identifiants : le PAT a son propre
+    réglage. Refus AVANT toute écriture — le PAT demandé avec elle n'est pas
+    posé non plus — et le refus ne recopie jamais l'URL ni ce qu'elle porte."""
+    with pytest.raises(ValueError) as refused:
+        git.save_source_config(tmp_path, url=given, pat=_PAT)
+    assert "url" in str(refused.value)
+    assert "chut-ne-pas-echo" not in str(refused.value)
+    assert "us3r" not in str(refused.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("given, attendu", [
+    (_PAT, _PAT),
+    (f"  {_PAT}\n", _PAT),
+], ids=["tel quel", "entouré"])
+def test_save_source_config_strips_the_pat(tmp_path, given, attendu):
+    git.save_source_config(tmp_path, url=None, pat=given)
+    assert (tmp_path / _PAT_FILE).read_text(encoding="utf-8") == attendu
+
+
+@pytest.mark.parametrize("given", [
+    "https://us3r:chut-ne-pas-echo@github.com/org/repo.git",   # une URL collée à la place du jeton
+    "SSH://us3r:chut-ne-pas-echo@github.com/org/repo.git",     # quelque soit le schéma, la casse
+    "deux\nmots", "deux mots",
+    5, ["ghp_x"],
+], ids=["url-avec-userinfo", "url-userinfo-majuscules", "saut-de-ligne",
+        "espace", "nombre", "liste"])
+def test_save_source_config_rejects_a_pat_that_is_not_a_bare_token(tmp_path, given):
+    with pytest.raises(ValueError) as refused:
+        git.save_source_config(tmp_path, url=_URL, pat=given)
+    assert "pat" in str(refused.value).lower()
+    assert "chut-ne-pas-echo" not in str(refused.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_save_source_config_defaults_to_the_engine_state_root(tmp_path, monkeypatch):
+    """Sans racine : celle du moteur (``HUBCTL_STATE_DIR`` ou
+    ``~/.config/hubctl``) — la même que ``load_source_config`` relit."""
+    monkeypatch.setenv("HUBCTL_STATE_DIR", str(tmp_path))
+    git.save_source_config(None, url=_URL, pat=_PAT)
+    assert git.load_source_config(None) == git.SourceConfig(url=_URL, pat=_PAT)
 
 
 # ── Intégration tâche 3 × 1 : git_out sur le VRAI exécuteur ─────────────────

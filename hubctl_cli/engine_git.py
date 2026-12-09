@@ -20,18 +20,27 @@ Spécification « système de mise à jour » §7-1 et §10 :
 Toute commande git passe par l'exécuteur injecté ``run`` (contrat
 ``engine_proc.run``, tâche 1) avec ``env = {**os.environ, **GIT_ENV,
 **auth_env(pat)}`` — jamais de git interactif (``GIT_TERMINAL_PROMPT=0``).
+
+Le réglage de la source (``update_source.json`` et ``update_source.pat`` sous
+la racine d'état) se lit par :func:`load_source_config` et s'écrit par
+:func:`save_source_config` (livraison 3, tâche 2) : le Hub ne peut pas écrire
+sur l'hôte, c'est le démon qui l'écrit pour lui — le PAT n'y transite que par
+le corps de la requête et ce fichier 0600.
 """
 
 import base64
 import configparser
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from hubctl_cli import engine_journal
 
@@ -413,6 +422,17 @@ class SourceConfig:
     pat: str | None = None
 
 
+SOURCE_URL_FILE = "update_source.json"
+SOURCE_PAT_FILE = "update_source.pat"
+
+# Une valeur ayant la forme d'une URL avec identifiants incorporés
+# (``https://us3r:jeton@hôte/chemin``) : même forme que la garde du journal
+# (`engine_journal._SECRET_SHAPES`), à ceci près qu'un jeton GitHub EST un
+# PAT légitime ici — seule la forme « URL avec userinfo » est refusée.
+_USERINFO_SHAPE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s?#@]+@")
+_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.\-]*)://")
+
+
 def load_source_config(state_root: Path | None = None) -> SourceConfig:
     """Lit ``update_source.json`` (``{"url": …}``) et ``update_source.pat``
     (mode 0600) sous la racine d'état ; fichier absent ou illisible →
@@ -422,7 +442,7 @@ def load_source_config(state_root: Path | None = None) -> SourceConfig:
     url = None
     try:
         data = json.loads(
-            (root / "update_source.json").read_text(encoding="utf-8"))
+            (root / SOURCE_URL_FILE).read_text(encoding="utf-8"))
         candidate = data.get("url")
         if isinstance(candidate, str) and candidate.strip():
             url = normalize_git_url(candidate)
@@ -430,8 +450,134 @@ def load_source_config(state_root: Path | None = None) -> SourceConfig:
         url = None
     pat = None
     try:
-        content = (root / "update_source.pat").read_text(encoding="utf-8")
+        content = (root / SOURCE_PAT_FILE).read_text(encoding="utf-8")
         pat = content.strip() or None
     except OSError:
         pat = None
     return SourceConfig(url=url, pat=pat)
+
+
+def _checked_url(url: str | None) -> str | None:
+    """L'URL de la source validée et normalisée, ou ``None`` (inchangée).
+
+    Acceptées : une URL HTTPS nue, et les syntaxes ``git@hôte:chemin`` /
+    ``ssh://git@hôte/chemin`` (normalisées en HTTPS). Refusées (``ValueError``
+    — dont le message ne recopie JAMAIS la valeur, elle peut porter un
+    jeton) : un identifiant incorporé (``us3r:jeton@hôte``, quelque soit la
+    syntaxe), tout ce qui n'est pas HTTPS (un PAT ne voyage jamais sur du
+    HTTP), une URL sans hôte ou mal formée. Le PAT a son propre réglage."""
+    if url is None:
+        return None
+    if not isinstance(url, str):
+        raise ValueError("l'url de la source doit être une chaîne : une URL "
+                         "HTTPS sans identifiants incorporés")
+    stripped = url.strip()
+    scheme = _SCHEME_RE.match(stripped)
+    if scheme:
+        # ``ssh://git@hôte/chemin`` : un nom d'utilisateur seul est normal
+        # (l'URL normalisée en HTTPS le perd) ; ``us3r:jeton@hôte``, non.
+        authority = stripped[scheme.end():].partition("/")[0]
+        userinfo, at, _host = authority.partition("@")
+        carries_credentials = bool(at) and ":" in userinfo
+    else:
+        user, at, _rest = stripped.partition("@")
+        carries_credentials = bool(at) and ":" in user
+    if carries_credentials:
+        raise ValueError(
+            "l'url de la source contient des identifiants incorporés : donnez "
+            "l'URL seule (https://hôte/chemin.git), le PAT se règle à part")
+    candidate = normalize_git_url(url)
+    parsed = urlsplit(candidate)
+    if (parsed.scheme != "https" or not parsed.netloc or "@" in parsed.netloc
+            or any(character.isspace() for character in candidate)):
+        raise ValueError(
+            "l'url de la source doit être une URL HTTPS explicite "
+            "(https://hôte/chemin.git) — jamais du HTTP : un PAT n'y voyage "
+            "pas ; les syntaxes ssh et scp sont acceptées et normalisées")
+    return candidate
+
+
+def _checked_pat(pat: str | None) -> str | None:
+    """``None`` : inchangé ; ``""`` : retiré ; sinon le jeton, dépouillé de
+    ses extrémités. ``ValueError`` pour ce qui n'est pas un jeton nu : une
+    valeur ayant la forme d'une URL avec identifiants (l'URL collée à la
+    place du PAT), un jeton à espaces ou sauts de ligne, un autre type."""
+    if pat is None:
+        return None
+    if not isinstance(pat, str):
+        raise ValueError("le PAT de la source doit être une chaîne : le jeton seul")
+    value = pat.strip()
+    if _USERINFO_SHAPE_RE.search(value):
+        raise ValueError(
+            "le PAT a la forme d'une URL avec identifiants incorporés : donnez "
+            "le jeton seul, l'URL se règle à part")
+    if any(character.isspace() for character in value):
+        raise ValueError("le PAT de la source doit être un jeton unique, sans "
+                         "espace ni saut de ligne")
+    return value
+
+
+def _stage_secret(path: Path, secret: str) -> Path:
+    """Écrit ``secret`` dans un fichier temporaire du même dossier, créé 0600
+    quels que soient l'umask et le mode d'un éventuel ancien fichier : le PAT
+    n'est lisible par d'autres nulle part, pas même un instant. Retourne ce
+    temporaire, à poser d'un seul tenant par ``os.replace`` ; en cas d'échec
+    il est déjà retiré."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(secret)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o600)   # mkstemp crée déjà en 0600 : explicite
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+    return Path(temporary)
+
+
+def save_source_config(state_root: Path | None, *, url: str | None,
+                       pat: str | None) -> None:
+    """Écrit le réglage de la source sous la racine d'état — l'écriture
+    symétrique de :func:`load_source_config` (livraison 3, tâche 2 : le démon
+    l'écrit pour le Hub, qui ne peut pas écrire sur l'hôte).
+
+    - ``url=None`` : inchangée ; sinon validée (:func:`_checked_url`) et
+      écrite dans ``update_source.json`` (``{"url": …}``, l'URL normalisée
+      qui servira au fetch) ;
+    - ``pat=None`` : inchangé ; ``pat=""`` : ``update_source.pat`` supprimé
+      (dépôt public) ; sinon écrit en **0600, atomiquement** (fichier
+      temporaire privé puis ``os.replace`` : jamais un PAT tronqué ni lisible
+      par d'autres).
+
+    Les deux valeurs sont contrôlées AVANT toute écriture, et le PAT est
+    préparé avant que l'URL ne soit posée : un échec d'écriture ne laisse
+    jamais un réglage à moitié changé — l'URL d'un dépôt avec le PAT d'un
+    autre enverrait le jeton au mauvais hôte. ``ValueError`` sur une valeur
+    refusée (le message ne recopie jamais la valeur), ``OSError`` si
+    l'écriture échoue — alors rien n'a bougé.
+    """
+    root = Path(state_root) if state_root is not None \
+        else engine_journal.state_root()
+    new_url = _checked_url(url)
+    new_pat = _checked_pat(pat)
+    staged: Path | None = None
+    try:
+        if new_pat:
+            staged = _stage_secret(root / SOURCE_PAT_FILE, new_pat)
+        if new_url is not None:
+            engine_journal.write_json_atomic(root / SOURCE_URL_FILE,
+                                             {"url": new_url})
+        if staged is not None:
+            os.replace(staged, root / SOURCE_PAT_FILE)
+    except BaseException:
+        if staged is not None:
+            with contextlib.suppress(OSError):
+                staged.unlink()
+        raise
+    if new_pat == "":
+        with contextlib.suppress(FileNotFoundError):
+            (root / SOURCE_PAT_FILE).unlink()

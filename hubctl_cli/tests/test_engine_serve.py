@@ -21,13 +21,21 @@ run <id>``), l'état vit SUR DISQUE (``~/.config/hubctl/journal/<id>/``) :
   ``GET /health`` qui annonce la version du moteur et l'activité ;
 - jobs ``kind=app`` (Livraison 2, tâche 10) : la soumission porte une demande
   (``mode``, ``identity``, ``values``) fusionnée avec les drapeaux ; un job
-  ``hub`` garde une demande strictement inchangée (seuls les drapeaux).
+  ``hub`` garde une demande strictement inchangée (seuls les drapeaux) ;
+- réglage « Source » (livraison 3, tâche 2) : ``GET /source`` et
+  ``PUT /source`` — le Hub ne peut pas écrire sur l'hôte, le démon écrit le
+  PAT dans son fichier 0600 sans jamais le journaliser ni le rendre ;
+- ``GET /jobs?compact=1`` (vues sans ``log_tail``) et ``?active=1`` (états
+  non terminaux seuls), combinables : le miroir du Hub les interroge toutes
+  les 2 s, le garde-fou atelier y lit les jobs actifs.
 
 Dans ces tests, ``server.engine_spawn`` est un FAUX qui pose lui-même
 l'état terminal : le vrai sous-processus écrit son verdict dans le
 journal, le démon ne pilote JAMAIS l'état d'un job.
 """
+import errno
 import json
+import logging
 import os
 import re
 import threading
@@ -102,20 +110,31 @@ def port(server):
 def _request(port: int, method: str, path: str, *,
              token: str | None = TEST_TOKEN,
              body: dict | None = None) -> tuple[int, dict]:
+    code, raw = _raw_request(port, method, path, token=token, body=body)
+    return code, json.loads(raw)
+
+
+def _raw_request(port: int, method: str, path: str, *,
+                 token: str | None = TEST_TOKEN,
+                 body=None) -> tuple[int, str]:
+    """La réponse BRUTE (le texte du corps) : de quoi chercher un secret
+    jusque dans ce que le démon rend, pas seulement dans son JSON décodé.
+    ``body`` : dict sérialisé en JSON, ou octets tels quels (corps mal
+    formé)."""
     headers = {}
     if token is not None:
         headers["X-Atelier-Token"] = token
     data = None
     if body is not None:
-        data = json.dumps(body).encode("utf-8")
+        data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
                                  data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
+            return resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode("utf-8"))
+        return e.code, e.read().decode("utf-8")
 
 
 def _last_job(journal_root) -> dict:
@@ -651,3 +670,238 @@ def test_cancel_of_a_job_that_reached_its_restore_point_touches_no_tag(server, m
                         types.SimpleNamespace(run=lambda cmd, **kw: calls.append(list(cmd))))
     serve._undo_prepare_tags(server.journal_root, job["id"])
     assert calls == []
+
+
+# ── Réglage « Source » : GET/PUT /source (livraison 3, tâche 2) ──────────────
+# Le Hub ne peut pas écrire sur l'hôte : le PAT lui fait écrire le démon, dans
+# son fichier 0600 — jamais journalisé, jamais rendu, jamais recopié dans un
+# refus. La vue {"url", "pat_set"} dit l'état, pas le jeton.
+
+_PAT = "ghp_" + "x" * 36
+_URL = "https://github.com/org/repo.git"
+
+
+def test_put_source_writes_pat_file_0600(server, tmp_path):
+    code, body = serve.put_source(server.journal_root, {"url": _URL, "pat": _PAT})
+    assert code == 200 and body == {"url": _URL, "pat_set": True}
+    pat = tmp_path / "update_source.pat"
+    assert pat.read_text() == _PAT and (pat.stat().st_mode & 0o777) == 0o600
+
+
+def test_get_source_omits_pat(server, port):
+    """La vue ne contient JAMAIS la valeur du PAT — ni dans son JSON, ni
+    quelque part du corps brut de la réponse (GET comme PUT)."""
+    assert _request(port, "GET", "/source")[1] == {"url": "", "pat_set": False}
+    code, raw = _raw_request(port, "PUT", "/source", body={"url": _URL, "pat": _PAT})
+    assert code == 200 and json.loads(raw) == {"url": _URL, "pat_set": True}
+    assert _PAT not in raw and "ghp_" not in raw
+    code, raw = _raw_request(port, "GET", "/source")
+    assert code == 200 and json.loads(raw) == {"url": _URL, "pat_set": True}
+    assert _PAT not in raw and "ghp_" not in raw
+
+
+def test_put_source_rejects_url_with_credentials(server, port, tmp_path):
+    """Une URL qui n'est pas HTTPS nu (identifiants incorporés, HTTP, vide)
+    est refusée AVANT toute écriture — le PAT demandé avec elle n'est pas posé
+    — et le refus ne recopie ni l'URL ni ce qu'elle porte."""
+    for url in ("https://us3r:chut-ne-pas-echo@github.com/org/repo.git",
+                "us3r:chut-ne-pas-echo@github.com:org/repo.git",
+                "http://github.com/org/repo.git", ""):
+        code, raw = _raw_request(port, "PUT", "/source", body={"url": url, "pat": _PAT})
+        assert code == 400, raw
+        assert "url" in json.loads(raw)["erreur"]
+        assert "chut-ne-pas-echo" not in raw and "us3r" not in raw and _PAT not in raw
+    assert not (tmp_path / "update_source.json").exists()
+    assert not (tmp_path / "update_source.pat").exists()
+    assert _request(port, "GET", "/source")[1] == {"url": "", "pat_set": False}
+
+
+def test_put_source_rejects_pat_shaped_like_a_url_with_userinfo(server, port):
+    """Un jeton qui a la forme d'une URL avec identifiants (l'URL collée à la
+    place du PAT) : 400, rien n'est écrit, le secret n'est pas recopié."""
+    code, raw = _raw_request(
+        port, "PUT", "/source",
+        body={"url": _URL, "pat": "https://us3r:chut-ne-pas-echo@github.com/org/repo.git"})
+    assert code == 400 and "pat" in json.loads(raw)["erreur"].lower()
+    assert "chut-ne-pas-echo" not in raw
+    assert _request(port, "GET", "/source")[1] == {"url": "", "pat_set": False}
+
+
+def test_put_source_empty_pat_removes_file(server, port, tmp_path):
+    """``{"pat": ""}`` : plus de PAT (dépôt public) — le fichier disparaît,
+    l'URL reste ; déjà absent, ce n'est pas une erreur."""
+    _request(port, "PUT", "/source", body={"url": _URL, "pat": _PAT})
+    code, body = _request(port, "PUT", "/source", body={"pat": ""})
+    assert code == 200 and body == {"url": _URL, "pat_set": False}
+    assert not (tmp_path / "update_source.pat").exists()
+    assert json.loads((tmp_path / "update_source.json").read_text(encoding="utf-8")) == {"url": _URL}
+    assert _request(port, "PUT", "/source", body={"pat": ""})[1] == {"url": _URL, "pat_set": False}
+
+
+def test_put_source_changes_one_field_and_keeps_the_other(server, port):
+    """Chaque champ est indépendant : absent (ou ``null``), il reste tel quel ;
+    l'URL rendue est la URL normalisée qui servira au fetch."""
+    assert _request(port, "PUT", "/source", body={"pat": _PAT})[1] == {"url": "", "pat_set": True}
+    assert _request(port, "PUT", "/source",
+                    body={"url": "git@github.com:org/repo.git", "pat": None})[1] == {
+        "url": _URL, "pat_set": True}
+    assert _request(port, "PUT", "/source", body={})[1] == {"url": _URL, "pat_set": True}
+    assert serve.source_view(server.journal_root) == {"url": _URL, "pat_set": True}
+    assert _request(port, "GET", "/source")[1] == {"url": _URL, "pat_set": True}
+
+
+def test_routes_source_need_the_token_and_the_right_method(server, port):
+    """Même auth que les autres routes (401 sans jeton, 403 mauvais jeton) ;
+    une seule méthode par sens ; un corps mal formé → 400, jamais un 500 — et
+    jamais un 500 qui recopierait ce que le corps porte."""
+    for method in ("GET", "PUT"):
+        assert _request(port, method, "/source", token=None,
+                        body={} if method == "PUT" else None)[0] == 401
+        assert _request(port, method, "/source", token="faux",
+                        body={} if method == "PUT" else None)[0] == 403
+    code, payload = _request(port, "POST", "/source", body={"pat": _PAT})
+    assert code == 405 and "PUT" in payload["erreur"]
+    assert _request(port, "GET", "/source")[1]["pat_set"] is False    # rien écrit
+    assert _request(port, "PUT", "/jobs", body={})[0] == 405
+    assert _request(port, "PUT", "/jobs/x", body={})[0] == 405
+    assert _request(port, "PUT", "/update/status")[0] == 405
+    assert _request(port, "PUT", "/update/run")[0] == 405
+    assert _request(port, "PUT", "/route/inconnue", body={})[0] == 404
+    assert _request(port, "PUT", "/health", token=None)[0] == 405
+    for body in (b"{pas du json", b"[1, 2]", b'"une chaine"',   # octets : corps mal formé
+                 {"url": 5}, {"pat": ["x"]}, {"url": None, "pat": 7}):
+        code, raw = _raw_request(port, "PUT", "/source", body=body)
+        assert code == 400, raw
+        assert "body JSON invalide" in json.loads(raw)["erreur"]
+    assert _request(port, "GET", "/source")[1] == {"url": "", "pat_set": False}
+
+
+def test_put_source_write_failure_is_a_500_that_leaks_nothing(
+        server, monkeypatch, caplog, tmp_path):
+    """L'écriture échoue (droits, disque plein) : 500 dit la cause système —
+    jamais le message de l'erreur, qui peut porter un chemin, ni le jeton :
+    ni dans la réponse, ni au journal."""
+    def denied(*_a, **_k):
+        raise OSError(errno.EACCES, "Permission non accordée",
+                      str(tmp_path / "update_source.pat"))
+
+    monkeypatch.setattr(serve.engine_git, "save_source_config", denied)
+    with caplog.at_level(logging.INFO, logger="hubctl_cli.update_serve"):
+        code, body = serve.put_source(server.journal_root, {"url": _URL, "pat": _PAT})
+    assert code == 500
+    assert body == {"erreur": "écriture du réglage de la source impossible "
+                              "(Permission non accordée)"}
+    assert _PAT not in json.dumps(body) and _PAT not in caplog.text
+    assert "update_source.pat" not in body["erreur"]
+
+
+def test_put_source_unexpected_error_never_raises_nor_echoes(server, monkeypatch):
+    """Filet : une erreur imprévue devient un 500 du nom de l'erreur seule —
+    même si son message portait le jeton ; rien n'est rendu d'autre."""
+    def boom(*_a, **_k):
+        raise RuntimeError(f"panne interne avec {_PAT}")
+
+    monkeypatch.setattr(serve.engine_git, "save_source_config", boom)
+    assert serve.put_source(server.journal_root, {"pat": _PAT}) == (
+        500, {"erreur": "réglage de la source impossible (RuntimeError)"})
+
+
+def test_put_source_logs_the_change_without_the_pat(server, caplog):
+    """Le changement est journalisé (ce qui change) — la valeur du PAT
+    jamais : ni posée, ni retirée, ni dans un refus."""
+    with caplog.at_level(logging.INFO, logger="hubctl_cli.update_serve"):
+        serve.put_source(server.journal_root, {"url": _URL, "pat": _PAT})
+        serve.put_source(server.journal_root, {"pat": ""})
+        serve.put_source(server.journal_root, {"url": "http://example.invalid/x.git"})
+    text = caplog.text
+    assert _URL in text and "posé" in text and "retiré" in text   # le changement, dit
+    assert _PAT not in text and "ghp_" not in text
+    assert caplog.text.count("source des mises à jour") == 2      # le refus ne se journalise pas comme un réglage
+
+
+# ── Listes de jobs : compactes et actives (livraison 3, tâche 2) ─────────────
+# Le miroir du Hub interroge la liste toutes les 2 s : sans ``log_tail``, elle
+# ne relit plus 50 journaux par appel ; ``active`` sert au garde-fou atelier.
+
+_NON_TERMINAL = ("queued", "preparing", "awaiting_approval", "blocked_host_step",
+                 "running", "rolling_back", "interrupted")
+_TERMINAL = ("succeeded", "failed", "rolled_back", "rollback_failed", "cancelled")
+
+
+def _job_in_state(server, subject: str, state: str) -> dict:
+    job = jrn.create_job(server.journal_root, kind="app", subject=subject, request={})
+    jrn.set_state(server.journal_root, job["id"], state)
+    return job
+
+
+def test_list_jobs_compact_has_no_log_tail(server, port):
+    job = _job_in_state(server, "monapp", "queued")
+    log = server.journal_root / job["id"] / "logs" / "runner.log"   # l'étape courante d'un job en file
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("ligne-1\nligne-2\n", encoding="utf-8")
+
+    code, payload = _request(port, "GET", "/jobs")
+    assert code == 200
+    (full,) = payload["jobs"]
+    assert full["log_tail"] == ["ligne-1", "ligne-2"]
+
+    code, payload = _request(port, "GET", "/jobs?compact=1")
+    assert code == 200
+    (compact,) = payload["jobs"]
+    assert "log_tail" not in compact
+    assert compact == {key: value for key, value in full.items() if key != "log_tail"}
+    assert compact["id"] == job["id"] and compact["state"] == "queued"
+
+    # le détail d'UN job garde son extrait de journal ; un paramètre absent ou
+    # autre que 1 ne change rien
+    assert _request(port, "GET", f"/jobs/{job['id']}")[1]["log_tail"] == ["ligne-1", "ligne-2"]
+    assert "log_tail" in _request(port, "GET", "/jobs?compact=0")[1]["jobs"][0]
+    assert "log_tail" in _request(port, "GET", "/jobs?compact=")[1]["jobs"][0]
+
+
+def test_list_jobs_active_only_returns_non_terminal(server, port):
+    """Les douze états du moteur : les sept non terminaux sont listés, les
+    cinq terminaux non — et les deux filtres se combinent."""
+    ids = {state: _job_in_state(server, f"app-{state}", state)["id"]
+           for state in _NON_TERMINAL + _TERMINAL}
+
+    code, payload = _request(port, "GET", "/jobs?active=1")
+    assert code == 200
+    assert set(item["id"] for item in payload["jobs"]) == {ids[s] for s in _NON_TERMINAL}
+
+    code, payload = _request(port, "GET", "/jobs?active=1&compact=1")
+    assert code == 200
+    assert set(item["id"] for item in payload["jobs"]) == {ids[s] for s in _NON_TERMINAL}
+    assert all("log_tail" not in item for item in payload["jobs"])
+
+    # sans le paramètre (ou à 0) : tous les jobs, du plus récent au plus ancien
+    assert len(_request(port, "GET", "/jobs?active=0")[1]["jobs"]) == 12
+    code, payload = _request(port, "GET", "/jobs")
+    assert len(payload["jobs"]) == 12
+    stamps = [item["updated_at"] for item in payload["jobs"]]
+    assert stamps == sorted(stamps, reverse=True)
+
+    # un état inconnu compte pour actif : le garde-fou refuse plutôt qu'il ne
+    # laisse passer un job qu'il ne sait pas lire
+    odd = _job_in_state(server, "app-etrange", "etat-inconnu")
+    assert odd["id"] in {item["id"]
+                         for item in _request(port, "GET", "/jobs?active=1")[1]["jobs"]}
+
+
+def test_active_list_sees_an_old_waiting_job_beyond_the_last_fifty(server, port):
+    """Un job en attente d'approbation peut dater de plus de 50 jobs. Le
+    garde-fou atelier lit ``active=1`` pour savoir si un job vit sur une app :
+    le filtre porte sur TOUT le journal, la limite de 50 s'applique après —
+    sinon il ne verrait plus l'attente et laisserait démarrer un atelier
+    dessus."""
+    waiting = _job_in_state(server, "monapp", "awaiting_approval")
+    _backdate(server.journal_root, waiting["id"], hours=2)
+    for index in range(55):
+        _job_in_state(server, f"autre-{index}", "succeeded")
+
+    recent = _request(port, "GET", "/jobs")[1]["jobs"]
+    assert len(recent) == 50
+    assert waiting["id"] not in {item["id"] for item in recent}
+
+    active = _request(port, "GET", "/jobs?active=1")[1]["jobs"]
+    assert [item["id"] for item in active] == [waiting["id"]]
