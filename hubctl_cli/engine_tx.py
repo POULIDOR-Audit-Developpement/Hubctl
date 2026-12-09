@@ -55,6 +55,16 @@ antérieur, pas de point de restauration ni de retour arrière : un échec
 après la borne DÉFAIT l'installation (``docker compose down`` sans ``-v``,
 dossier créé retiré, ``failed`` raison ``install``) — jamais ``rolled_back``.
 
+Le post-verdict d'une installation (livraison 3, tâche 1) : la porte de
+santé passée, :func:`_install_finalize` FINALISE avant le verdict — relance
+de l'``api`` puis du ``frontend`` (cert_sync réécrit ``ssl/`` au démarrage
+de l'api, nginx charge les certificats au sien), constat du certificat,
+synchronisation du coffre (:mod:`hubctl_cli.install_finalize`, hors moteur
+pour ses dépendances). Ces opérations hôte que le Hub ne peut pas faire
+depuis son conteneur n'ont plus qu'un chemin : le job. Un échec de cette
+finalisation n'annule JAMAIS l'installation (l'app tourne) : avertissement
+au verdict, sortie 0.
+
 Aucun import différé dans les modules du moteur (spéc §7) : la bascule
 remplace les fichiers du parc sous les pieds du job.
 """
@@ -72,6 +82,7 @@ from urllib.parse import urlsplit
 from hubctl_cli import engine_env, engine_git, engine_host, engine_identity
 from hubctl_cli import engine_journal
 from hubctl_cli import engine_proc, env_manager, hub_state, park_checks, socle
+from hubctl_cli import install_finalize
 
 META_BRANCH = "main"
 SUBMODULE_BRANCH = "main"
@@ -2720,12 +2731,17 @@ def check_health_app(tx: AppTx, *, expected: str | None) -> engine_proc.HealthRe
         max_wait=tx.budgets.health, probe=tx.probe, sleep=tx.sleep)
 
 
-def succeed_app(tx: AppTx, reason: str) -> None:
+def succeed_app(tx: AppTx, reason: str, *, finalize: dict | None = None) -> None:
     """Verdict positif d'un job app : état ``succeeded`` (verdict complet),
     purge des points de restauration ANTÉRIEURS du même sujet — le slug de
     l'app ; le nouveau devient « le précédent » (rétention = 1, spéc §13) —,
     libération des worktrees des deux dépôts vivants et suppression du
-    dossier de travail."""
+    dossier de travail.
+
+    ``finalize`` (installation, livraison 3) : l'issue du post-verdict rendue
+    par :func:`_install_finalize` — le verdict gagne ``finalize``
+    (``{"cert", "coffre"}``) et ``warnings`` (les avertissements de cette
+    finalisation, liste toujours présente)."""
     plan = dict(tx.job.get("plan") or {})
     from_version = plan.get("from_version")
     to_version = plan.get("to_version") or "version inconnue"
@@ -2736,9 +2752,13 @@ def succeed_app(tx: AppTx, reason: str) -> None:
         detail = f"App {subject} mise à jour : {from_version} → {to_version}"
     else:
         detail = f"App {subject} installée : {to_version}"
-    _save(tx, "succeeded",
-          verdict=_verdict(reason, detail, from_version=from_version,
-                           to_version=plan.get("to_version"), remedy=None))
+    verdict = _verdict(reason, detail, from_version=from_version,
+                       to_version=plan.get("to_version"), remedy=None)
+    if finalize is not None:
+        verdict["finalize"] = {"cert": finalize["cert"],
+                               "coffre": finalize["coffre"]}
+        verdict["warnings"] = list(finalize.get("warnings") or [])
+    _save(tx, "succeeded", verdict=verdict)
     secrets = _pat_secrets(tx)
     _purge_previous(tx, str(tx.job.get("subject")),
                     run=_with_secrets(tx.run, secrets),
@@ -3533,15 +3553,191 @@ def _fail_before_switch_install(tx: AppTx, plan: dict, error: TxError) -> None:
     _release_install_workspace(tx)
 
 
+# ── Le post-verdict d'une installation (livraison 3, tâche 1) ──────────────
+
+_FINALIZE_STEP = "install_finalize"
+# Grâce laissée à cert_sync — tâche de fond au démarrage de l'api : appel à la
+# PKI du Hub puis réécriture de ssl/ — pour que ssl/server.crt paraisse, et
+# pas de sonde de sa présence.
+_CERT_GRACE_SECONDS = 10.0
+_CERT_POLL_SECONDS = 2.0
+# ``HTTPS_ENABLED`` faux par ces valeurs expresses : le gabarit, son compose
+# (``${HTTPS_ENABLED:-true}``) et render_app_env veulent HTTPS par défaut.
+_HTTPS_OFF = ("false", "0", "no", "off")
+_SSL_DIR = "ssl"
+_SERVER_CERT = "server.crt"
+
+
+def _https_enabled(value: str | None) -> bool:
+    """``HTTPS_ENABLED`` du ``.env`` : vrai sauf mention contraire expresse
+    (:data:`_HTTPS_OFF`) — une app qui veut du HTTP le déclare."""
+    return str(value or "").strip().lower() not in _HTTPS_OFF
+
+
+def _note(tx: BaseTx, message: str) -> None:
+    """Une ligne de synthèse au journal de l'étape de finalisation — celui
+    que l'UI montre pour cette étape (``logs/<étape>.log``) — rédigée du PAT
+    comme toute sortie du job (règle 6)."""
+    path = tx.log(_FINALIZE_STEP)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as log:
+        log.write(engine_proc.redact(message, _pat_secrets(tx)) + "\n")
+
+
+def _restart_service(tx: AppTx, service: str) -> engine_proc.CmdResult:
+    """``docker compose -p <projet> restart <service>`` depuis le dossier de
+    l'app, sous le budget ``up``, sa sortie au journal de l'étape."""
+    return tx.run(["docker", "compose", "-p", tx.project, "restart", service],
+                  cwd=tx.app_dir, log_path=tx.log(_FINALIZE_STEP),
+                  timeout=tx.budgets.up, secrets=_pat_secrets(tx))
+
+
+def _failure(result: engine_proc.CmdResult, budget: float) -> str:
+    """Pourquoi une commande a échoué : son code, ou son budget dépassé."""
+    if result.timed_out:
+        return f"délai de {budget:g} s dépassé"
+    return f"code {result.returncode}"
+
+
+def _interrupted(what: str, error: Exception) -> str:
+    """L'avertissement d'une finalisation interrompue par une erreur imprévue
+    : le type seul (jamais le message, qui peut transporter une valeur lue
+    dans un ``.env``) — et l'installation est là, qui tourne."""
+    return (f"{what} a été interrompue par une erreur imprévue "
+            f"({type(error).__name__}) — l'app est installée et en service ; "
+            "si elle sert en HTTPS, resynchronisez son certificat (docker "
+            f"compose restart api frontend) et le coffre "
+            f"({install_finalize.COFFRE_REMEDIATION})")
+
+
+def _await_certificate(cert: Path, sleep: Callable[[float], object]) -> None:
+    """Laisse à cert_sync au plus :data:`_CERT_GRACE_SECONDS` pour écrire
+    ``cert`` — sonde toutes les :data:`_CERT_POLL_SECONDS`, et revient dès
+    qu'il est là : le frontend n'est relancé qu'une fois le certificat
+    présent sur disque."""
+    waited = 0.0
+    while not cert.exists() and waited < _CERT_GRACE_SECONDS:
+        sleep(_CERT_POLL_SECONDS)
+        waited += _CERT_POLL_SECONDS
+
+
+def _restart_for_certificate(tx: AppTx, services: list[str]) -> list[str]:
+    """(1) et (2) du post-verdict : relance l'``api`` — cert_sync réécrit
+    ``ssl/`` avec le certificat émis par la PKI du Hub à son démarrage —,
+    attend sa porte de santé, laisse au certificat le temps d'apparaître,
+    puis relance le ``frontend`` quand le compose en a un (nginx ne peut pas
+    être rechargé depuis l'api : il charge les certificats au sien).
+    Retourne les avertissements ; :func:`_install_finalize` garde le filet
+    qui fait d'une exception imprévue un avertissement."""
+    warnings: list[str] = []
+    log = f"logs/{_FINALIZE_STEP}.log dans le dossier du job"
+    result = _restart_service(tx, "api")
+    if result.returncode != 0 or result.timed_out:
+        warnings.append(
+            "la relance de l'api pour le certificat de la CA du Hub a échoué "
+            f"(docker compose -p {tx.project} restart api, "
+            f"{_failure(result, tx.budgets.up)}) — "
+            f"voir {log} ; cert_sync réécrira ssl/ au prochain démarrage de l'api")
+    health = check_health_app(
+        tx, expected=(tx.job.get("plan") or {}).get("to_version"))
+    if not health.ok:
+        warnings.append(
+            "l'api ne répond plus après sa relance pour le certificat de la CA "
+            f"du Hub ({health.detail}) — voir {log} et docker compose -p "
+            f"{tx.project} logs api")
+    _await_certificate(tx.app_dir / _SSL_DIR / _SERVER_CERT, tx.sleep)
+    if "frontend" in services:
+        result = _restart_service(tx, "frontend")
+        if result.returncode != 0 or result.timed_out:
+            warnings.append(
+                "la relance du frontend a échoué (docker compose -p "
+                f"{tx.project} restart frontend, "
+                f"{_failure(result, tx.budgets.up)}) — nginx "
+                "chargera le certificat présent dans ssl/ à son prochain "
+                f"redémarrage ; voir {log}")
+    return warnings
+
+
+def _certificate_warning(tx: AppTx, state: str) -> str:
+    """(3) du post-verdict : le certificat en service n'est pas celui de la CA
+    du Hub — absent, auto-signé, ou émis par une autre autorité."""
+    cert = f"{_SSL_DIR}/{_SERVER_CERT}"
+    again = ("cert_sync le renouvellera automatiquement (toutes les 6 h), ou "
+             f"docker compose -p {tx.project} restart api frontend")
+    if not (tx.app_dir / _SSL_DIR / _SERVER_CERT).exists():
+        return (f"{cert} toujours absent {_CERT_GRACE_SECONDS:g} s après la relance "
+                "de l'api : la PKI du Hub n'a pas émis de certificat pour cette "
+                "app — vérifiez qu'elle est approuvée au registre du Hub et que "
+                f"la PKI du Hub est initialisée ; {again}")
+    if state == install_finalize.CERT_SELF_SIGNED:
+        return (f"le certificat en service ({cert}) est auto-signé, pas celui "
+                f"de la CA du Hub — {again}")
+    return (f"le certificat en service ({cert}) n'est pas vérifié comme émis par "
+            "la CA du Hub (autre émetteur, ou CA du parc illisible dans "
+            f"HUB_base/certs/ca/ca.crt) — {again}")
+
+
+def _install_finalize(tx: AppTx) -> dict:
+    """Le post-verdict d'une installation (livraison 3, tâche 1) : ce que la
+    CLI faisait APRÈS le verdict et que le Hub ne peut pas faire depuis son
+    conteneur — chemin unique, le job. Étape ``install_finalize``, APRÈS la
+    porte de santé et AVANT ``succeed_app`` :
+
+    1. ``docker compose -p <projet> restart api`` puis porte de santé de
+       l'api (:func:`_restart_for_certificate`) ;
+    2. si le compose a un service ``frontend`` : ``restart frontend`` ;
+    3. avertissement si ``ssl/server.crt`` est toujours absent 10 s après
+       (:func:`_certificate_warning`) — absent, auto-signé ou d'une autre
+       autorité que la CA du parc, qui est lue sur disque ;
+    4. coffre : :func:`hubctl_cli.install_finalize.finalize` — absent ou
+       verrouillé → ``skipped`` ; sauvegardé → ``synced`` ; erreur → ``failed``.
+
+    Une app qui sert en HTTP (``HTTPS_ENABLED=false``) n'a ni relance ni
+    contrôle du certificat ; sans service ``api`` (autre gabarit), aucune
+    relance. Retour ``{"cert", "coffre", "warnings"}`` : les deux premiers
+    vont dans ``job["verdict"]["finalize"]``, les avertissements dans
+    ``job["verdict"]["warnings"]``. **Un échec de (1)-(4) n'annule jamais
+    l'installation** (l'app tourne) : avertissement au verdict, sortie 0 —
+    et la relance du certificat et le coffre sont indépendants : une erreur
+    imprévue de l'un n'empêche pas l'autre."""
+    _save(tx, "running", step=_FINALIZE_STEP)
+    warnings: list[str] = []
+    https = _https_enabled(tx.env.get("HTTPS_ENABLED"))
+    services = service_names(_read_or_empty(tx.app_dir / _APP_COMPOSE))
+    restarted = https and "api" in services
+    if https and not restarted:
+        warnings.append(
+            "aucun service `api` au compose de l'app : ni relance ni contrôle "
+            "du certificat de la CA du Hub — si elle sert en HTTPS, "
+            "resynchronisez-le à la main (docker compose restart api frontend)")
+    elif restarted:
+        try:
+            warnings += _restart_for_certificate(tx, services)
+        except Exception as error:  # filet : la finalisation n'annule jamais
+            warnings.append(_interrupted(
+                "la relance pour le certificat de la CA du Hub", error))
+    outcome = install_finalize.finalize(tx)
+    warnings += list(outcome.get("warnings") or [])
+    if restarted and outcome["cert"] != install_finalize.CERT_OK:
+        warnings.append(_certificate_warning(tx, outcome["cert"]))
+    _note(tx, f"finalisation : certificat {outcome['cert']} ; coffre {outcome['coffre']}")
+    for warning in warnings:
+        _note(tx, f"avertissement : {warning}")
+    return {"cert": outcome["cert"], "coffre": outcome["coffre"],
+            "warnings": warnings}
+
+
 def _run_approved_install(tx: AppTx) -> int:
     """La suite d'un job d'installation approuvé : approbation des valeurs →
     bascule (le clone devient l'app vivante, ``up -d``) → porte de santé sur
-    la version cible → succès (``installed``). Une ``TxError`` avant la borne
-    termine en ``failed`` (work space purgé, rien de vivant modifié) ; après,
-    l'installation est DÉFAITE (:func:`_install_undo`) — retour 1 dans les deux
-    cas. Filet (revue C) : toute exception non-``TxError`` APRÈS la borne
-    déclenche aussi l'annulation, jamais un ``failed`` muet ; avant la borne,
-    elle remonte (le moteur la convertit en ``failed``)."""
+    la version cible → finalisation (:func:`_install_finalize`) → succès
+    (``installed``). Une ``TxError`` avant la borne termine en ``failed``
+    (work space purgé, rien de vivant modifié) ; après, l'installation est
+    DÉFAITE (:func:`_install_undo`) — retour 1 dans les deux cas. Filet
+    (revue C) : toute exception non-``TxError`` APRÈS la borne déclenche aussi
+    l'annulation, jamais un ``failed`` muet ; avant la borne, elle remonte (le
+    moteur la convertit en ``failed``). La finalisation, elle, n'annule
+    jamais : une erreur imprévue y devient un avertissement du verdict."""
     request = dict(tx.job.get("request") or {})
     if not (request.get("approved") or request.get("auto_approve")):
         return 1                       # attend l'approbation : ne se poursuit pas seul
@@ -3564,5 +3760,12 @@ def _run_approved_install(tx: AppTx) -> int:
     if not health.ok:
         _install_undo(tx, cause=f"porte de santé non passée : {health.detail}")
         return 1
-    succeed_app(tx, "installed")
+    try:
+        outcome = _install_finalize(tx)
+    except Exception as error:  # filet : la finalisation n'annule jamais une installation saine
+        outcome = {"cert": install_finalize.CERT_UNKNOWN,
+                   "coffre": install_finalize.COFFRE_FAILED,
+                   "warnings": [_interrupted("la finalisation de l'installation",
+                                             error)]}
+    succeed_app(tx, "installed", finalize=outcome)
     return 0

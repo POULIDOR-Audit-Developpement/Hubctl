@@ -24,11 +24,20 @@ vivant — ``validate_identity`` ne s'applique pas. Contrats testés :
   ``docker compose -p <projet> up -d`` — jamais ``make``, jamais ``sync-env`` ;
 - échec après la borne : il n'y a pas d'état antérieur — ``_install_undo``
   (``docker compose down`` SANS ``-v``, dossier créé retiré, ``failed`` raison
-  ``install``), jamais ``rollback_app``, jamais ``rolled_back``.
+  ``install``), jamais ``rollback_app``, jamais ``rolled_back`` ;
+- post-verdict (livraison 3, tâche 1) : la porte de santé passée, le job
+  FINALISE avant le verdict ``installed`` — relance de l'``api`` puis du
+  ``frontend`` pour que cert_sync écrive le certificat de la CA du Hub,
+  constat du certificat, synchronisation du coffre — étape
+  ``install_finalize``, résultat dans ``verdict["finalize"]`` (``cert``,
+  ``coffre``) et avertissements dans ``verdict["warnings"]``. Un échec de
+  cette finalisation n'annule JAMAIS l'installation (l'app tourne).
 
 Les helpers de ``test_engine_tx_app`` (``_app_docker``, ``_healthy``,
 ``_unhealthy``, ``_instant``, ``_docker_failing``, ``_no_worktree_left``) sont
-importés : mêmes faux, mêmes conventions (règle 9 : aucun docker réel).
+importés : mêmes faux, mêmes conventions (règle 9 : aucun docker réel). Le
+coffre du poste est éloigné par la garde de ``conftest.py`` : les tests qui
+ont besoin d'un coffre en créent un réel sous ``tmp_path``.
 """
 import dataclasses
 import errno
@@ -45,12 +54,18 @@ from hubctl_cli import engine_identity as ident
 from hubctl_cli import engine_journal as jrn
 from hubctl_cli import engine_proc as proc
 from hubctl_cli import engine_tx as txmod
+from hubctl_cli import hub_state
+from hubctl_cli import vault_manager as vm
+from hubctl_cli.coffre import Vault
 from hubctl_cli import park_checks as park
 from hubctl_cli.tests import engine_helpers as helpers
-from hubctl_cli.tests.test_engine_tx_app import (_PowerLoss, _app_docker, _crash_on,
-                                                 _docker_failing, _healthy, _instant,
+from hubctl_cli.tests.test_engine_tx_app import (_PowerLoss, _app_docker, _app_mark,
+                                                 _app_marks, _crash_on,
+                                                 _docker_failing, _docker_failing_all,
+                                                 _healthy, _instant,
                                                  _no_worktree_left, _set_pat,
                                                  _unhealthy)
+from hubctl_cli.tests.test_install_finalize import _Pki, _coffre
 
 # Valeurs décisionnelles d'une soumission d'installation (ce que la CLI met
 # dans ``request.values`` : ports alloués par le Hub, slug, hôte du Hub).
@@ -987,10 +1002,13 @@ def test_install_execute_waits_for_approval_then_runs_when_approved(tmp_path):
     _approve(fx, tx, approved=True)
     assert txmod.execute_app(tx) == 0
     assert tx.job["state"] == "succeeded"
-    assert tx.job["verdict"] == {"reason": "installed", "from_version": None,
-                                 "to_version": "4.11.0",
-                                 "detail": "App monapp installée : 4.11.0",
-                                 "remedy": None}
+    # la finalisation du job (certificat, coffre) a son propre test
+    verdict = {key: value for key, value in tx.job["verdict"].items()
+               if key not in ("finalize", "warnings")}
+    assert verdict == {"reason": "installed", "from_version": None,
+                       "to_version": "4.11.0",
+                       "detail": "App monapp installée : 4.11.0",
+                       "remedy": None}
     assert os.stat(tx.app_dir / ".env").st_mode & 0o777 == 0o600
 
 
@@ -1232,7 +1250,331 @@ def test_install_honours_identity_folder_and_project(tmp_path):
     assert (tx.app_dir / "VERSION").read_text().strip() == "4.11.0"
     compose = [c for c, _kw in _compose_calls(runner)]
     assert compose == [["docker", "compose", "-p", "dossier_app", "build"],
-                       ["docker", "compose", "-p", "dossier_app", "up", "-d"]]
+                       ["docker", "compose", "-p", "dossier_app", "up", "-d"],
+                       ["docker", "compose", "-p", "dossier_app", "restart", "api"],
+                       ["docker", "compose", "-p", "dossier_app", "restart", "frontend"]]
     values = env.parse_env((tx.app_dir / ".env").read_text(encoding="utf-8"))
     assert values["APP_SLUG"] == "slug-app"
     assert tx.job["verdict"]["detail"] == "App slug-app installée : 4.11.0"
+
+
+# ── Livraison 3, tâche 1 : le post-verdict (finalisation de l'installation) ──
+#
+# La porte de santé passée, le job FINALISE avant le verdict ``installed`` :
+# relance de l'api (cert_sync réécrit ssl/ à son démarrage), porte de santé
+# de l'api relancée, grâce laissée au certificat, relance du frontend (nginx
+# charge les certificats au sien), constat du certificat, coffre — étape
+# ``install_finalize``. Rien de tout cela n'annule jamais l'installation
+# (l'app tourne) : un avertissement au verdict, sortie 0.
+
+
+def _fail_on(runner, *marks: str) -> None:
+    """Rend le code 1 toute commande docker dont l'empreinte
+    (:func:`_app_mark`) est dans ``marks`` — le ``fail_on("restart:frontend")``
+    du brief."""
+    _docker_failing_all(runner, lambda cmd: cmd[0] == "docker" and _app_mark(cmd) in marks)
+
+
+def _ready(tmp_path, **release):
+    """(fixture, exécuteur, transaction) d'une installation approuvée, prête
+    à s'exécuter — l'app vivante retirée, la préparation déjà jouée."""
+    fx = helpers.make_app_parc(tmp_path)
+    _remove_live_app(fx)
+    return (fx, *_install_ready_to_approve(tmp_path, fx, **release))
+
+
+def _write_cert(app_dir: Path, pem: bytes) -> None:
+    """Ce que cert_sync écrit au démarrage de l'api (ou generate-ssl.sh)."""
+    (app_dir / "ssl").mkdir(parents=True, exist_ok=True)
+    (app_dir / "ssl" / "server.crt").write_bytes(pem)
+
+
+def _warnings(tx, *words: str) -> list[str]:
+    """Avertissements du verdict qui contiennent tous les ``words``."""
+    return [warning for warning in tx.job["verdict"]["warnings"]
+            if all(word in warning for word in words)]
+
+
+def test_install_finalize_restarts_api_then_frontend(tmp_path):
+    fx, runner, tx = _ready(tmp_path)
+    assert txmod.execute_app(tx) == 0
+    marks = [_app_mark(c) for c, _ in runner.calls if c[0] == "docker"]
+    assert marks[-3:] == ["up", "restart:api", "restart:frontend"]   # après la porte de santé
+    assert tx.job["verdict"]["reason"] == "installed"
+    assert tx.job["verdict"]["finalize"]["coffre"] == "skipped"  # pas de coffre dans la fixture
+    assert (tx.app_dir / "VERSION").read_text().strip() == "4.11.0"   # l'app est là
+    assert not tx.work_dir.exists()
+
+
+def test_install_finalize_failure_keeps_installed(tmp_path, monkeypatch):
+    fx, runner, tx = _ready(tmp_path)
+    calls = _forbid_rollback_app(monkeypatch)
+    _fail_on(runner, "restart:frontend")       # le compose restart frontend rend 1
+    assert txmod.execute_app(tx) == 0                       # l'app tourne : pas d'annulation
+    assert any("frontend" in warning for warning in tx.job["verdict"]["warnings"])
+    assert (tx.job["state"], tx.job["verdict"]["reason"]) == ("succeeded", "installed")
+    assert (tx.app_dir / "VERSION").read_text().strip() == "4.11.0"
+    assert calls == []
+
+
+def test_install_finalize_runs_after_the_health_gate_under_its_step(tmp_path):
+    """Ordre : la porte de santé de la bascule (3 sondes saines) est passée
+    quand l'api est relancée, celle de sa relance aussi quand le frontend
+    l'est ; chaque commande de la finalisation voit le job en
+    ``running``/``install_finalize`` ; le verdict suit."""
+    fx, runner, tx = _ready(tmp_path)
+    seen, probes = [], []
+    base = tx.probe
+
+    def probe(url, *, timeout=0.0):
+        probes.append(url)
+        return base(url, timeout=timeout)
+
+    def note(cmd, kw):
+        if cmd[0] == "docker":
+            job = jrn.read_job(fx.journal_root, tx.job["id"])
+            seen.append((_app_mark(cmd), job["state"], job["step"], len(probes)))
+
+    tx.probe, runner.before_call = probe, note
+    assert txmod.execute_app(tx) == 0
+    restarts = [entry for entry in seen if entry[0].startswith("restart:")]
+    assert [entry[0] for entry in restarts] == ["restart:api", "restart:frontend"]
+    assert {entry[1:3] for entry in restarts} == {("running", "install_finalize")}
+    assert restarts[0][3] == 3                  # la porte de la bascule : 3 sondes
+    assert restarts[1][3] == 6                  # puis celle de l'api relancée
+    assert _events(tx)[-3:] == [("running", "switch"),
+                                ("running", "install_finalize"),
+                                ("succeeded", "install_finalize")]
+    assert tx.job["step"] == "install_finalize"
+
+
+def test_install_finalize_reports_its_outcome_in_the_verdict(tmp_path):
+    """Le verdict ``installed`` porte la finalisation : ``finalize`` (cert,
+    coffre) et ses avertissements. Sans certificat ni coffre : le certificat
+    est ``unknown`` — et dit —, le coffre est passé sans bruit."""
+    fx, runner, tx = _ready(tmp_path)
+    assert txmod.execute_app(tx) == 0
+    verdict = tx.job["verdict"]
+    assert {key: verdict[key] for key in ("reason", "from_version", "to_version",
+                                          "detail", "remedy")} == {
+        "reason": "installed", "from_version": None, "to_version": "4.11.0",
+        "detail": "App monapp installée : 4.11.0", "remedy": None}
+    assert verdict["finalize"] == {"cert": "unknown", "coffre": "skipped"}
+    assert len(verdict["warnings"]) == 1
+    assert "ssl/server.crt" in verdict["warnings"][0]
+    assert json.loads((tx.job_dir / "job.json").read_text(encoding="utf-8"))["verdict"] == verdict
+
+
+def test_install_finalize_waits_ten_seconds_for_the_certificate(tmp_path):
+    """cert_sync écrit ``ssl/server.crt`` au démarrage de l'api : la grâce
+    accordée est de 10 s, par pas de 2 s — et jamais plus, même s'il ne vient
+    pas (avertissement, l'installation reste réussie)."""
+    fx, runner, tx = _ready(tmp_path)
+    slept = []
+    tx.sleep = slept.append
+    assert txmod.execute_app(tx) == 0
+    assert slept[-5:] == [2.0] * 5                 # 10 s au total
+    assert sum(slept[-5:]) == 10.0
+    assert _warnings(tx, "ssl/server.crt", "absent")      # toujours absent : dit
+
+
+def test_install_finalize_does_not_wait_once_the_certificate_is_there(tmp_path):
+    fx, runner, tx = _ready(tmp_path)
+    slept = []
+    tx.sleep = slept.append
+
+    def cert_sync(cmd, kw):
+        if _app_mark(cmd) == "restart:api":
+            _write_cert(tx.app_dir, _Pki().self_signed)
+
+    runner.before_call = cert_sync
+    assert txmod.execute_app(tx) == 0
+    gate = proc._PROBE_INTERVAL                    # les deux portes de santé, rien d'autre
+    assert slept == [gate, gate, gate, gate]
+    assert tx.job["verdict"]["finalize"]["cert"] == "self_signed"
+    assert _app_marks(runner)[-2:] == ["restart:api", "restart:frontend"]
+
+
+@pytest.mark.parametrize("cert, ca_du_parc, attendu, avertit", [
+    ("park_signed", True, "ok", False),
+    ("self_signed", True, "self_signed", True),
+    ("other_signed", True, "unknown", True),
+    ("park_signed", False, "unknown", True),
+], ids=["ca-du-parc", "auto-signé", "autre-ca", "ca-du-parc-absente"])
+def test_install_finalize_reports_the_certificate_written_by_cert_sync(
+        tmp_path, cert, ca_du_parc, attendu, avertit):
+    """Le certificat que cert_sync a réécrit au démarrage de l'api relancée :
+    ``ok`` seulement s'il est signé par la CA du parc — celle que le Hub sert
+    et qui signe ses apps, lue sur disque (le moteur n'appelle jamais le
+    Hub) ; auto-signé, d'une autre autorité ou sans CA pour le vérifier :
+    l'état est dit, et un avertissement avec."""
+    fx, runner, tx = _ready(tmp_path)
+    pki = _Pki()
+    ca = fx.parc / "HUB_base" / "certs" / "ca" / "ca.crt"
+    if ca_du_parc:
+        ca.parent.mkdir(parents=True)
+        ca.write_bytes(pki.ca_pem)
+
+    def cert_sync(cmd, kw):
+        if _app_mark(cmd) == "restart:api":
+            _write_cert(tx.app_dir, getattr(pki, cert))
+
+    runner.before_call = cert_sync
+    assert txmod.execute_app(tx) == 0
+    assert tx.job["verdict"]["finalize"]["cert"] == attendu
+    assert bool(_warnings(tx, "ssl/server.crt")) is avertit
+
+
+def test_install_finalize_skips_the_restarts_for_an_http_app(tmp_path):
+    """Une app qui sert en HTTP (``HTTPS_ENABLED=false`` : elle le déclare) n'a
+    aucun certificat à recharger : ni relance, ni attente, ni avertissement
+    — le coffre, lui, suit toujours."""
+    fx, runner, tx = _ready(
+        tmp_path, env_example="API_PORT=\nPOSTGRES_PASSWORD=change\nHTTPS_ENABLED=false\n")
+    slept = []
+    tx.sleep = slept.append
+    assert txmod.execute_app(tx) == 0
+    assert _app_marks(runner) == ["up"]
+    assert tx.job["verdict"]["finalize"] == {"cert": "unknown", "coffre": "skipped"}
+    assert tx.job["verdict"]["warnings"] == []
+    assert slept == [proc._PROBE_INTERVAL] * 2        # la porte de la bascule, rien d'autre
+
+
+def test_install_finalize_without_api_service_never_restarts(tmp_path):
+    """App d'un autre gabarit, sans service ``api`` : la relance pour le
+    certificat n'a pas de sens — aucun ``restart`` n'est lancé, un
+    avertissement dit pourquoi, l'installation est réussie."""
+    compose = helpers.APP_COMPOSE.replace("  api:\n", "  backend:\n")
+    fx, runner, tx = _ready(tmp_path, compose=compose)
+    assert txmod.execute_app(tx) == 0
+    assert _app_marks(runner) == ["up"]
+    assert tx.job["verdict"]["reason"] == "installed"
+    assert any("api" in warning for warning in tx.job["verdict"]["warnings"])
+
+
+def test_install_finalize_api_down_after_its_restart_is_a_warning(tmp_path, monkeypatch):
+    """L'api ne revient pas après SA relance : l'installation n'est PAS
+    annulée pour autant (le moteur ne défait jamais ce qu'il a réussi) —
+    l'avertissement le dit, le job finit ``installed``, retour 0."""
+    fx, runner, tx = _ready(tmp_path)
+    calls = _forbid_rollback_app(monkeypatch)
+    probes = []
+
+    def probe(url, *, timeout=0.0):
+        probes.append(url)
+        # les 3 sondes saines de la porte de la bascule, plus rien après la relance
+        return {"status": "healthy", "version": "4.11.0"} if len(probes) <= 3 else _unhealthy(url)
+
+    tx.probe = probe
+    assert txmod.execute_app(tx) == 0
+    assert (tx.job["state"], tx.job["verdict"]["reason"]) == ("succeeded", "installed")
+    assert _warnings(tx, "api", "relance")
+    assert tx.app_dir.is_dir() and calls == []
+
+
+def test_install_finalize_api_restart_failure_is_a_warning(tmp_path):
+    fx, runner, tx = _ready(tmp_path)
+    _fail_on(runner, "restart:api")
+    assert txmod.execute_app(tx) == 0
+    warnings = tx.job["verdict"]["warnings"]
+    assert any("restart api" in warning and "install_finalize.log" in warning for warning in warnings)
+    # la relance du frontend n'en dépend pas : elle a bien eu lieu
+    assert _app_marks(runner)[-2:] == ["restart:api", "restart:frontend"]
+
+
+def test_install_finalize_unexpected_error_in_the_restarts_keeps_the_coffre(
+        tmp_path, monkeypatch):
+    """Filet sur la relance : une erreur imprévue (ici de la sonde, à la porte
+    de santé de l'api relancée) devient un avertissement — et le coffre,
+    indépendant, est synchronisé quand même."""
+    fx, runner, tx = _ready(tmp_path)
+    monkeypatch.setattr(hub_state, "APPS_DIR", fx.parc / "APPS")
+    monkeypatch.setattr(hub_state, "HUB_DIR", fx.parc / "HUB_base")
+    monkeypatch.setattr(vm, "_backup_db", lambda vault, *, on_log=None: False)
+    coffre = _coffre(tmp_path)
+    monkeypatch.setattr(hub_state, "vault_path", lambda: coffre)
+    base, probes = tx.probe, []
+
+    def probe(url, *, timeout=0.0):
+        probes.append(url)
+        if len(probes) > 3:              # la porte de santé de l'api relancée
+            raise RuntimeError("panne imprévue de la sonde")
+        return base(url, timeout=timeout)
+
+    tx.probe = probe
+    assert txmod.execute_app(tx) == 0
+    assert tx.job["verdict"]["finalize"]["coffre"] == "synced"
+    assert _warnings(tx, "relance", "RuntimeError")
+    assert not [entry for entry in _app_marks(runner) if entry == "restart:frontend"]
+
+
+def test_install_finalize_unexpected_error_never_fails_the_install(tmp_path, monkeypatch):
+    """Filet du moteur : la finalisation lève une erreur imprévue avant même
+    de commencer (ici en journalisant son étape) — l'installation est réussie
+    (l'app tourne), le verdict le dit avec un avertissement et un coffre non
+    synchronisé."""
+    fx, runner, tx = _ready(tmp_path)
+    real_save = txmod._save
+
+    def save(transaction, state, **fields):
+        if fields.get("step") == "install_finalize":
+            raise RuntimeError("panne imprévue de la finalisation")
+        return real_save(transaction, state, **fields)
+
+    monkeypatch.setattr(txmod, "_save", save)
+    assert txmod.execute_app(tx) == 0
+    assert (tx.job["state"], tx.job["verdict"]["reason"]) == ("succeeded", "installed")
+    assert tx.job["verdict"]["finalize"] == {"cert": "unknown", "coffre": "failed"}
+    assert len(tx.job["verdict"]["warnings"]) == 1
+    assert "RuntimeError" in tx.job["verdict"]["warnings"][0]
+    assert tx.app_dir.is_dir()
+
+
+def test_install_finalize_pushes_the_installed_env_to_the_coffre(tmp_path, monkeypatch):
+    """Un coffre que la clé locale déverrouille : la vraie sauvegarde part
+    (docker en moins) et le ``.env`` de l'app qui vient d'être installée
+    entre au coffre — sans qu'aucun de ses secrets ne finisse dans le
+    journal du job."""
+    fx, runner, tx = _ready(tmp_path)
+    monkeypatch.setattr(hub_state, "APPS_DIR", fx.parc / "APPS")
+    monkeypatch.setattr(hub_state, "HUB_DIR", fx.parc / "HUB_base")        # pas de Hub ici
+    monkeypatch.setattr(vm, "_backup_db", lambda vault, *, on_log=None: False)   # docker exec
+    coffre = _coffre(tmp_path)
+    monkeypatch.setattr(hub_state, "vault_path", lambda: coffre)
+    assert txmod.execute_app(tx) == 0
+    assert tx.job["verdict"]["finalize"] == {"cert": "unknown", "coffre": "synced"}
+    assert not _warnings(tx, "coffre")
+    vault = Vault(coffre)
+    assert vault.unlock_stored()
+    live = env.parse_env((tx.app_dir / ".env").read_text(encoding="utf-8"))
+    assert vault.get_entry("app:monapp")["POSTGRES_PASSWORD"] == live["POSTGRES_PASSWORD"]
+    assert vault.get_entry("app:monapp")["API_PORT"] == "9101"
+    for path in sorted(tx.job_dir.rglob("*")):
+        if path.is_file():
+            assert live["POSTGRES_PASSWORD"] not in path.read_text(
+                encoding="utf-8", errors="replace"), path
+
+
+def test_install_finalize_coffre_failure_keeps_installed(tmp_path, monkeypatch):
+    fx, runner, tx = _ready(tmp_path)
+    coffre = _coffre(tmp_path)
+    monkeypatch.setattr(hub_state, "vault_path", lambda: coffre)
+
+    def backup_all(self, *, on_log=None):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(vm.VaultManager, "backup_all", backup_all)
+    assert txmod.execute_app(tx) == 0
+    assert (tx.job["state"], tx.job["verdict"]["reason"]) == ("succeeded", "installed")
+    assert tx.job["verdict"]["finalize"]["coffre"] == "failed"
+    assert _warnings(tx, "coffre", "No space left on device", "hubctl vault backup")
+
+
+def test_install_finalize_journals_its_outcome_under_its_step(tmp_path):
+    """Le journal de l'étape existe et dit l'issue — le volet « journal » de
+    l'UI (``logs/<étape>.log``) n'est jamais vide sur cette étape."""
+    fx, runner, tx = _ready(tmp_path)
+    assert txmod.execute_app(tx) == 0
+    log = (tx.job_dir / "logs" / "install_finalize.log").read_text(encoding="utf-8")
+    assert "certificat unknown" in log and "coffre skipped" in log
+    assert "ssl/server.crt" in log                 # l'avertissement y est aussi

@@ -183,13 +183,19 @@ def _engine_seams(monkeypatch, fx, version, *, docker=None):
     parc (celui de la fixture — JAMAIS le vrai), l'exécuteur (hybride : vrai
     git, docker factice), la sonde (saine à ``version``), la veille de la
     porte de santé et la détection des étapes hôte (aucune). Retourne
-    l'exécuteur, pour juger les commandes."""
+    l'exécuteur, pour juger les commandes.
+
+    Le post-verdict d'une installation (livraison 3) a ses deux coutures : la
+    grâce laissée au certificat — la veille d'un job ``run_job`` est la vraie
+    (``time.sleep``), elle vaut 0 s — et le coffre, que la garde de
+    ``conftest.py`` tient à l'écart du poste (absent : ``skipped``)."""
     runner = _SeamedRunner(script={"docker": docker or _app_docker()})
     monkeypatch.setattr(engine.hub_state, "PARC_ROOT", fx.parc)
     monkeypatch.setattr(engine.engine_proc, "run", runner)
     monkeypatch.setattr(engine.engine_proc, "probe_json", _healthy(version))
     monkeypatch.setattr(engine.engine_proc, "_PROBE_INTERVAL", 0.0)
     monkeypatch.setattr(engine.engine_host, "host_steps", lambda *a, **k: [])
+    monkeypatch.setattr(txmod, "_CERT_GRACE_SECONDS", 0.0)
     return runner
 
 
@@ -253,7 +259,9 @@ def test_run_job_app_without_identity_fails_cleanly(tmp_path):
 def test_run_job_dispatches_app_install(tmp_path, monkeypatch):
     """``kind="app"`` en mode ``install`` : la transaction d'installation
     (clone, ``.env`` généré, bascule) jusqu'au verdict ``installed`` — le
-    dossier de l'app naît dans le parc de la fixture."""
+    dossier de l'app naît dans le parc de la fixture. Le post-verdict est du
+    job (livraison 3, tâche 1) : l'api puis le frontend sont relancés pour le
+    certificat de la CA du Hub, et le verdict en porte l'issue."""
     fx = helpers.make_app_parc(tmp_path)
     shutil.rmtree(fx.app_dir)                    # l'app n'existe pas encore
     helpers.publish_app_release(fx, "4.11.0")
@@ -270,7 +278,10 @@ def test_run_job_dispatches_app_install(tmp_path, monkeypatch):
     assert (fx.app_dir / "VERSION").read_text().strip() == "4.11.0"
     assert [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]] == [
         ["docker", "compose", "-p", "monapp", "build"],
-        ["docker", "compose", "-p", "monapp", "up", "-d"]]
+        ["docker", "compose", "-p", "monapp", "up", "-d"],
+        ["docker", "compose", "-p", "monapp", "restart", "api"],
+        ["docker", "compose", "-p", "monapp", "restart", "frontend"]]
+    assert final["verdict"]["finalize"] == {"cert": "unknown", "coffre": "skipped"}
 
 
 @pytest.mark.parametrize("mode", ["update", "install"])

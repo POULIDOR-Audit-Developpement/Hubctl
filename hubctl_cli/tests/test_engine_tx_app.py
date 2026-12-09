@@ -1982,10 +1982,13 @@ def _app_mark(cmd):
     au minimum : ``docker image inspect`` et ``docker ps`` — lectures de la
     vraie séquence (revérification des images attendues, conteneur de la base
     par labels) — ne marquent rien ; la comparaison porte sur l'ordre
-    RELATIF des marqueurs ``tag…`` → ``dump`` → ``stop`` → ``up``."""
+    RELATIF des marqueurs ``tag…`` → ``dump`` → ``stop`` → ``up`` →
+    ``restart:<service>`` (post-verdict d'une installation, livraison 3)."""
     if cmd[1] == "tag":     return "tag:" + cmd[2].split("/")[-1].split(":")[0]
     if cmd[1] == "exec":    return "dump" if "pg_dump" in cmd else "psql"
-    if cmd[1] == "compose": return "up" if "up" in cmd else ("stop" if "stop" in cmd else "images")
+    if cmd[1] == "compose":
+        if "restart" in cmd: return "restart:" + cmd[-1]
+        return "up" if "up" in cmd else ("stop" if "stop" in cmd else "images")
     if cmd[1] in ("image", "ps"): return ""
     return cmd[1]
 
