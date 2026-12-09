@@ -14,7 +14,7 @@ connaissent pas le coffre — la lecture X.509 et ``vault_manager`` vivent ici.
   (émetteur égal à son sujet ET signature vérifiée), lui-même, une autre
   autorité, ``""`` s'il est illisible ;
 - :func:`certificate_state` : l'état du certificat d'une app tel que le
-  verdict le rangé — ``ok`` (signé par la CA du parc, lue sur disque : le
+  verdict le rangera — ``ok`` (signé par la CA du parc, lue sur disque : le
   moteur n'appelle jamais le Hub), ``self_signed``, ``unknown`` (absent,
   illisible, ou d'une autre autorité) ;
 - :func:`sync_vault` : le coffre du parc reçoit l'état courant, AU MIEUX —
@@ -50,6 +50,8 @@ COFFRE_SKIPPED = "skipped"
 COFFRE_FAILED = "failed"
 
 # La consigne quand le coffre n'a pas pu être synchronisé.
+COFFRE_REMEDIATION = "hubctl vault backup"
+
 # La CA racine du parc, sur disque : celle que le Hub sert à /api/pki/ca.crt
 # (``./certs:/code/certs`` de son compose) et qui signe les apps (cert_sync).
 _HUB_DIRNAME = "HUB_base"
@@ -62,8 +64,6 @@ _CERT_RELPATH = ("ssl", "server.crt")
 # durer, sur un support lent. Au-delà, le job écrira son verdict sans
 # l'attendre : jamais un job resté ``running`` sur une étape « au mieux ».
 VAULT_TIMEOUT = 600.0
-
-COFFRE_REMEDIATION = "hubctl vault backup"
 
 
 # ── Le certificat ────────────────────────────────────────────────────────────
