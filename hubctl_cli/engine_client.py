@@ -24,7 +24,9 @@ disque), le client reconnaît l'ancien démon à son ``/health`` — sans clé
 
 Source et PAT (spec §10) : ``hubctl update --set-source <url>
 [--set-source-pat-stdin]`` écrit ``update_source.json`` et
-``update_source.pat`` (0600) sous la racine d'état ; ``--show-source`` les
+``update_source.pat`` (0600) sous la racine d'état — en déléguant à
+:func:`engine_git.save_source_config`, les contrôles du démon (livraison 3,
+revue F1 : la CLI n'est pas un second écrivain) ; ``--show-source`` les
 affiche SANS jamais révéler le PAT — il ne va dans aucun journal ni argv.
 
 stdlib uniquement, aucun import différé : la bascule remplace les fichiers
@@ -591,7 +593,12 @@ def action_update_source(console, *, url: str | None = None,
     """``hubctl update --set-source <url> [--set-source-pat-stdin]`` et
     ``--show-source`` : la source vit sous la racine d'état
     (``update_source.json``, ``update_source.pat`` 0600). Le PAT arrive par
-    stdin, ne va JAMAIS dans un journal ni en argv, n'est JAMAIS affiché."""
+    stdin, ne va JAMAIS dans un journal ni en argv, n'est JAMAIS affiché.
+
+    L'écriture est déléguée à :func:`engine_git.save_source_config` — les
+    mêmes contrôles que ``PUT /source`` du démon (livraison 3, revue F1 :
+    la CLI n'est plus un second écrivain sans validation) ; URL et PAT sont
+    contrôlés AVANT toute écriture, le stdin est lu AVANT la délégation."""
     con = console
     root = engine_journal.state_root()
     if show:
@@ -601,29 +608,32 @@ def action_update_source(console, *, url: str | None = None,
         con.print("PAT : enregistré (update_source.pat, 0600)"
                   if config.pat else "PAT : aucun (usage anonyme — dépôt public)")
         return 0
-    wrote = False
-    if url:
-        path = root / "update_source.json"
-        engine_journal.write_json_atomic(path, {"url": url})
-        con.print(f"✓ source enregistrée : {url} ({path})")
-        wrote = True
+    pat: str | None = None
     if pat_stdin:
         pat = sys.stdin.readline().strip()
         if not pat:
             con.print("✗ aucun PAT reçu sur stdin — rien n'a été écrit.")
             return 1
-        path = root / "update_source.pat"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(descriptor, (pat + "\n").encode("utf-8"))
-        finally:
-            os.close(descriptor)
-        os.chmod(path, 0o600)  # un fichier préexistant garde son mode strict
-        con.print(f"✓ PAT enregistré ({path}, mode 0600).")
-        wrote = True
-    if not wrote:
+    if url is None and pat is None:
         con.print("✗ rien à faire : --set-source <url>, --set-source-pat-stdin "
                   "ou --show-source.")
         return 2
+    try:
+        engine_git.save_source_config(root, url=url, pat=pat)
+    except ValueError as error:
+        # Le message de save_source_config ne recopie jamais la valeur —
+        # elle peut porter un jeton : affiché tel quel, sans l'URL fautive.
+        con.print(f"✗ {error}")
+        return 1
+    except OSError as error:
+        reason = error.strerror or type(error).__name__
+        con.print(f"✗ écriture du réglage de la source impossible ({reason}).")
+        return 1
+    if url is not None:
+        # Valeur validée avant l'écriture : une URL HTTPS nue, sûre à montrer.
+        con.print(f"✓ source enregistrée : {url} "
+                  f"({root / engine_git.SOURCE_URL_FILE})")
+    if pat is not None:
+        con.print(f"✓ PAT enregistré ({root / engine_git.SOURCE_PAT_FILE}, "
+                  "mode 0600).")
     return 0

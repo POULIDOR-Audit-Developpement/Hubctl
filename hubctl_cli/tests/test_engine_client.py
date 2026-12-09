@@ -525,6 +525,52 @@ def test_update_source_empty_pat_is_refused(tmp_path, monkeypatch):
     assert client.action_update_source(out, url="https://x.example/meta.git",
                                        pat_stdin=True) == 1
     assert not (tmp_path / "update_source.pat").exists()
+    assert not (tmp_path / "update_source.json").exists()  # stdin lu AVANT : rien à moitié posé
+
+
+@pytest.mark.parametrize("bad", [
+    "http://us3r:jeton@host/repo.git",       # identifiants + pas HTTPS
+    "https://us3r:jeton@host/repo.git",      # identifiants incorporés
+    "http://host/repo.git",                  # jamais du HTTP : un PAT n'y voyage pas
+])
+def test_update_source_refuses_bad_url_and_writes_nothing(
+        tmp_path, monkeypatch, bad):
+    """Revue F1 : la CLI délègue à save_source_config, les contrôles du
+    démon s'appliquent — une URL refusée (identifiants incorporés, HTTP)
+    donne une erreur claire qui ne recopie JAMAIS la valeur (elle peut
+    porter un jeton), et AUCUN fichier n'est écrit, pas même un reste."""
+    monkeypatch.setenv("HUBCTL_STATE_DIR", str(tmp_path))
+    out = _console()
+    assert client.action_update_source(out, url=bad) == 1
+    assert out.text.strip().startswith("✗")
+    assert bad not in out.text and "us3r" not in out.text
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_update_source_writes_exactly_what_put_source_writes(
+        tmp_path, monkeypatch):
+    """Parité CLI/démon (revue F1) : ``--set-source`` + PAT par stdin écrit —
+    octets et modes — EXACTEMENT ce que ``PUT /source`` écrirait : les deux
+    passent par ``save_source_config`` (le démon l'appelle depuis
+    ``put_source``), la CLI ne garde aucun code d'écriture propre."""
+    from hubctl_cli import engine_git as git
+
+    monkeypatch.setenv("HUBCTL_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr("sys.stdin", io.StringIO("ghp_supersecret\n"))
+    out = _console()
+    url = "https://github.com/org/repo.git"
+    assert client.action_update_source(out, url=url, pat_stdin=True) == 0
+    cli = {path.name: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+           for path in tmp_path.iterdir()}
+    assert cli["update_source.pat"][1] == 0o600
+    assert json.loads(cli["update_source.json"][0].decode()) == {"url": url}
+
+    for path in tmp_path.iterdir():
+        path.unlink()
+    git.save_source_config(tmp_path, url=url, pat="ghp_supersecret")
+    demon = {path.name: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+             for path in tmp_path.iterdir()}
+    assert cli == demon
 
 
 def test_update_source_show_never_prints_the_pat(tmp_path, monkeypatch):
