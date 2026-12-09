@@ -46,6 +46,7 @@ from hubctl_cli import engine_env as env
 from hubctl_cli import engine_journal as jrn
 from hubctl_cli import engine_proc as proc
 from hubctl_cli import engine_tx as txmod
+from hubctl_cli import update_serve as serve
 from hubctl_cli.tests import engine_helpers as helpers
 from hubctl_cli.tests.test_engine_tx_app import _app_docker, _docker_failing
 
@@ -251,6 +252,45 @@ def test_rollback_failure_concludes_rollback_failed(tmp_path, monkeypatch):
     assert verdict["remedy"]                      # la procédure manuelle est dite
     # la copie ET le point d'origine restent en place
     assert (jrn.job_dir(fx.journal_root, job["id"]) / "restore" / "manifest.json").is_file()
+    assert (origin_dir / "restore" / "manifest.json").is_file()
+
+
+# ── Reprise d'un retour manuel interrompu (spec §8) ──────────────────────────
+
+
+def test_recover_interrupted_manual_rollback_concludes_rolled_back(
+        tmp_path, monkeypatch):
+    """Coupure pendant le retour arrière d'un retour MANUEL (spec §8, revue
+    finale, Minor 4) : le job ``kind=rollback`` est laissé en
+    ``rolling_back``, exécutant mort. ``recover_jobs`` le rattache — retour
+    arrière en cours → il reste ``rolling_back``, la cause de la reprise
+    notée en ``error`` — puis l'exécution reprise (le chemin ``rollback_tx``
+    de la reprise, générique comme pour hub/app) conclut ``rolled_back`` ;
+    le point d'origine reste intact (ruling 09/12), la copie est consommée."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0")
+    runner = _seams(monkeypatch, fx, app=True)
+    origin = _origin_app_update(fx, runner)
+    origin_dir = jrn.job_dir(fx.journal_root, origin["id"])
+    # simulate crash : le retour manuel en pleine restauration, runner mort
+    job = _manual_rollback_job(fx, origin)
+    jrn.set_state(fx.journal_root, job["id"], "rolling_back")
+
+    # la reprise rattache le job (aucun runner.pid vivant)
+    assert serve.recover_jobs(fx.journal_root) == [job["id"]]
+    repris = jrn.read_job(fx.journal_root, job["id"])
+    assert repris["state"] == "rolling_back"
+    assert "retour arrière interrompu" in (repris.get("error") or "")
+
+    # l'exécution reprise (l'ouvrier relance l'exécutant : même mécanique que
+    # les reprises hub/app) conclut le retour, depuis la COPIE du point
+    assert engine.run_job(job["id"], state_root=fx.state_root) == 3
+    final = jrn.read_job(fx.journal_root, job["id"])
+    assert final["state"] == "rolled_back"
+    assert final["verdict"]["reason"] == "rolled_back"
+    assert (fx.app_dir / "VERSION").read_text().strip() == "4.10.0"
+    # la copie est consommée ; le point d'origine est intact
+    assert not (jrn.job_dir(fx.journal_root, job["id"]) / "restore").exists()
     assert (origin_dir / "restore" / "manifest.json").is_file()
 
 
