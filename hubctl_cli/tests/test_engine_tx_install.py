@@ -1378,6 +1378,26 @@ def test_install_finalize_waits_ten_seconds_for_the_certificate(tmp_path):
     assert _warnings(tx, "ssl/server.crt", "absent")      # toujours absent : dit
 
 
+def test_install_finalize_waits_for_the_cert_before_restarting_the_frontend(tmp_path):
+    """Le frontend n'est relancé QU'UNE FOIS le certificat attendu : nginx
+    charge les certificats à son démarrage — le relancer pendant la grâce,
+    c'est lui faire servir l'ancien (ou aucun)."""
+    fx, runner, tx = _ready(tmp_path)
+    order = []
+    tx.sleep = lambda seconds: order.append(("grâce", seconds))
+    runner.before_call = lambda cmd, kw: order.append(("docker", _app_mark(cmd)))
+    assert txmod.execute_app(tx) == 0
+    # la suite, hors les veilles des portes de santé (l'intervalle de leurs sondes)
+    gate = proc._PROBE_INTERVAL
+    steps = [entry for entry in order
+             if (entry[0] == "grâce" and entry[1] != gate)
+             or entry[1] in ("up", "restart:api", "restart:frontend")]
+    assert steps == [
+        ("docker", "up"), ("docker", "restart:api"),
+        ("grâce", 2.0), ("grâce", 2.0), ("grâce", 2.0), ("grâce", 2.0),
+        ("grâce", 2.0), ("docker", "restart:frontend")]
+
+
 def test_install_finalize_does_not_wait_once_the_certificate_is_there(tmp_path):
     fx, runner, tx = _ready(tmp_path)
     slept = []

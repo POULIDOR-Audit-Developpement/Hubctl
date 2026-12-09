@@ -201,6 +201,19 @@ def test_sync_vault_locked_is_skipped_and_launches_nothing(tmp_path, monkeypatch
     assert fin.sync_vault(path) == ("skipped", [])
 
 
+def test_sync_vault_unreadable_vault_is_skipped_and_launches_nothing(tmp_path, monkeypatch):
+    """Le déverrouillage lève (coffre corrompu) : passé comme un coffre
+    verrouillé — rien n'est lancé, et surtout rien ne remonte."""
+    path = _coffre(tmp_path)
+
+    def broken(self):
+        raise ValueError("coffre illisible")
+
+    monkeypatch.setattr(Vault, "unlock_stored", broken)
+    _spy_backups(monkeypatch, never=True)
+    assert fin.sync_vault(path) == ("skipped", [])
+
+
 def test_sync_vault_unlockable_hands_an_open_vault_to_the_backup(tmp_path, monkeypatch):
     """Coffre présent et déverrouillable par la clé locale : la sauvegarde
     part, sur CE coffre, déverrouillé."""
