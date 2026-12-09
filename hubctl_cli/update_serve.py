@@ -198,6 +198,12 @@ _APP_SUBJECT_ERROR = (
     "subject invalide : un job d'app exige un subject non vide, différent "
     'de "hub" et sans séparateur de chemin')
 
+# Refus d'un sujet de retour manuel (livraison 4) : même forme que les apps,
+# « hub » compris — le sujet du retour est celui du job d'origine à défaire.
+_ROLLBACK_SUBJECT_ERROR = (
+    "subject invalide : un retour manuel exige un subject non vide et sans "
+    "séparateur de chemin")
+
 # Modes de transaction d'app lus par POST /jobs (défaut `update`).
 _APP_MODES = ("update", "install")
 
@@ -643,17 +649,18 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
                request: dict | None = None) -> tuple[int, dict]:
     """Soumission d'un job → ``(code, payload)`` (routes POST /jobs).
 
-    - ``kind`` ∈ ``{"hub", "app"}``, autre nature → ``(400, {"erreur":
-      "non géré par cette livraison"})`` ; un job ``hub`` exige
+    - ``kind`` ∈ ``{"hub", "app", "rollback"}``, autre nature → ``(400,
+      {"erreur": "non géré par cette livraison"})`` ; un job ``hub`` exige
       ``subject == "hub"`` (même 400 sinon) ; un job ``app`` exige un
       ``subject`` non vide, différent de ``"hub"`` et sans séparateur de
       chemin (il sert de nom au dossier du job) → ``(400, {"erreur":
       "subject invalide…"})`` — validation MINIMALE : la vraie validation
       de l'identité d'une app vit dans le job ;
     - ``request`` (demande de transaction d'app : ``mode``, ``identity``,
-      ``values``…) est fusionné avec les drapeaux, qui sont rangés AU PREMIER
-      NIVEAU de la demande et font foi sur toute clé homonyme — c'est là que
-      les lisent ``_is_runnable`` (``RUNNABLE_STATES``) et ``execute`` ;
+      ``values``… ; d'un retour manuel : ``restore_of``) est fusionné avec
+      les drapeaux, qui sont rangés AU PREMIER NIVEAU de la demande et font
+      foi sur toute clé homonyme — c'est là que les lisent ``_is_runnable``
+      (``RUNNABLE_STATES``) et ``execute`` ;
     - une demande qui transporterait un secret (garde récursive du journal,
       :func:`engine_journal._refuse_secrets`) → ``(400, {"erreur": …})``,
       refus AVANT toute écriture ;
@@ -665,6 +672,15 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
       ``start_repair`` (``read_repair_state`` et sa garde
       d'obsolescence) — jamais de fetch/checkout concurrents avec le
       moteur ; la racine d'état est le parent du ``journal_root`` ;
+    - un retour manuel (``kind="rollback"``, livraison 4) est gardé AVANT
+      toute écriture (cf. :func:`_refuse_rollback_request`) : ``restore_of``
+      absent → 400 ; ``dry_run``/``auto_approve`` → 400 (ni simulation ni
+      approbation sur un retour manuel) ; job d'origine inconnu ou sans
+      point de restauration conservé → 409 ; un job ACTIF du sujet → 409
+      (garde de file, validation L4 : la fenêtre « runner mort » est close
+      avant le balayage ``recover_jobs``). Accepté, le job porte en plus
+      l'identité de l'app d'origine dans sa demande (le payload doit tout
+      porter, spec §7-0) ;
     - sinon, toute demande d'attente dépassée du même sujet (``queued``,
       ``awaiting_approval``, ``blocked_host_step``, ``interrupted``) est
       ``cancelled`` et son espace de travail supprimé ;
@@ -672,11 +688,18 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
       (spec §7-0) ; retour ``(202, {"job": job_view(...)})`` immédiat :
       c'est l'ouvrier qui lance l'exécutant.
     """
-    if kind not in ("hub", "app"):
+    if kind not in ("hub", "app", "rollback"):
         return 400, {"erreur": "non géré par cette livraison"}
     if kind == "hub":
         if subject != "hub":
             return 400, {"erreur": "non géré par cette livraison"}
+    elif kind == "rollback":
+        # le sujet sert de nom de dossier au journal : même forme que les
+        # apps, « hub » compris (le retour du Hub est un sujet comme les
+        # autres — la mécanique à rejouer est celle du job d'origine)
+        if (not isinstance(subject, str) or not subject
+                or "/" in subject or "\\" in subject):
+            return 400, {"erreur": _ROLLBACK_SUBJECT_ERROR}
     elif (not isinstance(subject, str) or not subject or subject == "hub"
           or "/" in subject or "\\" in subject):
         return 400, {"erreur": _APP_SUBJECT_ERROR}
@@ -695,6 +718,23 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
     if repair_state.get("cycle_state") == "running":
         return (409, {"detail": "cycle de réparation en cours",
                       "repair": repair_state})
+    if kind == "rollback":
+        refusal = _refuse_rollback_request(root, str(subject), request)
+        if refusal is not None:
+            return refusal
+        # le payload du job doit tout porter (spec §7-0) : l'identité de
+        # l'app d'origine voyage dans la demande — la mécanique d'une app
+        # lit ``tx.app_dir``/``tx.project`` dessus, à chaque étape et à
+        # chaque reprise (le disque est la source de vérité). Le retour
+        # d'un Hub ne porte pas d'identité : rien n'est inventé.
+        try:
+            origin = engine_journal.read_job(
+                root, str(request.get("restore_of") or ""))
+        except (engine_journal.JobNotFoundError, ValueError):
+            origin = {}
+        identity = dict((origin.get("request") or {}).get("identity") or {})
+        if identity:
+            request["identity"] = identity
     work_root = root.parent / "work"
     for stale in engine_journal.list_jobs(root, limit=200):
         if (str(stale.get("subject") or "") == subject
@@ -707,6 +747,75 @@ def create_job(journal_root: Path, *, kind: str, subject: str,
     job = engine_journal.create_job(
         root, kind=kind, subject=subject, request=request)
     return 202, {"job": job_view(job, journal_root=root)}
+
+
+def _refuse_rollback_request(root: Path, subject: str,
+                             request: dict) -> tuple[int, dict] | None:
+    """Gardes d'un retour manuel (``kind="rollback"``, livraison 4), lus
+    AVANT toute écriture — ``(code, payload)`` pour refuser, ``None`` pour
+    passer :
+
+    - ``dry_run`` et ``auto_approve`` : un retour manuel n'a NI simulation
+      NI approbation à obtenir → 400 (revue finale) — un drapeau accepté
+      puis ignoré ferait croire à une restauration simulée ;
+    - ``request.restore_of`` : l'identifiant du job d'origine — absent ou
+      vide → ``(400, {"erreur": …})`` ; job inconnu du journal → 409 ;
+      job connu mais d'un AUTRE sujet que ``subject`` → 400 (revue finale,
+      T1-2 : la garde de file ne se contourne pas en nommant un sujet sans
+      job actif — la restauration d'un sujet ne part que du job de CE
+      sujet) ;
+    - l'origine est une MISE À JOUR (``kind`` ``hub``/``app``) : sinon 409
+      (revue finale, Minor 2 — un retour échoué garde sa copie, le
+      « rollback du rollback » n'a pas de sens à soumettre) ;
+    - le point de restauration de l'origine doit être conservé
+      (``restore/manifest.json`` lisible) : c'est LUI que le job copiera —
+      sinon 409 (une mise à jour réussie du sujet a pu le purger) ;
+    - aucun job ACTIF (``ACTIVE_STATES``) du sujet : même avec un exécutant
+      déjà mort, le sujet n'est pas dans un état où le défaire a un sens —
+      409 (garde de file, validation L4 : la fenêtre « runner mort » est
+      close avant le balayage ``recover_jobs``)."""
+    flags = ", ".join(name for name in ("dry_run", "auto_approve")
+                      if bool(request.get(name)))
+    if flags:
+        return (400, {"erreur": f"un retour manuel n'a ni simulation ni "
+                                f"approbation à obtenir : {flags} refusé(s) "
+                                "sur kind=rollback"})
+    origin_id = str(request.get("restore_of") or "")
+    if not origin_id:
+        return (400, {"erreur": 'body JSON invalide : {"restore_of": '
+                                '"<id du job d\'origine>"} attendu'})
+    try:
+        origin = engine_journal.read_job(root, origin_id)
+    except ValueError:
+        return (400, {"erreur": "restore_of invalide : identifiant de job "
+                                "attendu"})
+    except engine_journal.JobNotFoundError:
+        return (409, {"detail": f"le job d'origine {origin_id} est inconnu "
+                                "du journal"})
+    if str(origin.get("subject") or "") != subject:
+        return (400, {"erreur": f"le sujet {subject!r} ne correspond pas au "
+                                f"job d'origine {origin_id} "
+                                f"({origin.get('subject')!r})"})
+    if str(origin.get("kind") or "") not in ("hub", "app"):
+        # revue finale, Minor 2 : un retour ÉCHOUÉ garde sa copie — le
+        # « rollback du rollback » serait soumissible et conclurait côté
+        # Hub un rollback_failed au remède mensonger ; l'origine d'un
+        # retour manuel est TOUJOURS une mise à jour
+        return (409, {"detail": f"le job d'origine {origin_id} n'est pas "
+                                f"une mise à jour (kind="
+                                f"{origin.get('kind')!r}) : rien à défaire"})
+    if not (engine_journal.job_dir(root, origin_id) / "restore"
+            / "manifest.json").is_file():
+        return (409, {"detail": f"le job d'origine {origin_id} n'a pas de "
+                                "point de restauration conservé"})
+    for job in engine_journal.list_jobs(root, limit=200):
+        if (str(job.get("subject") or "") == subject
+                and str(job.get("state") or "")
+                in engine_journal.ACTIVE_STATES):
+            return (409, {"detail": f"un job est en cours sur {subject} : "
+                                    "retour manuel refusé",
+                          "job": job_view(job, journal_root=root)})
+    return None
 
 
 def _app_request(body: dict) -> tuple[dict | None, str | None]:
@@ -1390,8 +1499,12 @@ class UpdateHandler(BaseHTTPRequestHandler):
 
         Soumission d'un job d'app : le body porte en plus ``mode``,
         ``identity`` et ``values`` (:func:`_app_request`), repris tels quels
-        dans la demande du job. Un job ``hub`` ne les lit pas — sa demande
-        reste exactement celle de la livraison 1 (les drapeaux seuls)."""
+        dans la demande du job. Un retour manuel (livraison 4) porte
+        ``restore_of`` — la seule référence du job d'origine à défaire : ses
+        gardes (job connu, point conservé, sujet sans job actif) vivent dans
+        :func:`create_job`, AVANT toute écriture. Un job ``hub`` ne lit
+        ni les uns ni les autres — sa demande reste exactement celle de la
+        livraison 1 (les drapeaux seuls)."""
         parts = [part for part in route.split("/") if part]
         journal = self.server.journal_root
         if len(parts) == 1:
@@ -1405,6 +1518,8 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 request, erreur = _app_request(body)
                 if erreur is not None:
                     return self._send_json(400, {"erreur": erreur})
+            elif kind == "rollback":
+                request = {"restore_of": body.get("restore_of")}
             code, payload = create_job(
                 journal,
                 kind=kind,

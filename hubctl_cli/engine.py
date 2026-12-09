@@ -20,11 +20,13 @@ ne pose AUCUN timeout global — le job applique ses propres budgets
 (``engine_proc.Budgets``), et une coupure est rattrapée par la reprise du
 démon au redémarrage (``update_serve.recover_jobs``).
 
-Dispatch par ``kind`` (livraison 2, tâche 11) : ``hub`` pilote la
-transaction du Hub (``engine_tx.HubTx``), ``app`` celle d'une app
-(``engine_tx.AppTx`` : mise à jour ou installation selon le mode de la
-requête) — toutes deux avec les exécuteurs réels du moteur ; tout autre
-``kind`` finit ``failed``.
+Dispatch par ``kind`` (livraison 2, tâche 11 ; retour manuel : livraison 4,
+tâche 1) : ``hub`` pilote la transaction du Hub (``engine_tx.HubTx``), ``app``
+celle d'une app (``engine_tx.AppTx`` : mise à jour ou installation selon le
+mode de la requête), ``rollback`` le retour manuel d'une mise à jour depuis
+le point de restauration conservé du job d'origine (``request.restore_of`` :
+Hub ou app selon le kind D'ORIGINE, cf. ``engine_tx.rollback_tx``) — toutes
+avec les exécuteurs réels du moteur ; tout autre ``kind`` finit ``failed``.
 
 Retours de :func:`run_job` (contrat du démon) : 0 si ``succeeded``,
 3 si ``rolled_back``, 1 sinon ; 2 si le job est inconnu du journal.
@@ -72,7 +74,7 @@ def run_job(job_id: str, *, state_root: Path | None = None) -> int:
     """Exécute le job ``<job-id>`` du journal (contrat du démon, tâche 12).
 
     Charge le job (inconnu → 2, sans rien écrire) puis dispatche sur son
-    ``kind`` (livraison 2, tâche 11) :
+    ``kind`` (livraison 2, tâche 11 ; retour manuel : livraison 4) :
 
     - ``hub`` : la transaction du Hub (``engine_tx.HubTx``), pilotée par
       ``engine_tx.execute`` ;
@@ -80,8 +82,13 @@ def run_job(job_id: str, *, state_root: Path | None = None) -> int:
       ``engine_tx.execute_app`` — mise à jour ou installation selon le mode
       de la requête ; une requête sans identité complète finit ``failed``
       (raison ``identity``, message clair) avant toute transaction ;
+    - ``rollback`` : le retour manuel d'une mise à jour (livraison 4) — la
+      transaction est :class:`HubTx` ou :class:`AppTx` selon le kind du job
+      d'origine (``request.restore_of``, résolu par
+      ``engine_tx.rollback_tx``) et le pilote ``engine_tx.execute_manual_rollback``
+      rejoue le flux de restauration depuis la copie de son point ;
     - tout autre ``kind`` : ``failed`` et retour 1 (cette livraison ne couvre
-      que le Hub et les apps).
+      que le Hub, les apps et leur retour manuel).
 
     Les deux transactions reçoivent les exécuteurs réels du moteur et les
     budgets lus dans l'environnement ; le ``dry_run`` demandé voyage dans la
@@ -115,6 +122,7 @@ def run_job(job_id: str, *, state_root: Path | None = None) -> int:
     transaction = {  # kind → (classe de la transaction, pilote du job)
         "hub": (engine_tx.HubTx, engine_tx.execute),
         "app": (engine_tx.AppTx, engine_tx.execute_app),
+        "rollback": (engine_tx.rollback_tx, engine_tx.execute_manual_rollback),
     }.get(kind)
     if transaction is None:
         engine_journal.set_state(
