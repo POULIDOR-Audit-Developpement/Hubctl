@@ -98,7 +98,7 @@ lecture seule pour les clients (GitHub le garantit).
 | `pra-restore [kit]` | Restauration PRA sur serveur neuf (assistant) |
 | `vault <backup\|restore\|status\|export\|import\|app>` | Coffre de secrets |
 | `jwt <keys\|rotate\|revoke\|cleanup>` | Trousseau de clés JWT du Hub (v0.9.0, HUB_base ≥ 3.59.0) |
-| `app install <url-git>… [--no-deps] [--yes]` | Installer une application (et ses dépendances) : fiche approuvée au Hub, puis un job d'installation du moteur (clone, `.env` généré — secrets produits par le moteur —, socle, build, démarrage, porte de santé), puis certificat de la CA du Hub et coffre |
+| `app install <url-git>… [--no-deps] [--yes]` | Installer une application (et ses dépendances) : fiche approuvée au Hub, puis un job d'installation du moteur (clone, `.env` généré — secrets produits par le moteur —, socle, build, démarrage, porte de santé, puis — dans le job — certificat de la CA du Hub et coffre) ; la CLI affiche le verdict |
 | `app remove <slug> [--yes] [--dry-run]` | Supprimer une app du parc : `compose down -v`, backup tar.gz, dossier retiré (`--yes` requis en non-interactif) |
 | `socle <build\|status>` | Images HUBsocle + drift `APP_SOCLE_VERSION` |
 | `vpn <sync\|status\|on\|off>` | WireGuard |

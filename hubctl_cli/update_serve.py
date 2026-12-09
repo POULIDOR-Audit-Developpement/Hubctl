@@ -63,7 +63,11 @@ et engine_tx) :
   balayage (60 s) — bascule attestée → retour arrière, sinon
   ``interrupted`` ; attentes expirées (24 h) → ``cancelled`` ;
 - :func:`start_workers` : balayage + ouvrier unique (le plus ancien job
-  exécutable, lancé puis attendu, jamais de timeout global).
+  exécutable, lancé puis attendu, jamais de timeout global) ;
+- listes (livraison 3, tâche 2) : ``GET /jobs?compact=1`` (vues sans
+  ``log_tail`` : le miroir du Hub relit la liste toutes les 2 s) et
+  ``?active=1`` (jobs non terminaux seuls : le garde-fou atelier y lit ceux
+  qui vivent sur une app) — combinables.
 
 Interface legacy (tâche 14) : POST /update/run et GET /update/job
 gardent forme et codes pour HUB_base — :func:`legacy_run` crée un job
@@ -94,6 +98,13 @@ Serveur HTTP (contrat, spec §4.1) :
   whitelist structurée du moteur, JAMAIS une commande reçue du réseau).
   Même auth X-Atelier-Token que /update ; l'état vit dans le state_dir
   canonique de ``repair_engine`` (partagé avec le one-shot du timer) ;
+- réglage « Source » (livraison 3, tâche 2) : ``GET /source`` rend
+  ``{"url": str, "pat_set": bool}``, ``PUT /source`` (corps
+  ``{"url"?, "pat"?}``) fait écrire le réglage sur l'hôte par le démon — le
+  Hub ne peut pas y écrire : le PAT n'y transite que par le corps de la
+  requête et le fichier ``update_source.pat`` (0600, atomique,
+  :func:`engine_git.save_source_config`), jamais dans une réponse, un
+  message d'erreur ou une ligne de journal ;
 - le handler ne lève JAMAIS : chaque route répond un JSON (400 body
   invalide, 404 route inconnue, 405 méthode interdite, 500 générique en
   dernier recours — même convention atelier_serve).
@@ -104,6 +115,7 @@ import contextlib
 import copy
 import hmac
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -121,6 +133,8 @@ from hubctl_cli import __version__ as _HUBCTL_VERSION
 from hubctl_cli import park_checks, stats
 from hubctl_cli.engine_git import code_fingerprint
 
+logger = logging.getLogger(__name__)
+
 # Durée de vie (secondes) du cache statut : le front rafraîchit souvent,
 # un seul cycle de fetch par minute suffit (spec §5.1).
 _STATUS_TTL: float = 60.0
@@ -130,6 +144,16 @@ _STATUS_TS: float = 0.0
 # Dernières lignes du log embarquées dans l'état final : le front affiche
 # le verdict sans re-télécharger tout le log (spec §5.2).
 _TAIL_LINES: int = 50
+
+# GET /jobs rend les `_JOBS_LIST_LIMIT` plus récents. Avec `active=1`, le
+# filtre porte sur TOUT le journal et la limite s'applique après : un job en
+# attente (approbation, étape hôte, reprise) peut dater de plus de 50 jobs
+# tout en vivant sur son app — le garde-fou atelier doit le voir.
+_JOBS_LIST_LIMIT: int = 50
+_JOBS_UNLIMITED: int = 1 << 30
+
+# Réglage « Source » : un seul réglage à la fois (le serveur est threadé).
+_SOURCE_LOCK = threading.Lock()
 
 # ── File de jobs du moteur (tâche 13, spec §6 et §8) ────────────────────────
 
@@ -722,21 +746,94 @@ def _app_request(body: dict) -> tuple[dict | None, str | None]:
 
 
 def job_view(job: dict, *, journal_root: Path,
-             tail_lines: int = _TAIL_LINES) -> dict:
+             tail_lines: int = _TAIL_LINES, compact: bool = False) -> dict:
     """Le job plus ``log_tail`` (fin du journal de l'étape courante) et
     ``remedy`` (``HOST_STEP_REMEDY`` si ``blocked_host_step``, sinon le
-    remède du verdict) — tout ce que l'UI affiche sans relire le disque."""
+    remède du verdict) — tout ce que l'UI affiche sans relire le disque.
+
+    ``compact`` (livraison 3, tâche 2) : sans ``log_tail`` — le miroir du Hub
+    relit la liste toutes les 2 s, elle ne relit plus 50 journaux par appel."""
     view = dict(job)
-    step = str(job.get("step") or "") or "runner"
-    log_path = (engine_journal.job_dir(Path(journal_root),
-                                       str(job.get("id"))) / "logs"
-                / f"{step}.log")
-    view["log_tail"] = _log_tail(log_path, tail_lines)
+    if not compact:
+        step = str(job.get("step") or "") or "runner"
+        log_path = (engine_journal.job_dir(Path(journal_root),
+                                           str(job.get("id"))) / "logs"
+                    / f"{step}.log")
+        view["log_tail"] = _log_tail(log_path, tail_lines)
     if str(job.get("state") or "") == "blocked_host_step":
         view["remedy"] = engine_host.HOST_STEP_REMEDY
     else:
         view["remedy"] = (job.get("verdict") or {}).get("remedy")
     return view
+
+
+def list_job_views(journal_root: Path, *, compact: bool = False,
+                   active: bool = False) -> list[dict]:
+    """Les vues de ``GET /jobs``, du plus récent au plus ancien :
+    ``compact`` sans ``log_tail`` ; ``active`` les jobs NON terminaux seuls
+    (``queued``, ``preparing``, ``awaiting_approval``, ``blocked_host_step``,
+    ``running``, ``rolling_back``, ``interrupted`` — un état inconnu compte
+    pour actif : le garde-fou atelier refuse plutôt qu'il ne laisse passer)."""
+    root = Path(journal_root)
+    jobs = engine_journal.list_jobs(
+        root, limit=_JOBS_UNLIMITED if active else _JOBS_LIST_LIMIT)
+    if active:
+        jobs = [job for job in jobs
+                if not engine_journal.is_terminal(str(job.get("state") or ""))]
+    return [job_view(job, journal_root=root, compact=compact)
+            for job in jobs[:_JOBS_LIST_LIMIT]]
+
+
+def source_view(journal_root: Path) -> dict:
+    """``GET /source`` : l'état du réglage, JAMAIS le jeton —
+    ``{"url": str, "pat_set": bool}``. ``url`` vide : aucun réglage
+    (défaut, l'origin du méta vivant en HTTPS) ; sinon l'URL normalisée qui
+    sert au fetch. ``journal_root`` : le réglage vit dans sa racine (l'état
+    du moteur), comme le lit ``_undo_prepare_tags``."""
+    config = engine_git.load_source_config(Path(journal_root).parent)
+    return {"url": config.url or "", "pat_set": config.pat is not None}
+
+
+def put_source(journal_root: Path, body: dict) -> tuple[int, dict]:
+    """``PUT /source`` → ``(code, payload)`` (livraison 3, tâche 2) : le
+    réglage de la source écrit sur l'hôte, et la vue en retour.
+
+    ``body`` : ``{"url"?: str, "pat"?: str}`` — absent ou ``null``, un champ
+    reste tel quel ; ``pat=""`` retire le PAT (dépôt public). La validation
+    (URL HTTPS sans identifiants, PAT qui n'est pas une URL) est celle de
+    :func:`engine_git.save_source_config`, AVANT toute écriture :
+    ``(400, {"erreur": …})`` — dont le message ne recopie jamais la valeur,
+    elle peut porter un jeton. Un corps d'un autre type → 400 ; une écriture
+    impossible → 500, de la cause système ou du seul nom de l'erreur (jamais
+    un message, qui peut porter un chemin). Le changement est journalisé
+    SANS la valeur du PAT. Ne lève jamais."""
+    url, pat = body.get("url"), body.get("pat")
+    for name, value in (("url", url), ("pat", pat)):
+        if value is not None and not isinstance(value, str):
+            return 400, {"erreur": 'body JSON invalide : {"url": str, "pat": str} '
+                                   f'attendu (champ "{name}")'}
+    with _SOURCE_LOCK:
+        try:
+            engine_git.save_source_config(Path(journal_root).parent, url=url, pat=pat)
+        except ValueError as error:
+            return 400, {"erreur": str(error)}
+        except OSError as error:
+            reason = error.strerror or type(error).__name__
+            logger.error("source des mises à jour : écriture impossible (%s)", reason)
+            return 500, {"erreur": "écriture du réglage de la source impossible "
+                                   f"({reason})"}
+        except Exception as error:  # filet : jamais de levée, jamais le message
+            logger.error("source des mises à jour : erreur interne (%s)",
+                         type(error).__name__)
+            return 500, {"erreur": f"réglage de la source impossible "
+                                   f"({type(error).__name__})"}
+        view = source_view(journal_root)
+    if url is not None or pat is not None:
+        logger.info("source des mises à jour réglée : url=%s ; PAT %s",
+                    view["url"] or "(défaut : origin du méta vivant)",
+                    "inchangé" if pat is None
+                    else ("posé" if view["pat_set"] else "retiré"))
+    return 200, view
 
 
 def _parse_utc(raw) -> datetime | None:
@@ -1057,6 +1154,7 @@ DEFAULT_TOKEN_FILE = Path.home() / ".config" / "hubctl" / "atelier_token"
 _ROUTES_DOC = ("GET /health · GET /stats · GET /update/status · "
                "POST /update/run · GET /update/job · GET /repair/status · "
                "POST /repair/run · POST /repair/apply · "
+               "GET/PUT /source · "
                "POST/GET /jobs · GET /jobs/<id> · GET /jobs/<id>/events · "
                "GET /jobs/<id>/log · POST /jobs/<id>/(approve|recheck|"
                "resume|cancel)")
@@ -1129,7 +1227,8 @@ def build_server(port: int, token_file: Path, host: str = "127.0.0.1", *,
 
 
 class UpdateHandler(BaseHTTPRequestHandler):
-    """Handlers JSON des 8 routes (contrat §4.1 + /stats + /repair/*).
+    """Handlers JSON des routes (contrat §4.1 + /stats + /repair/* + /jobs* +
+    /source).
     Auth X-Atelier-Token (sauf /health). Ne lève JAMAIS : chaque route
     répond un JSON — 400 body invalide, 404 route inconnue, 405 méthode
     interdite, 500 générique en dernier recours (même convention
@@ -1159,6 +1258,11 @@ class UpdateHandler(BaseHTTPRequestHandler):
 
     def _route(self) -> str:
         return urlsplit(self.path).path
+
+    @staticmethod
+    def _flag(query: dict, name: str) -> bool:
+        """``?<name>=1`` → vrai ; absent, vide ou toute autre valeur → faux."""
+        return query.get(name, [""])[0] == "1"
 
     def _refresh(self) -> bool:
         """``?refresh=1`` → ``force=True`` : contourne le cache TTL du
@@ -1217,14 +1321,19 @@ class UpdateHandler(BaseHTTPRequestHandler):
     # ── Routes /jobs (moteur de jobs, tâche 13) ──────────────────────────
 
     def _jobs_get(self, route: str) -> None:
-        """GET /jobs, /jobs/<id>, /jobs/<id>/events?after=<seq>,
+        """GET /jobs[?compact=1&active=1], /jobs/<id>,
+        /jobs/<id>/events?after=<seq>,
         /jobs/<id>/log?step=<étape>&offset=<n> — lecture pure du journal
         sur disque (source de vérité, spec §8), jamais la mémoire."""
         parts = [part for part in route.split("/") if part]
         journal = self.server.journal_root
         if len(parts) == 1:
-            jobs = [job_view(entry, journal_root=journal)
-                    for entry in engine_journal.list_jobs(journal)]
+            # ?compact=1 : sans log_tail ; ?active=1 : non terminaux seuls
+            # (livraison 3, tâche 2 — combinables)
+            query = parse_qs(urlsplit(self.path).query)
+            jobs = list_job_views(journal,
+                                  compact=self._flag(query, "compact"),
+                                  active=self._flag(query, "active"))
             return self._send_json(200, {"jobs": jobs})
         try:
             job = engine_journal.read_job(journal, parts[1])
@@ -1403,6 +1512,9 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 # ``hub`` du journal — idle sans job (contrat §5.2).
                 return self._send_json(
                     200, legacy_job_view(self.server.journal_root))
+            if route == "/source":
+                # L'état du réglage, jamais le jeton (livraison 3, tâche 2).
+                return self._send_json(200, source_view(self.server.journal_root))
             if route == "/jobs" or route.startswith("/jobs/"):
                 return self._jobs_get(route)
             if route == "/repair/status":
@@ -1472,6 +1584,8 @@ class UpdateHandler(BaseHTTPRequestHandler):
                     finding_id, self.server.parc_root,
                     state_dir=self.server.repair_state_dir)
                 return self._send_json(200, result)
+            if route == "/source":
+                return self._send_json(405, {"erreur": "méthode interdite : PUT requis"})
             if route in ("/update/status", "/update/job", "/stats",
                          "/repair/status"):
                 return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
@@ -1479,6 +1593,35 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
             return self._send_json(404, {"erreur": "route inconnue"})
         except Exception as e:
+            return self._send_json(500, {"erreur": str(e)})
+
+    def do_PUT(self) -> None:  # noqa: N802 (API http.server)
+        """``PUT /source`` — seule route en PUT (livraison 3, tâche 2). Sur
+        toute autre route connue : 405 ; inconnue : 404. Ne lève jamais."""
+        try:
+            route = self._route()
+            if route == "/health":
+                return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
+            if not self._authorized():
+                return
+            if route == "/source":
+                body = self._read_json_object()
+                if body is None:
+                    return self._send_json(
+                        400, {"erreur": "body JSON invalide : objet "
+                                        "{\"url\": str, \"pat\": str} attendu"})
+                code, payload = put_source(self.server.journal_root, body)
+                return self._send_json(code, payload)
+            if route == "/jobs" or route.startswith("/jobs/"):
+                return self._send_json(
+                    405, {"erreur": "méthode interdite : GET ou POST requis"})
+            if route in ("/update/status", "/update/job", "/stats",
+                         "/repair/status"):
+                return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
+            if route in ("/update/run", "/repair/run", "/repair/apply"):
+                return self._send_json(405, {"erreur": "méthode interdite : POST requis"})
+            return self._send_json(404, {"erreur": "route inconnue"})
+        except Exception as e:  # réponse JSON propre plutôt que connexion coupée
             return self._send_json(500, {"erreur": str(e)})
 
 
@@ -1502,6 +1645,10 @@ def serve(port: int = 8778, token_file: Path | None = None,
 
     Retour : 0 après arrêt (Ctrl-C), 2 si le token est indisponible/invalide.
     """
+    # Nos messages de journal (réglage de la source…) sur stderr, que systemd
+    # relit ; sans configuration, un INFO Python ne va nulle part.
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s : %(message)s")
     tf = Path(token_file).expanduser() if token_file else DEFAULT_TOKEN_FILE
     config_dir = Path.home() / ".config" / "hubctl"
     try:

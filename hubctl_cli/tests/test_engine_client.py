@@ -525,6 +525,52 @@ def test_update_source_empty_pat_is_refused(tmp_path, monkeypatch):
     assert client.action_update_source(out, url="https://x.example/meta.git",
                                        pat_stdin=True) == 1
     assert not (tmp_path / "update_source.pat").exists()
+    assert not (tmp_path / "update_source.json").exists()  # stdin lu AVANT : rien à moitié posé
+
+
+@pytest.mark.parametrize("bad", [
+    "http://us3r:jeton@host/repo.git",       # identifiants + pas HTTPS
+    "https://us3r:jeton@host/repo.git",      # identifiants incorporés
+    "http://host/repo.git",                  # jamais du HTTP : un PAT n'y voyage pas
+])
+def test_update_source_refuses_bad_url_and_writes_nothing(
+        tmp_path, monkeypatch, bad):
+    """Revue F1 : la CLI délègue à save_source_config, les contrôles du
+    démon s'appliquent — une URL refusée (identifiants incorporés, HTTP)
+    donne une erreur claire qui ne recopie JAMAIS la valeur (elle peut
+    porter un jeton), et AUCUN fichier n'est écrit, pas même un reste."""
+    monkeypatch.setenv("HUBCTL_STATE_DIR", str(tmp_path))
+    out = _console()
+    assert client.action_update_source(out, url=bad) == 1
+    assert out.text.strip().startswith("✗")
+    assert bad not in out.text and "us3r" not in out.text
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_update_source_writes_exactly_what_put_source_writes(
+        tmp_path, monkeypatch):
+    """Parité CLI/démon (revue F1) : ``--set-source`` + PAT par stdin écrit —
+    octets et modes — EXACTEMENT ce que ``PUT /source`` écrirait : les deux
+    passent par ``save_source_config`` (le démon l'appelle depuis
+    ``put_source``), la CLI ne garde aucun code d'écriture propre."""
+    from hubctl_cli import engine_git as git
+
+    monkeypatch.setenv("HUBCTL_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr("sys.stdin", io.StringIO("ghp_supersecret\n"))
+    out = _console()
+    url = "https://github.com/org/repo.git"
+    assert client.action_update_source(out, url=url, pat_stdin=True) == 0
+    cli = {path.name: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+           for path in tmp_path.iterdir()}
+    assert cli["update_source.pat"][1] == 0o600
+    assert json.loads(cli["update_source.json"][0].decode()) == {"url": url}
+
+    for path in tmp_path.iterdir():
+        path.unlink()
+    git.save_source_config(tmp_path, url=url, pat="ghp_supersecret")
+    demon = {path.name: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+             for path in tmp_path.iterdir()}
+    assert cli == demon
 
 
 def test_update_source_show_never_prints_the_pat(tmp_path, monkeypatch):
@@ -669,6 +715,77 @@ def test_submit_and_follow_default_plan_is_the_hub_plan():
                                   request=None, dry_run=False, yes=True,
                                   isatty=lambda: False)
     assert rc == 0 and "plan : 4.10.0 → 4.11.0" in out.text
+
+
+# ── Le verdict du job remonte à l'appelant (livraison 3, tâche 1) ────────────
+# `hubctl app install` affiche l'état du certificat et du coffre que le JOB a
+# produits (``verdict.finalize``) : ``submit_and_follow`` remet le verdict du
+# job terminal à ``on_verdict`` — sans changer son contrat de retour (le code).
+
+
+def test_submit_and_follow_hands_the_verdict_to_on_verdict():
+    """Un job suivi jusqu'à son état terminal : ``on_verdict`` reçoit son
+    verdict, une fois — ici celui, complet, d'une installation."""
+    verdict = {"reason": "installed", "from_version": None, "to_version": "4.11.0",
+               "detail": "App monapp installée : 4.11.0", "remedy": None,
+               "finalize": {"cert": "ok", "coffre": "synced"}, "warnings": []}
+    fake = _fake_client()
+    fake.get_job = lambda job_id: {"id": job_id, "state": "succeeded",
+                                   "plan": fake.plan, "request": {}, "verdict": verdict}
+    seen = []
+    rc = client.submit_and_follow(_console(), fake, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False, yes=True,
+                                  isatty=lambda: False, on_verdict=seen.append)
+    assert rc == 0
+    assert seen == [verdict]
+
+
+def test_submit_and_follow_on_verdict_gets_an_empty_dict_without_verdict():
+    """Un job terminal sans verdict (annulé, coupé) : ``{}`` — jamais ``None`` :
+    l'appelant lit des clés."""
+    fake = _fake_client(states=["awaiting_approval", "cancelled"])
+    fake.get_job = lambda job_id: {"id": job_id, "state": "cancelled",
+                                   "plan": fake.plan, "request": {}, "verdict": None}
+    seen = []
+    rc = client.submit_and_follow(_console(), fake, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False, yes=True,
+                                  isatty=lambda: False, on_verdict=seen.append)
+    assert rc == 1
+    assert seen == [{}]
+
+
+def test_submit_and_follow_on_verdict_is_silent_without_a_terminal_state(monkeypatch):
+    """Aucun verdict n'est atteint — démon injoignable, soumission refusée,
+    plan refusé : ``on_verdict`` n'est pas appelé."""
+    seen = []
+
+    def unreachable():
+        raise client.EngineUnreachable("aucun démon (test)")
+
+    monkeypatch.setattr(client, "connect", unreachable)
+    rc = client.submit_and_follow(_console(), None, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False, yes=True,
+                                  isatty=lambda: False, on_verdict=seen.append)
+    assert rc == 4 and seen == []
+
+    class _Refusing(_SpyClient):
+        def create_job(self, kind, subject, **kw):
+            raise client.EngineError(400, {"erreur": "subject invalide"})
+
+    rc = client.submit_and_follow(_console(), _Refusing(), kind="app",
+                                  subject="invalide", request=_APP_REQUEST,
+                                  dry_run=False, yes=True, isatty=lambda: False,
+                                  on_verdict=seen.append)
+    assert rc == 1 and seen == []
+
+    typed = iter(["n"])
+
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(typed))
+    fake = _fake_client(states=["awaiting_approval"])
+    rc = client.submit_and_follow(_console(), fake, kind="app", subject="monapp",
+                                  request=_APP_REQUEST, dry_run=False, yes=False,
+                                  isatty=lambda: True, on_verdict=seen.append)
+    assert rc == 1 and fake.cancelled and seen == []
 
 
 # ── Règle 8 : un secret ne voyage jamais dans une demande de job ─────────────
