@@ -6,7 +6,7 @@
 Isolation : tout se passe sous tmp_path. Trois objets injectés journalisent
 leurs appels dans une liste d'événements commune (`b.events`) — c'est elle qui
 verrouille les ORDRES (fiche du Hub approuvée AVANT la soumission, dépendances
-d'abord et chacune par son propre job, api relancée avant le frontend) :
+d'abord et chacune par son propre job) :
 
 - le faux Hub (`actions._hub_api`) : login, registre, approbation, allocation
   des ports, CA ;
@@ -14,10 +14,13 @@ d'abord et chacune par son propre job, api relancée avant le frontend) :
   demande de chaque job, son verdict ; il joue la bascule du moteur sur disque
   (clone devenu `APPS/<slug>` et son `.env`) ;
 - `actions.utils.run_shell` : l'APERÇU de la source (clone superficiel dont la
-  CLI lit `depends.yaml` avant de soumettre) et les relances du certificat.
+  CLI lit `depends.yaml` avant de soumettre) et, au rattrapage d'une app déjà
+  installée, les relances du certificat.
 
 Plus aucun docker, make build/up ni git d'installation côté CLI : ce travail
-vit dans le moteur (tâches 6 à 9). La garde autouse `_no_real_engine` interdit
+vit dans le moteur (tâches 6 à 9) — le certificat de la CA du Hub et le coffre
+avec, depuis la livraison 3 (tâche 1) : le JOB les prend en charge, son verdict
+le dit, la CLI l'affiche. La garde autouse `_no_real_engine` interdit
 le vrai démon du parc de développement ; le coffre réel n'est jamais atteint.
 
 Valeurs d'exemple uniquement (RFC 5737, slugs génériques) : aucune valeur du parc.
@@ -48,6 +51,10 @@ GOOD_PW = "admin-test"        # mot de passe admin courant du faux Hub
 STALE_PW = "admin-perime"     # celui du .env du Hub, périmé (changé à la 1ʳᵉ connexion)
 WRONG_PW = "admin-faux"       # valeur d'environnement erronée
 TOKEN = "jeton-admin-test"
+# La finalisation d'un job d'installation réussi, telle que le moteur la rend
+# (livraison 3, tâche 1) : certificat de la CA du Hub en service, coffre
+# synchronisé, aucun avertissement.
+_FINALIZE_OK = {"cert": "ok", "coffre": "synced"}
 # Ce que le moteur exige d'une source installable (engine_tx._INSTALL_REQUIRED_FILES).
 TEMPLATE_FILES = ("docker-compose.yml", "Makefile", ".env.example", "VERSION")
 
@@ -215,8 +222,9 @@ class _Repo:
 class _Shell:
     """Stub de `utils.run_shell`. L'APERÇU de la source (clone superficiel dont
     la CLI lit `depends.yaml` avant de soumettre) matérialise le dépôt HORS du
-    parc ; `make restart-*` et `docker compose restart` (certificat de la CA du
-    Hub, après le verdict) sont journalisés (cible, budget) avec leur effet
+    parc ; `make restart-*` et `docker compose restart` (rattrapage d'une app
+    déjà installée : certificat de la CA du Hub) sont journalisés (cible,
+    budget) avec leur effet
     attendu (cert du Hub au redémarrage de l'api). Le clone d'installation, le
     `.env`, le build, le `up` et la porte de santé vivent dans le moteur :
     c'est `_SpyClient` qui les joue."""
@@ -295,15 +303,23 @@ class _SpyClient:
     un succès est la bascule du moteur — le clone devient `APPS/<slug>` avec le
     `.env` né de l'exemple et des valeurs de la requête, certificat auto-signé
     au `up` — ; un échec est `_install_undo`, rien ne reste en vivant.
+
+    Le verdict d'un succès porte la finalisation du JOB (livraison 3, tâche 1)
+    — `finalize` (`cert`, `coffre`) et ses avertissements —, tels que donnés à
+    la construction (`finalize=None` : un verdict SANS finalisation, celui
+    d'un démon ancien) ; le certificat n'est `ok` que pour une app HTTPS.
     """
 
-    def __init__(self, bench, sent=None, *, outcomes=None, unreachable=False):
+    def __init__(self, bench, sent=None, *, outcomes=None, unreachable=False,
+                 finalize=_FINALIZE_OK, finalize_warnings=None):
         self.b = bench
         self.sent = sent if sent is not None else []
         self.jobs: dict[str, dict] = {}
         self.outcomes = dict(outcomes or {})
         self.unreachable = unreachable
         self.approvals: list[tuple[str, dict]] = []
+        self.finalize = None if finalize is None else dict(finalize)
+        self.finalize_warnings = list(finalize_warnings or [])
 
     def create_job(self, kind, subject, *, dry_run=False, auto_approve=False,
                    request=None):
@@ -329,11 +345,19 @@ class _SpyClient:
         self.approvals.append((job["subject"], dict(values)))
         state = self.outcomes.get(job["subject"], "succeeded")
         job["state"] = state
-        job["verdict"] = ({"reason": "installed", "detail": "installée"} if state == "succeeded"
-                          else {"reason": "build", "detail": "échec du build (espion)"})
-        self.b.events.append(f"verdict:{job['subject']}:{state}")
-        if state == "succeeded":
+        if state != "succeeded":
+            job["verdict"] = {"reason": "build", "detail": "échec du build (espion)"}
+        else:
             self._switch(job)
+            job["verdict"] = {"reason": "installed", "detail": "installée"}
+            if self.finalize is not None:       # la finalisation du job
+                repo = self.b.shell.installed.get(job["subject"])
+                https = repo.https if repo is not None else True
+                job["verdict"]["finalize"] = {
+                    **self.finalize,
+                    "cert": self.finalize["cert"] if https else "unknown"}
+                job["verdict"]["warnings"] = list(self.finalize_warnings)
+        self.b.events.append(f"verdict:{job['subject']}:{state}")
         return 200, {"job": job}
 
     def _switch(self, job):
@@ -570,12 +594,13 @@ def admin_pw(b, monkeypatch):
     monkeypatch.setenv("HUBCTL_ADMIN_PASSWORD", GOOD_PW)
 
 
-def _present(b, slug="app-exemple", *, cert=None):
+def _present(b, slug="app-exemple", *, cert=None, makefile=MAKEFILE_FULL,
+             services=("api", "frontend")):
     """App déjà installée : dossier APPS/<slug> complet."""
     d = b.app_dir(slug)
     d.mkdir()
-    (d / "Makefile").write_text(MAKEFILE_FULL)
-    (d / "docker-compose.yml").write_text(_compose())
+    (d / "Makefile").write_text(makefile)
+    (d / "docker-compose.yml").write_text(_compose(services=services))
     (d / ".env").write_text(
         f"APP_SLUG={slug}\nAPP_NAME={slug}\nAPI_PORT=9000\nFRONTEND_PORT=4200\n"
         f"FRONTEND_HTTPS_PORT=4201\nHTTPS_ENABLED=true\nHUB_HOST={HOST}\n")
@@ -585,11 +610,12 @@ def _present(b, slug="app-exemple", *, cert=None):
     return d
 
 
-# ══ (0) Délégation au moteur : ops Hub avant, job, cert/coffre après ═════════
-# Tâche 13 de la livraison 2 : la CLI ne déploie plus elle-même. `_install_hub_ops`
-# (login admin, ports, fiche approuvée) est le point de couture testable ; le
-# client du moteur est un espion. Plus de `before_up` : la fiche existe et est
-# approuvée AVANT la soumission.
+# ══ (0) Délégation au moteur : ops Hub avant, job, puis AFFICHAGE ═════════
+# Tâche 13 de la livraison 2 : la CLI ne déploie plus elle-même — et tâche 1 de
+# la livraison 3 : elle ne fait plus le post-verdict non plus (certificat de la
+# CA du Hub, coffre). `_install_hub_ops` (login admin, ports, fiche approuvée)
+# est le point de couture testable ; le client du moteur est un espion. Plus
+# de `before_up` : la fiche existe et est approuvée AVANT la soumission.
 
 
 def test_install_submits_engine_job_with_hub_ops_first(b, monkeypatch):
@@ -608,18 +634,89 @@ def test_install_submits_engine_job_with_hub_ops_first(b, monkeypatch):
 
 
 def test_install_post_verdict_runs_cert_and_coffre(b, admin_pw):
-    """(brief) Après le verdict RÉUSSI seulement : le certificat de la CA du
-    Hub (api relancée avant le frontend), puis le coffre — jamais avant, jamais
-    côté CLI pour ce qui est le travail du moteur (build, up, santé)."""
+    """(brief) Après le verdict RÉUSSI : plus rien côté CLI — ni relance pour
+    le certificat de la CA du Hub, ni coffre. C'est le JOB qui les a pris en
+    charge (relance de l'api puis du frontend, coffre) et son verdict le dit ;
+    la CLI se contente de l'afficher."""
     b.shell.add("app-exemple")
     assert b.install(_u("app-exemple")) == 0
-    ev = b.events
-    verdict = ev.index("verdict:app-exemple:succeeded")
-    assert verdict < ev.index("http:GET /api/pki/ca.crt") < ev.index("make:app-exemple:restart-api")
-    assert ev.index("health:app-exemple", verdict) < ev.index("make:app-exemple:restart-frontend")
-    assert ev.index("make:app-exemple:restart-frontend") < ev.index("coffre:app-exemple")
-    assert b.coffre == ["app-exemple"]
-    assert "CA du Hub" in b.out()
+    assert b.shell.make == [] and b.shell.compose == []      # aucune relance
+    assert b.coffre == []                                     # aucun coffre
+    assert b.health_calls == [("hub", 30)]                    # le précheck du Hub seul
+    assert not any("ca.crt" in path for path in b.hub.paths())   # plus de CA à la CLI
+    out = b.out()
+    assert "CA du Hub" in out and "sauvegardés dans le coffre" in out
+
+
+def test_install_no_longer_restarts_after_verdict(b, admin_pw, monkeypatch):
+    """(brief, livraison 3) Les deux fonctions de la CLI qui assuraient le
+    post-verdict ne sont plus appelées par `action_app_install` : espions
+    jamais déclenchés — le job fait, la CLI affiche son verdict."""
+    restarts, coffres = [], []
+    monkeypatch.setattr(actions, "_restart_for_hub_cert",
+                        lambda *a, **k: restarts.append(a) or ("", True))
+    monkeypatch.setattr(actions, "_sync_app_coffre",
+                        lambda *a, **k: coffres.append(a))
+    b.shell.add("app-exemple")
+    assert b.install(_u("app-exemple")) == 0
+    assert restarts == [] and coffres == []
+    assert "CA du Hub" in b.out()            # lu dans le verdict, pas constaté
+
+
+def test_install_shows_the_finalize_of_the_verdict(b, admin_pw):
+    """Le verdict du job dit ce que sa finalisation a fait : l'état du
+    certificat (colonne « Certificat »), le coffre, et ses avertissements —
+    affichés tels quels ; l'app est en service (rc 0)."""
+    spy = _SpyClient(b, finalize={"cert": "self_signed", "coffre": "failed"},
+                     finalize_warnings=[
+                         "ssl/server.crt toujours absent 10 s après la relance de l'api",
+                         "la sauvegarde du coffre a échoué (OSError) — hubctl vault backup"])
+    b.shell.add("app-exemple")
+    assert b.install(_u("app-exemple"), client=spy) == 0
+    out = b.out()
+    assert "auto-signé" in out
+    assert "⚠ ssl/server.crt toujours absent" in out
+    assert "⚠ la sauvegarde du coffre a échoué" in out
+    assert "✓ Certificat signé" not in out and "sauvegardés dans le coffre" not in out
+    assert "1/1 app(s) en service" in out
+
+
+def test_install_shows_a_neutral_verdict_without_warning(b, admin_pw):
+    """Certificat inconnu (app HTTP, ou non émis) et coffre passé (absent ou
+    verrouillé) : « — » dans la colonne, une INFORMATION pour le coffre —
+    jamais un avertissement sans objet."""
+    spy = _SpyClient(b, finalize={"cert": "unknown", "coffre": "skipped"})
+    b.shell.add("app-exemple")
+    assert b.install(_u("app-exemple"), client=spy) == 0
+    out = b.out()
+    assert "ℹ" in out and "Coffre non synchronisé" in out
+    assert "⚠" not in out and "CA du Hub" not in out and "auto-signé" not in out
+
+
+def test_install_tolerates_a_verdict_without_finalize(b, admin_pw):
+    """Transition : un démon ancien rend un verdict sans `finalize` — la CLI
+    n'échoue pas (« — » dans la colonne), et n'affiche rien qu'elle ne sait."""
+    spy = _SpyClient(b, finalize=None)
+    b.shell.add("app-exemple")
+    assert b.install(_u("app-exemple"), client=spy) == 0
+    out = b.out()
+    assert "✓ installée" in out and "1/1 app(s) en service" in out
+    assert "✓ Certificat" not in out and "coffre" not in out
+
+
+def test_install_keeps_the_app_in_service_on_an_engine_warning(b, admin_pw):
+    """Le moteur n'annule jamais une installation parce que sa finalisation a
+    échoué : une api qui ne répond plus après SA relance est un avertissement
+    du verdict — la CLI l'affiche, et l'app compte en service (rc 0)."""
+    spy = _SpyClient(b, finalize={"cert": "unknown", "coffre": "skipped"},
+                     finalize_warnings=[
+                         "l'api ne répond plus après sa relance pour le certificat "
+                         "de la CA du Hub — voir logs/install_finalize.log"])
+    b.shell.add("app-exemple")
+    assert b.install(_u("app-exemple"), client=spy) == 0
+    out = b.out()
+    assert "⚠ l'api ne répond plus après sa relance" in out
+    assert "1/1 app(s) en service" in out
 
 
 def test_install_hub_sheet_approved_before_submission(b, admin_pw):
@@ -676,7 +773,7 @@ def test_install_deps_install_recursively_as_jobs(b, admin_pw):
     ev = b.events
     assert (ev.index("verdict:dep-a:succeeded") < ev.index("job:dep-b")
             < ev.index("verdict:dep-b:succeeded") < ev.index("job:app-exemple"))
-    assert b.coffre == ["dep-a", "dep-b", "app-exemple"]
+    assert b.coffre == []                      # le coffre est l'affaire du job
     # chaque job porte l'identité de SA source et ses propres valeurs
     requests = {d["subject"]: d["request"] for d in b.spy.sent}
     assert requests["dep-a"]["identity"]["remote_url"] == "https://github.com/exemple/dep-a.git"
@@ -799,17 +896,15 @@ def test_install_job_reussi_sans_dossier_n_est_pas_en_service(b, admin_pw):
     assert b.coffre == [] and b.shell.make == []
 
 
-def test_install_app_http_sans_https_sans_relance(b, admin_pw):
-    """(règle 2) La relance pour le certificat de la CA du Hub n'a lieu que si
-    l'app sert en HTTPS (`HTTPS_ENABLED` de son `.env` final, lu après le
-    verdict) ; le coffre, lui, suit toujours. L'URL affichée est celle du `.env`
-    installé par le moteur."""
+def test_install_app_http_affiche_son_url(b, admin_pw):
+    """Une app qui sert en HTTP n'a pas de certificat à recharger : le JOB ne
+    relance rien pour elle — et la CLI toujours rien. L'URL affichée est celle
+    du `.env` installé par le moteur."""
     b.shell.add("app-exemple", https=False,
                 env_example=_env_example().replace("HTTPS_ENABLED=true", "HTTPS_ENABLED=false"))
     assert b.install(_u("app-exemple")) == 0
-    assert b.shell.make == [] and b.shell.compose == []
-    assert not any("ca.crt" in path for path in b.hub.paths())
-    assert b.coffre == ["app-exemple"]
+    assert b.shell.make == [] and b.shell.compose == [] and b.coffre == []
+    assert "CA du Hub" not in b.out()
     front = b.hub.ports["app-exemple"]["frontend_port"]
     assert f"http://{HOST}:{front}" in b.out()
 
@@ -817,13 +912,12 @@ def test_install_app_http_sans_https_sans_relance(b, admin_pw):
 def test_install_ne_lance_ni_build_ni_up_ni_socle_cote_cli(b, admin_pw):
     """(règle 4) Le déploiement est le travail du moteur : la CLI ne lance
     ni `make build/up/sync-env`, ni `docker compose up`, ni build du socle,
-    et n'écrit pas le `.env` (il naît dans le job). Côté CLI, il n'y a que
-    l'aperçu de la source et, après le verdict, la relance du certificat."""
+    ni relance pour le certificat, et n'écrit pas le `.env` (il naît dans le
+    job). Côté CLI, il n'y a que l'aperçu de la source."""
     b.shell.add("app-exemple")
     assert b.install(_u("app-exemple")) == 0
     assert b.socle_build.assert_not_called() is None   # le socle est garanti par le moteur
-    assert [target for _s, target, _b in b.shell.make] == ["restart-api", "restart-frontend"]
-    assert b.shell.compose == []
+    assert b.shell.make == [] and b.shell.compose == []
     (peek,) = b.shell.clones
     assert peek[:8] == ["git", "clone", "--depth", "1", "--branch", "main", "--", _u("app-exemple")]
     assert not peek[8].startswith(str(b.apps_dir))          # aperçu hors du parc
@@ -894,7 +988,7 @@ def test_dependances_installees_d_abord_dans_l_ordre_une_fois_chacune(b, admin_p
             < ev.index("verdict:dep-b:succeeded") < ev.index("job:app-exemple"))
     for slug in ("dep-a", "dep-b", "app-exemple", "app-b"):
         assert b.app_env(slug), f"{slug} doit avoir un .env"
-    assert b.coffre == ["dep-a", "dep-b", "app-exemple", "app-b"]
+    assert b.coffre == []                      # le coffre est l'affaire du job
 
 
 def test_cycle_de_dependances_erreur_claire(b, admin_pw):
@@ -1076,7 +1170,7 @@ def test_precreation_login_puis_post_apps_payload_exact(b):
 
     ev = b.events
     assert (ev.index("http:POST /api/apps/") < ev.index("job:app-exemple")
-            < ev.index("make:app-exemple:restart-api"))
+            < ev.index("verdict:app-exemple:succeeded"))
     assert "approuvée" in b.out()
 
 
@@ -1380,21 +1474,33 @@ def test_deja_installee_sans_jeton_n_interroge_pas_le_hub_ni_ne_prompte(b):
     assert "déjà installée" in b.out()
 
 
-# ══ Certificat signé par la CA du Hub (après le verdict) ══════════════════════
-# Restent des étapes CLI d'après-verdict réussi (livraison 3 côté Hub) : la
-# relance de l'api puis du frontend pour que cert_sync écrive le certificat de
-# la CA du Hub, et l'attente de sa réécriture.
+# ══ Certificat signé par la CA du Hub — rattrapage d'une app déjà installée ══
+# Le seul chemin CLI qui relance encore l'api puis le frontend : une app
+# installée dont la fiche vient d'être approuvée (relance de `hubctl app
+# install`, message « ou relancez avec HUBCTL_ADMIN_PASSWORD »). À
+# l'installation proprement dite, c'est le JOB (livraison 3, tâche 1) : sa
+# relance, son attente du certificat, son coffre.
+
+
+def _pending(b, **kw):
+    """App déjà installée (certificat auto-signé) et encore « en attente » au
+    registre : la relance de `app install` l'approuve, puis resynchronise son
+    certificat."""
+    _present(b, cert=b.pki.self_signed, **kw)
+    b.hub.apps["app-exemple"] = {"slug": "app-exemple", "approval_status": "pending",
+                                 "is_active": False, "git_repo_url": None}
 
 
 def test_certificat_api_relance_avant_le_frontend_via_targets_makefile(b, admin_pw):
-    """Après le verdict : l'api est relancée (cert_sync au démarrage), sa santé
-    est attendue, puis le frontend (nginx charge les certs) — jamais avant le
-    verdict ; la porte de santé du démarrage, elle, est celle du moteur."""
-    b.shell.add("app-exemple")
+    """Rattrapage : l'approbation d'abord, puis l'api est relancée (cert_sync
+    au démarrage), sa santé est attendue, puis le frontend (nginx charge les
+    certs) — jamais l'inverse."""
+    _pending(b)
     assert b.install(_u("app-exemple")) == 0
     ev = b.events
+    approve = ev.index("http:POST /api/apps/app-exemple/approve")
     relance = ev.index("make:app-exemple:restart-api")
-    assert ev.index("verdict:app-exemple:succeeded") < relance
+    assert approve < relance
     assert relance < ev.index("health:app-exemple", relance) < ev.index("make:app-exemple:restart-frontend")
     assert b.health_calls == [("hub", 30), ("app-exemple", 120)]   # précheck du Hub, puis après la relance
     assert b.shell.compose == []
@@ -1402,7 +1508,7 @@ def test_certificat_api_relance_avant_le_frontend_via_targets_makefile(b, admin_
 
 
 def test_certificat_relance_via_docker_compose_si_pas_de_targets(b, admin_pw):
-    b.shell.add("app-exemple", makefile=MAKEFILE_NO_RESTART)
+    _pending(b, makefile=MAKEFILE_NO_RESTART)
     assert b.install(_u("app-exemple")) == 0
     assert b.shell.compose == [("api", str(b.app_dir("app-exemple")), 120),
                                ("frontend", str(b.app_dir("app-exemple")), 120)]
@@ -1413,7 +1519,7 @@ def test_certificat_relance_via_docker_compose_si_pas_de_targets(b, admin_pw):
 def test_certificat_relance_impossible_info_auto_signe(b, admin_pw):
     """Ni cible `restart-*` au Makefile, ni service `api` au compose (app d'un
     autre gabarit) : message d'information, certificat auto-signé en service."""
-    b.shell.add("app-exemple", makefile=MAKEFILE_MINIMAL, services=("backend", "web"))
+    _pending(b, makefile=MAKEFILE_MINIMAL, services=("backend", "web"))
     assert b.install(_u("app-exemple")) == 0
     assert not any("restart" in e for e in b.events)
     out = b.out()
@@ -1421,21 +1527,23 @@ def test_certificat_relance_impossible_info_auto_signe(b, admin_pw):
 
 
 def test_certificat_reste_auto_signe_si_cert_sync_echoue(b, admin_pw):
-    b.shell.add("app-exemple", cert_sync_ok=False)
+    _pending(b)
+    b.shell.installed["app-exemple"].cert_sync_ok = False
     assert b.install(_u("app-exemple")) == 0
     assert "make:app-exemple:restart-api" in b.events
     assert "auto-signé" in b.out() and "CA du Hub" not in b.out()
 
 
 def test_api_ne_repond_plus_apres_relance_echec(b, admin_pw):
-    """L'api ne répond plus après la relance pour le certificat : l'app n'est
-    pas déclarée en service (rc 1), pas de coffre — l'opérateur doit agir."""
-    b.shell.add("app-exemple")
+    """Rattrapage : l'api ne répond plus après la relance pour le certificat —
+    l'app n'est pas déclarée en service (rc 1), l'opérateur doit agir."""
+    _pending(b)
     controles = []
 
     def health(target):
         controles.append(target)
         return target != "app-exemple"          # le Hub est sain ; l'app ne l'est plus après sa relance
+
     b.health_result = health
     assert b.install(_u("app-exemple")) == 1
     assert controles == ["hub", "app-exemple"]

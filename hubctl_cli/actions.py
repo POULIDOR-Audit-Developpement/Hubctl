@@ -28,9 +28,11 @@ from hubctl_cli import hub_state, utils, env_manager
 from hubctl_cli import dependencies, ws_groups
 from hubctl_cli import repair_engine
 from hubctl_cli import app_secrets
+from hubctl_cli import engine_env
 from hubctl_cli import engine_git
 from hubctl_cli import engine_identity as ident
 from hubctl_cli import engine_proc
+from hubctl_cli import install_finalize
 from hubctl_cli.docker_pools import docker0_gateway, network_prune
 from hubctl_cli import park_checks
 from hubctl_cli.engine_client import (
@@ -1260,7 +1262,12 @@ def _get_vault():
 
 
 def _sync_app_coffre(console, name, *, dry_run: bool = False) -> None:
-    """Pousse le .env de l'app vers le coffre chiffré. Non-bloquant."""
+    """Pousse le .env de l'app vers le coffre chiffré. Non-bloquant.
+
+    Plus d'appelant dans `app install` depuis la livraison 3 (tâche 1) : le
+    JOB d'installation synchronise le coffre lui-même
+    (`install_finalize.sync_vault`), la CLI ne fait plus rien après le
+    verdict. Conservée le temps des retraits de l'ancien chemin."""
     con = console or _console
     if dry_run:
         con.print(f"[dim](dry-run) Sync coffre : {name}[/dim]")
@@ -1370,8 +1377,10 @@ def _hub_precheck(con) -> bool:
 # d'abord, chacune par son propre job), fait les ops Hub en un point (ports,
 # fiche APPROUVÉE au registre — l'auto-enregistrement la ferait naître « en
 # attente »), soumet UN job `app` en mode `install` (clone, .env aux secrets
-# générés, build, démarrage, porte de santé : le travail du moteur) et, le
-# verdict réussi, pose le certificat signé par la CA du Hub puis le coffre.
+# générés, build, démarrage, porte de santé, puis — depuis la livraison 3,
+# tâche 1 — le post-verdict : certificat signé par la CA du Hub, coffre ; le
+# travail du moteur, un seul chemin) et affiche le verdict. La CLI ne relance
+# plus rien et ne touche plus au coffre après le verdict.
 #
 # Contrat de sortie : 0 si toutes les apps demandées sont en service, 1 si un
 # échec (job ou Hub), 2 sur un refus de confirmation, 4 moteur injoignable.
@@ -1948,35 +1957,12 @@ _CERT_LABELS = {"hub": "CA du Hub", "self": "auto-signé", "other": "CA non vér
 def _cert_signed_by_hub(cert_pem: bytes, ca_pem: str | None) -> str:
     """'hub' si le certificat est signé par la CA du Hub (signature vérifiée),
     'self' s'il est auto-signé, 'other' signé par ailleurs, '' s'il est illisible.
-    Sans CA de référence : 'other' dès que l'émetteur diffère du sujet."""
-    from cryptography import x509
-    try:
-        cert = x509.load_pem_x509_certificate(cert_pem)
-    except (ValueError, TypeError):
-        return ""
-    issuer, subject = cert.issuer.rfc4514_string(), cert.subject.rfc4514_string()
-    if ca_pem:
-        try:
-            ca = x509.load_pem_x509_certificate(ca_pem.encode())
-        except (ValueError, TypeError):
-            ca = None
-        if ca is not None and issuer == ca.subject.rfc4514_string() and _verify_signed_by(cert, ca):
-            return "hub"
-    return "self" if issuer == subject else "other"
+    Sans CA de référence : 'other' dès que l'émetteur diffère du sujet.
 
-
-def _verify_signed_by(cert, ca) -> bool:
-    from cryptography.hazmat.primitives.asymmetric import ed448, ed25519
-    pub = ca.public_key()
-    try:
-        if isinstance(pub, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
-            pub.verify(cert.signature, cert.tbs_certificate_bytes)
-        else:
-            pub.verify(cert.signature, cert.tbs_certificate_bytes,
-                       cert.signature_algorithm_parameters, cert.signature_hash_algorithm)
-        return True
-    except Exception:
-        return False
+    Implémentation unique, partagée avec le moteur du job d'installation
+    (`install_finalize.cert_trust`, qui vérifie le certificat des apps contre
+    la CA du parc)."""
+    return install_finalize.cert_trust(cert_pem, ca_pem)
 
 
 def _cert_state(cert_path: Path, ca_pem: str | None) -> str:
@@ -2236,8 +2222,7 @@ def _install_confirm(run: _InstallRun, res: _InstallResult, plan) -> bool:
 
 # Variantes historiques des clés du `.env`, déclarées par des apps héritées
 # (anciens gabarits) : `API_PORT` et `HOST_IP` sont les clés canoniques.
-_INSTALL_KEY_VARIANTS = {"APP_PORT": "API_PORT", "APP_PORT_API": "API_PORT",
-                         "APP_HOST": "HOST_IP", "SERVER_IP": "HOST_IP"}
+_INSTALL_KEY_VARIANTS = engine_env.KEY_VARIANTS
 
 
 def _install_values(slug: str, alloc: dict, example: dict[str, str]) -> dict:
@@ -2351,27 +2336,53 @@ def _job_failure(rc: int) -> tuple[str, int]:
     return "échec du job — voir le verdict du moteur ci-dessus", 1
 
 
-def _install_after_verdict(run: _InstallRun, res: _InstallResult, dest: Path) -> None:
-    """Étapes de la CLI APRÈS le verdict réussi d'un job d'installation (le
-    moteur a déplacé le clone dans ``APPS/<slug>`` et démarré l'app) : l'URL
-    de l'app, le certificat de la CA du Hub si l'app sert en HTTPS (relance de
-    l'api puis du frontend), puis le coffre. Un job en échec ne vient jamais
-    ici : le moteur a défait son installation, il ne reste rien à sécuriser.
-    Lève si le dossier de l'app manque (moteur et CLI ne voient pas le même
-    parc) : l'app n'est pas déclarée en service.
+# États du certificat rendus par le JOB d'installation (``verdict.finalize.cert``)
+# et leur libellé au résumé — mêmes mots que le constat local d'une app déjà
+# installée ; ``unknown`` (app HTTP, certificat non émis) : « — ».
+_FINALIZE_CERT_LABELS = {"ok": "CA du Hub", "self_signed": "auto-signé"}
+
+
+def _install_show_finalize(con, res: _InstallResult, verdict: dict) -> None:
+    """Affiche ce que le JOB a fait après la porte de santé (livraison 3,
+    tâche 1 : relance de l'api puis du frontend pour le certificat de la CA du
+    Hub, synchronisation du coffre), lu dans SON verdict — la CLI ne fait plus
+    rien elle-même. Les avertissements du verdict sont affichés tels quels :
+    l'app est installée, ce sont des points d'attention, pas des échecs. Un
+    verdict sans ``finalize`` (démon ancien, transition) n'affiche rien que la
+    CLI ne sache."""
+    finalize = _section(verdict, "finalize")
+    cert, coffre = str(finalize.get("cert") or ""), str(finalize.get("coffre") or "")
+    res.cert = _FINALIZE_CERT_LABELS.get(cert, "")
+    if cert == "ok":
+        con.print("[green]✓ Certificat signé par la CA du Hub en service (ssl/server.crt), "
+                  "nginx rechargé.[/green]")
+    for item in _items(verdict, "warnings"):
+        con.print(f"[yellow]⚠ {escape(_text_of(item, 'detail', 'message'))}[/yellow]")
+    if coffre == "synced":
+        con.print(f"[green]✓ Secrets de {escape(res.slug)} sauvegardés dans le coffre[/green]")
+    elif coffre == "skipped":
+        con.print(f"[cyan]ℹ Coffre non synchronisé (absent ou verrouillé) — créez-le ou "
+                  f"déverrouillez-le dans ./hubctl → Coffre pour y sauvegarder les secrets "
+                  f"de {escape(res.slug)}.[/cyan]")
+
+
+def _install_after_verdict(run: _InstallRun, res: _InstallResult, dest: Path,
+                           verdict: dict) -> None:
+    """Étape de la CLI APRÈS le verdict réussi d'un job d'installation (le
+    moteur a déplacé le clone dans `APPS/<slug>`, démarré l'app ET —
+    livraison 3, tâche 1 — finalisé : certificat de la CA du Hub, coffre) :
+    l'URL de l'app, et l'affichage de cette finalisation LUE dans le verdict.
+    La CLI ne relance plus rien et ne touche plus au coffre : un seul chemin,
+    le job. Lève si le dossier de l'app manque (moteur et CLI ne voient pas le
+    même parc) : l'app n'est pas déclarée en service.
     """
     con = run.con
     if not dest.is_dir():
         raise RuntimeError(f"job réussi mais {dest} est absent")
     env = env_manager.read_env(dest / ".env")
     res.app_url = _app_url(env)
-    if _env_flag(env.get("HTTPS_ENABLED"), True):
-        res.cert, api_ok = _restart_for_hub_cert(con, res.slug, dest, ca_pem=run.ca_pem())
-        if not api_ok:
-            res.detail = "l'api ne répond plus après la relance pour le certificat du Hub"
-            return
     res.ok, res.detail = True, "installée"
-    _sync_app_coffre(con, res.slug, dry_run=False)
+    _install_show_finalize(con, res, verdict)
 
 
 def _install_present(run: _InstallRun, res: _InstallResult, dest: Path) -> _InstallResult:
@@ -2413,9 +2424,10 @@ def _install_one(run: _InstallRun, url: str, slug: str, *, is_dependency: bool =
       dépendance en échec → rien n'est soumis, l'app n'est PAS installée (le
       parc est intact : l'aperçu de la source vit hors du parc) ;
     - sinon : dépendances d'abord (chacune par son propre job), ops Hub, UN
-      job ``app`` en mode ``install`` suivi jusqu'à son verdict, puis — verdict
-      réussi seulement — le certificat de la CA du Hub et le coffre. Un échec
-      du job ne lance ni l'un ni l'autre : le moteur a défait l'installation.
+      job ``app`` en mode ``install`` suivi jusqu'à son verdict — post-verdict
+      compris (certificat de la CA du Hub, coffre : le travail du job depuis
+      la livraison 3) ; la CLI affiche ce verdict. Un échec du job ne
+      finalise rien : le moteur a défait l'installation.
     """
     con = run.con
     if slug in run.done:                      # déjà installée pendant cette commande
@@ -2426,7 +2438,7 @@ def _install_one(run: _InstallRun, url: str, slug: str, *, is_dependency: bool =
         return _install_present(run, res, present)
     if run.dry_run:
         con.print(f"[dim](dry-run) ops Hub → job du moteur (clone → .env → build → up → "
-                  "santé) → certificat → coffre[/dim]")
+                  "santé → certificat → coffre)[/dim]")
         res.ok, res.detail = True, "(simulé) serait installée"
         return res
     if run.halted:
@@ -2470,14 +2482,16 @@ def _install_one(run: _InstallRun, url: str, slug: str, *, is_dependency: bool =
         con.print(f"[bold]→ « {slug} » : ops Hub, puis job du moteur…[/bold]")
         values = _install_hub_ops(run, slug, url)
         res.state = run.states.get(slug, "")
+        verdict: dict = {}          # ce que le job a fait, rendu par son verdict
         # Une dépendance est couverte par le plan confirmé de l'app qui l'exige
         # (ou par --yes) : son job montre son plan au moteur sans redemander.
         rc = submit_and_follow(
             con, client, kind="app", subject=slug,
             request=_install_request(slug, url, values), dry_run=False,
-            yes=run.yes or is_dependency, render_plan=render_app_plan)
+            yes=run.yes or is_dependency, render_plan=render_app_plan,
+            on_verdict=verdict.update)
         if rc == 0:
-            _install_after_verdict(run, res, hub_state.APPS_DIR / slug)
+            _install_after_verdict(run, res, hub_state.APPS_DIR / slug, verdict)
         else:
             res.detail, res.exit_code = _job_failure(rc)
             con.print(f"[red]✗ « {escape(slug)} » n'est pas installée : {escape(res.detail)}.[/red]")
@@ -2574,8 +2588,10 @@ def action_app_install(console, targets, *, no_deps: bool = False, yes: bool = F
     ops Hub en un point (:func:`_install_hub_ops` : login admin, ports, fiche
     APPROUVÉE au registre — avant la soumission), UN job ``app`` en mode
     ``install`` suivi jusqu'à son verdict (clone, ``.env`` aux secrets générés
-    par le moteur, build, démarrage, porte de santé), puis — verdict réussi
-    seulement — certificat signé par la CA du Hub et coffre.
+    par le moteur, build, démarrage, porte de santé, puis — verdict réussi
+    seulement — certificat signé par la CA du Hub et coffre : cette
+    finalisation est au job (livraison 3, tâche 1) ; la CLI affiche le
+    verdict, elle n'agit plus après lui.
 
     `prompt_password` : callable de saisie masquée du mot de passe admin (TTY) ;
     `confirm` : callable de confirmation du plan (TTY). Sans mot de passe
