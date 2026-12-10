@@ -128,6 +128,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from hubctl_cli import engine_git, engine_host, engine_journal, engine_tx
+from hubctl_cli import engine_identity, engine_proc
 from hubctl_cli import hub_state
 from hubctl_cli import __version__ as _HUBCTL_VERSION
 from hubctl_cli import park_checks, stats
@@ -423,6 +424,50 @@ def collect_update_status(parc_root: Path, *, force: bool = False) -> dict:
     _STATUS_CACHE = status
     _STATUS_TS = now
     return status
+
+
+def collect_app_update_status(parc_root: Path, slug: str) -> tuple[int, dict]:
+    """Statut de mise à jour d'UNE app gérée : la cible est la VERSION de
+    ``origin/main`` du dépôt ``APPS/<folder>`` — ce que le moteur applique
+    réellement (plan 3.127.2), pas un tag GitHub. L'app est résolue par
+    ``engine_identity.resolve_app_identity`` (lecture du ``.env`` de
+    ``APPS/``, le dossier qui déclare ``APP_SLUG=<slug>``), puis le statut
+    git du dossier est collecté par ``_component_status`` (jamais de
+    levée) et enrichi de ``slug`` et ``checked_at``.
+
+    Retour ``(code, payload)`` — JAMAIS de levée (convention du handler) :
+    - slug non simple (vide, ``/`` ou ``\\`` — même garde que
+      ``create_job``) → 400 ``{"error": "invalid_slug"}`` ;
+    - ``IdentityError`` de raison ``not_found`` (aucun dossier de
+      ``APPS/`` ne déclare ce slug : app non clonée sur l'hôte)
+      → 404 ``{"error": "not_found"}`` — le Hub dégrade proprement
+      (fallback GitHub, démon ancien compris) ;
+    - toute autre ``IdentityError`` (``slug_mismatch``,
+      ``duplicate-slug``…) → 400 ``{"error": <raison>, "detail":
+      <lisible>}`` ;
+    - sinon 200, entry ``_component_status`` + ``slug`` + ``checked_at``.
+
+    Fetch ciblé à CHAQUE appel (~1,7 s, assumé) : PAS de cache
+    module-level (la source de cache est le front) et JAMAIS d'écriture
+    dans ``_STATUS_CACHE`` — ce cache est MONO-PARC par contrat
+    (``collect_update_status``), un statut ciblé n'y a pas sa place.
+    """
+    if (not isinstance(slug, str) or not slug
+            or "/" in slug or "\\" in slug):
+        return 400, {"error": "invalid_slug"}
+    try:
+        identity = engine_identity.resolve_app_identity(
+            engine_proc.run, parc_root, slug)
+    except engine_identity.IdentityError as error:
+        if error.reason == "not_found":
+            return 404, {"error": "not_found"}
+        return 400, {"error": str(error.reason or "identity"),
+                     "detail": error.detail}
+    entry = _component_status(parc_root, f"APPS/{identity.folder}")
+    entry["slug"] = slug
+    entry["checked_at"] = datetime.now().astimezone().isoformat(
+        timespec="seconds")
+    return 200, entry
 
 
 # ── Interface legacy (adaptateurs du moteur, tâche 14) ──────────────────────
@@ -1261,6 +1306,7 @@ def start_repair(*, parc_root: Path, repair_state_dir: Path,
 DEFAULT_TOKEN_FILE = Path.home() / ".config" / "hubctl" / "atelier_token"
 
 _ROUTES_DOC = ("GET /health · GET /stats · GET /update/status · "
+               "GET /update/app-status?slug=<slug> · "
                "POST /update/run · GET /update/job · GET /repair/status · "
                "POST /repair/run · POST /repair/apply · "
                "GET/PUT /source · "
@@ -1622,6 +1668,17 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 status = collect_update_status(self.server.parc_root,
                                                force=self._refresh())
                 return self._send_json(200, status)
+            if route == "/update/app-status":
+                # Cible d'UNE app gérée (plan 3.127.2) : fetch ciblé du
+                # dépôt APPS/<folder> — 404/400 moteur sont des payloads
+                # (collect_app_update_status ne lève jamais) que le Hub
+                # dégrade proprement ; slug absent/vide → 400 via la
+                # même garde que create_job.
+                slug = parse_qs(urlsplit(self.path).query).get(
+                    "slug", [""])[0]
+                code, payload = collect_app_update_status(
+                    self.server.parc_root, slug)
+                return self._send_json(code, payload)
             if route == "/update/job":
                 # Interface legacy (tâche 14) : traduction du dernier job
                 # ``hub`` du journal — idle sans job (contrat §5.2).
