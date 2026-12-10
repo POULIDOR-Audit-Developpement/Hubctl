@@ -364,6 +364,119 @@ def test_status_collect_parallel(monkeypatch, tmp_path):
     assert elapsed < 0.2 * (1 + len(rels))  # < somme des durées individuelles
 
 
+# ── Statut d'UNE app gérée (cible origin/main, plan 3.127.2) ────────────────
+
+
+def _make_app(tmp_path: Path, parc: Path, slug: str, *,
+              declared_slug: str | None = None,
+              origin_version: str = "10.0.0",
+              local_version: str = "9.9.9") -> Path:
+    """App gérée factice sous ``APPS/<slug>`` : repo git avec ``.env``
+    (``APP_SLUG=``) + VERSION locale ``9.9.9``, et un origin bare dont
+    ``main`` porte VERSION ``10.0.0`` poussée par un clone jetable (même
+    recette que ``test_status_behind``). ``declared_slug`` différent de
+    ``slug`` fabrique l'anomalie ``slug_mismatch`` (le ``.env`` désigne
+    une autre app). Retourne le dossier de l'app."""
+    app = parc / "APPS" / slug
+    app.mkdir(parents=True)
+    _git("init", "-b", "main", cwd=app)
+    _git("config", "user.email", "test@test.local", cwd=app)
+    _git("config", "user.name", "test", cwd=app)
+    origin = tmp_path / f"origin-{slug}.git"
+    origin.mkdir()
+    _git("init", "--bare", "-b", "main", cwd=origin)
+    _git("remote", "add", "origin", str(origin), cwd=app)
+    (app / ".env").write_text(f"APP_SLUG={declared_slug or slug}\n",
+                              encoding="utf-8")
+    (app / "VERSION").write_text(f"{local_version}\n", encoding="utf-8")
+    _git("add", "-A", cwd=app)
+    _git("commit", "-m", "app locale", cwd=app)
+    _git("push", "-u", "origin", "main", cwd=app)
+    # origin/main avance d'un commit : la VERSION cible n'est pas tirée
+    throwaway = tmp_path / f"throwaway-{slug}"
+    _git("clone", str(origin), str(throwaway), cwd=tmp_path)
+    _git("config", "user.email", "test@test.local", cwd=throwaway)
+    _git("config", "user.name", "test", cwd=throwaway)
+    (throwaway / "VERSION").write_text(f"{origin_version}\n", encoding="utf-8")
+    _git("add", "-A", cwd=throwaway)
+    _git("commit", "-m", origin_version, cwd=throwaway)
+    _git("push", "origin", "main", cwd=throwaway)
+    return app
+
+
+def test_app_status_ok(tmp_path):
+    """GET /update/app-status : la cible est la VERSION de ``origin/main``
+    (ce que le moteur applique réellement), pas un tag GitHub — entry
+    ``_component_status`` enrichie de ``slug`` et ``checked_at``, verdict
+    git (``update_available``, ``commits_behind``)."""
+    parc = tmp_path / "parc"
+    parc.mkdir()
+    _make_app(tmp_path, parc, "alpha")
+    with _running_server(tmp_path, parc=parc) as srv:
+        code, payload = _request(srv["port"], "GET",
+                                 "/update/app-status?slug=alpha")
+    assert code == 200
+    assert payload["slug"] == "alpha"
+    assert payload["version"] == "9.9.9"
+    assert payload["version_target"] == "10.0.0"
+    assert payload["update_available"] is True  # origin/main en avance
+    assert payload["commits_behind"] >= 1
+    assert payload["error"] is None
+    datetime.fromisoformat(payload["checked_at"])  # ISO8601 lisible
+
+
+def test_app_status_not_found(tmp_path):
+    """Slug sans dossier dans ``APPS/`` → 404 ``{"error": "not_found"}`` :
+    l'app n'est pas clonée sur l'hôte (Review Focus 1) — le Hub dégradera
+    proprement, jamais de 500 ni de levée."""
+    parc = tmp_path / "parc"
+    parc.mkdir()
+    with _running_server(tmp_path, parc=parc) as srv:
+        code, payload = _request(srv["port"], "GET",
+                                 "/update/app-status?slug=ghost")
+    assert code == 404
+    assert payload == {"error": "not_found"}
+
+
+def test_app_status_slug_mismatch_400(tmp_path):
+    """Dossier ``APPS/<slug>`` déclarant un AUTRE ``APP_SLUG`` → 400 avec
+    raison + détail lisible (le moteur ne devine jamais, spec §16)."""
+    parc = tmp_path / "parc"
+    parc.mkdir()
+    _make_app(tmp_path, parc, "app-one", declared_slug="beta")
+    with _running_server(tmp_path, parc=parc) as srv:
+        code, payload = _request(srv["port"], "GET",
+                                 "/update/app-status?slug=app-one")
+    assert code == 400
+    assert payload["error"] == "slug_mismatch"
+    assert "beta" in payload["detail"]
+
+
+def test_app_status_auth_401(tmp_path):
+    """Header ``X-Atelier-Token`` absent → 401 (même garde auth standard
+    que /update/status, pattern test_http_auth_401_403)."""
+    parc = tmp_path / "parc"
+    parc.mkdir()
+    _make_app(tmp_path, parc, "alpha")
+    with _running_server(tmp_path, parc=parc) as srv:
+        code, payload = _request(srv["port"], "GET",
+                                 "/update/app-status?slug=alpha", token=None)
+    assert code == 401
+    assert payload  # erreur JSON propre, pas de connexion coupée
+
+
+def test_app_status_invalid_slug_400(tmp_path):
+    """Slug contenant un séparateur de chemin → 400 ``invalid_slug``
+    (même garde que create_job : l'identité ne sort jamais de ``APPS/``)."""
+    parc = tmp_path / "parc"
+    parc.mkdir()
+    with _running_server(tmp_path, parc=parc) as srv:
+        code, payload = _request(srv["port"], "GET",
+                                 "/update/app-status?slug=../escape")
+    assert code == 400
+    assert payload["error"] == "invalid_slug"
+
+
 # ── Interface legacy du job (adaptateurs moteur, tâche 14) ──────────────────
 #
 # POST /update/run et GET /update/job gardent leur forme ET leurs codes
