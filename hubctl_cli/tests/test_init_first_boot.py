@@ -526,7 +526,22 @@ def test_atelier_unit_tolerates_a_missing_vault_dir():
     gabarit = Path(actions._ATELIER_UNIT_GABARIT)
     lignes = [ln for ln in gabarit.read_text(encoding="utf-8").splitlines()
               if ln.startswith("ReadWritePaths=")]
-    assert lignes == ["ReadWritePaths=-@PARC_ROOT@/hubctl_src/hubctl_cli/vault"], lignes
+    assert lignes == ["ReadWritePaths=-@PARC_ROOT@/hubctl_src/hubctl_cli/vault"
+                      " -@PARC_ROOT@/APPS"], lignes
+
+
+def test_atelier_unit_readwritepaths_covers_apps_dir():
+    """Anti-régression incident 10/12/2026 : POST /atelier/close-all exécute
+    action_atelier_close_all qui supprime APPS/X/.workshop.env (+ manifeste
+    APPS/.workshop-groups.json). Sous ProtectSystem=strict sans ReadWritePaths
+    sur APPS/, l'unlink échoue en Errno 30 (EROFS) : le down -v passe (socket
+    docker) mais l'atelier reste « toujours présent » (207)."""
+    gabarit = Path(actions._ATELIER_UNIT_GABARIT)
+    lignes = [ln for ln in gabarit.read_text(encoding="utf-8").splitlines()
+              if ln.startswith("ReadWritePaths=")]
+    assert len(lignes) == 1, "une seule ligne ReadWritePaths (listes répétées = source d'oubli)"
+    assert "@PARC_ROOT@/APPS" in lignes[0], \
+        "close-all via le serveur hôte exige l'écriture sur APPS/ (marqueurs + manifeste)"
 
 
 # ── Unités système : re-posées quand le rendu du gabarit change ──

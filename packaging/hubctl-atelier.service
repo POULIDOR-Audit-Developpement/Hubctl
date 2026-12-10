@@ -15,10 +15,14 @@
 # Installation et activation (token, rendu, systemctl) :
 # voir hubctl_cli/README.md, section « Serveur hôte (atelier --serve) ».
 #
-# Le serveur n'écrit QUE dans le coffre, via POST /vault/backup (parc.vault.enc
-# + .bak + artefact dump DB, répertoire hubctl_cli/vault) — d'où le
-# ReadWritePaths minimal ci-dessous ; tout le reste du système reste en
-# lecture seule (ProtectSystem=strict). Il lit le token
+# Le serveur écrit : (1) le coffre, via POST /vault/backup (parc.vault.enc
+# + .bak + artefact dump DB, répertoire hubctl_cli/vault) ; (2) les marqueurs
+# atelier via POST /atelier/close-all — suppression de APPS/X/.workshop.env
+# et du manifeste APPS/.workshop-groups.json (incident 10/12/2026 : sous
+# ProtectSystem=strict sans APPS/ en ReadWritePaths, l'unlink échouait en
+# Errno 30/EROFS — le down -v passait via le socket docker, l'atelier restait
+# « toujours présent », 207). Tout le reste du système reste en lecture
+# seule (ProtectSystem=strict). Il lit le token
 # (~/.config/hubctl/atelier_token), lit le code, et parle à Docker via le
 # socket. Conséquence : le venv hubctl_cli/.venv doit exister AVANT
 # l'activation (créé par n'importe quel lancement de ./hubctl — l'unit ne
@@ -51,12 +55,14 @@ RestartSec=5s
 # ── Durcissement exigé ──
 NoNewPrivileges=true
 ProtectSystem=strict
-# POST /vault/backup est la SEULE écriture du serveur (parc.vault.enc + .bak
-# + artefact dump DB) : ouverture d'écriture restreinte au coffre. Le préfixe
-# « - » tolère un dossier encore absent : `hubctl init` le crée avant de poser
-# l'unit — sans lui, systemd refusait le montage (226/NAMESPACE) et le service
-# bouclait sur tout déploiement neuf (constat VM 26/11/2026).
-ReadWritePaths=-@PARC_ROOT@/hubctl_src/hubctl_cli/vault
+# POST /vault/backup écrit le coffre (parc.vault.enc + .bak + artefact dump
+# DB) ; POST /atelier/close-all supprime les marqueurs atelier
+# (APPS/X/.workshop.env) et le manifeste des groupes (APPS/.workshop-groups.json).
+# Ouverture d'écriture restreinte à ces deux arbres. Le préfixe « - » tolère un
+# dossier encore absent : `hubctl init` le crée avant de poser l'unit — sans
+# lui, systemd refusait le montage (226/NAMESPACE) et le service bouclait sur
+# tout déploiement neuf (constat VM 26/11/2026).
+ReadWritePaths=-@PARC_ROOT@/hubctl_src/hubctl_cli/vault -@PARC_ROOT@/APPS
 PrivateTmp=true
 
 # ── Durcissement complémentaire — validé en exécution réelle (serveur +
