@@ -1,3 +1,19 @@
+## [0.33.1] - 10 décembre 2026
+
+### ⚡ Cible d'une app gérée exposée par le démon (micro-livraison centre)
+
+- **Nouveau endpoint** `GET /update/app-status?slug=<slug>` : le statut git de
+  `APPS/<dossier>` résolu par l'identité (fetch ciblé, `version` locale,
+  `version_target` = VERSION sur `origin/main`, `commits_behind`,
+  `update_available`). Consommé par le Hub pour la cible des apps gérées
+  du centre (HUB_base 3.127.2 — la source « tags GitHub » désalignée de la
+  pratique est contournée pour les apps clonées).
+- Gardes : slug absent/vide/avec séparateur → 400 `invalid_slug` (avec
+  détail) ; app non clonée sur l'hôte → 404 `not_found` (le Hub traduit en
+  « état inconnu ») ; route listée dans les 405 des méthodes interdites.
+- Jamais de levée, jamais d'écriture dans le cache mono-parc du statut
+  complet ; fetch ciblé à chaque appel (~1,7 s).
+
 ## [0.33.0] - 10 décembre 2026
 
 ### 📣 Pour les utilisateurs
