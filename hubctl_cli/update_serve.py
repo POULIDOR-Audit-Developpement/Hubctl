@@ -454,7 +454,8 @@ def collect_app_update_status(parc_root: Path, slug: str) -> tuple[int, dict]:
     """
     if (not isinstance(slug, str) or not slug
             or "/" in slug or "\\" in slug):
-        return 400, {"error": "invalid_slug"}
+        return 400, {"error": "invalid_slug",
+                     "detail": "slug absent, vide ou avec séparateur de chemin"}
     try:
         identity = engine_identity.resolve_app_identity(
             engine_proc.run, parc_root, slug)
@@ -1758,7 +1759,7 @@ class UpdateHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, result)
             if route == "/source":
                 return self._send_json(405, {"erreur": "méthode interdite : PUT requis"})
-            if route in ("/update/status", "/update/job", "/stats",
+            if route in ("/update/app-status", "/update/status", "/update/job", "/stats",
                          "/repair/status"):
                 return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
             if route == "/jobs" or route.startswith("/jobs/"):
@@ -1787,7 +1788,7 @@ class UpdateHandler(BaseHTTPRequestHandler):
             if route == "/jobs" or route.startswith("/jobs/"):
                 return self._send_json(
                     405, {"erreur": "méthode interdite : GET ou POST requis"})
-            if route in ("/update/status", "/update/job", "/stats",
+            if route in ("/update/app-status", "/update/status", "/update/job", "/stats",
                          "/repair/status"):
                 return self._send_json(405, {"erreur": "méthode interdite : GET requis"})
             if route in ("/update/run", "/repair/run", "/repair/apply"):
