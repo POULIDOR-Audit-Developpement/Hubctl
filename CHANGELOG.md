@@ -1,3 +1,18 @@
+## [0.33.2] - 10 décembre 2026
+
+### ⚡ Close-all du serveur hôte : ReadWritePaths sur APPS/ (fix Errno 30)
+
+- **Corrigé** : `hubctl-atelier.service` ouvrait l'écriture uniquement sur le
+  coffre, mais `POST /atelier/close-all` exécute `action_atelier_close_all`
+  qui supprime aussi `APPS/X/.workshop.env` et le manifeste
+  `APPS/.workshop-groups.json`. Sous `ProtectSystem=strict` sans `APPS/` en
+  `ReadWritePaths`, l'unlink échouait en `Errno 30` (EROFS) : le
+  `docker compose down -v` passait (socket docker) mais l'atelier restait
+  « toujours présent » (HTTP 207 — incidents du 07/11 et 10/12/2026).
+  `ReadWritePaths` couvre désormais `-@PARC_ROOT@/APPS` en plus du coffre ;
+  le durcissement du reste du système est inchangé.
+- **Test** : contract test anti-régression sur le gabarit livré (une seule
+  ligne `ReadWritePaths` couvrant le coffre ET `@PARC_ROOT@/APPS`).
 ## [0.33.1] - 10 décembre 2026
 
 ### ⚡ Cible d'une app gérée exposée par le démon (micro-livraison centre)
