@@ -2642,6 +2642,21 @@ def create_restore_point_app(tx: AppTx) -> dict:
     return manifest
 
 
+def _app_https_up_args(app_dir: Path, env: dict[str, str]) -> list[str]:
+    """Les arguments ``-f`` du ``up -d`` d'une app : la sélection du
+    ``make up`` du template — base puis overlay ``docker-compose.https.yml``
+    quand ``HTTPS_ENABLED != false`` et que l'overlay existe dans l'arbre
+    vivant (l'overlay n'ajoute que le port 443 du frontend). Sans cette
+    sélection, une bascule moteur fait disparaître le HTTPS publié
+    (recette VM « pub-check » du 11/12/2026) ; sans overlay dans l'arbre ou
+    HTTPS désactivé, liste vide — le compose par défaut, comportement
+    inchangé."""
+    if ((env.get("HTTPS_ENABLED") or "").strip().lower() != "false"
+            and (app_dir / "docker-compose.https.yml").is_file()):
+        return ["-f", "docker-compose.yml", "-f", "docker-compose.https.yml"]
+    return []
+
+
 def switch_app(tx: AppTx) -> None:
     """Bascule courte d'une app (spéc §7-4) : contrôles AVANT la borne (revue
     I2) — la porte de santé du ``.env`` final doit être sondable, et l'app
@@ -2656,7 +2671,9 @@ def switch_app(tx: AppTx) -> None:
     avancé au SHA figé (``merge --ff-only`` sur une branche,
     ``checkout --detach`` sinon — même règle que le Hub), arrêt de TOUT le
     projet compose (postgres compris) puis ``up -d`` depuis des images déjà
-    construites — jamais ``make``."""
+    construites — jamais ``make`` ; la sélection des fichiers compose est
+    celle du ``make up`` (overlay HTTPS, cf.
+    :func:`_app_https_up_args`)."""
     plan = dict(tx.job.get("plan") or {})
     target_sha = plan.get("target_sha")
     log = tx.log("switch")
@@ -2718,7 +2735,8 @@ def switch_app(tx: AppTx) -> None:
                       f"docker compose -p {tx.project} stop a échoué "
                       f"(code {result.returncode})",
                       remedy="voir logs/stop.log dans le dossier du job")
-    result = tx.run(["docker", "compose", "-p", tx.project, "up", "-d"],
+    result = tx.run(["docker", "compose", "-p", tx.project,
+                     *_app_https_up_args(tx.app_dir, final_env), "up", "-d"],
                     cwd=tx.app_dir, log_path=tx.log("up"),
                     timeout=tx.budgets.up, secrets=secrets)
     if result.returncode != 0:
@@ -3046,10 +3064,15 @@ def _rollback_app_mechanics(tx: AppTx, manifest: dict) -> None:
         if result.returncode != 0:
             raise TxError("rollback", "l'app vivante n'a pas pu revenir à son "
                           f"SHA d'origine (code {result.returncode})")
-    # images précédentes re-marquées puis projet remonté (compose d'origine)
+    # images précédentes re-marquées puis projet remonté (compose d'origine,
+    # même sélection https que la bascule)
     _retag_previous_images(tx, project, manifest.get("images") or [],
                            log=log, secrets=secrets)
-    result = tx.run(["docker", "compose", "-p", project, "up", "-d"],
+    result = tx.run(["docker", "compose", "-p", project,
+                     *_app_https_up_args(
+                         tx.app_dir,
+                         engine_env.parse_env(_read_or_empty(env_live))),
+                     "up", "-d"],
                     cwd=tx.app_dir, log_path=log, timeout=tx.budgets.up,
                     secrets=secrets)
     if result.returncode != 0:
@@ -3610,7 +3633,8 @@ def switch_install(tx: AppTx) -> None:
     env_live = tx.app_dir / ".env"
     if env_live.exists():
         os.chmod(env_live, 0o600)            # le .env final, tel quel, privé
-    result = tx.run(["docker", "compose", "-p", tx.project, "up", "-d"],
+    result = tx.run(["docker", "compose", "-p", tx.project,
+                     *_app_https_up_args(tx.app_dir, final_env), "up", "-d"],
                     cwd=tx.app_dir, log_path=tx.log("up"),
                     timeout=tx.budgets.up, secrets=secrets)
     if result.returncode != 0:

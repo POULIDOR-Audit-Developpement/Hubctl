@@ -1905,6 +1905,68 @@ def test_app_switch_copies_final_env_and_fast_forwards(tmp_path):
                 if c[0] == "make" or "sync-env" in " ".join(c)]
 
 
+_HTTPS_OVERLAY = """services:
+  frontend:
+    ports:
+      - "${FRONTEND_PORT:-4250}:80"
+      - "${FRONTEND_HTTPS_PORT:?}:443"
+"""
+
+
+def test_app_switch_ups_with_the_https_overlay(tmp_path):
+    """Recette VM « pub-check » (11/12/2026) : le ``up -d`` vivant d'une
+    bascule d'app doit reproduire la sélection du ``make up`` — base puis
+    overlay ``docker-compose.https.yml`` quand la cible porte l'overlay et
+    que ``HTTPS_ENABLED != false``. Sans lui, le port 443 publié disparaît à
+    chaque mise à jour d'app (le Hub garde des liens https morts)."""
+    fx = helpers.make_app_parc(tmp_path)
+    helpers.publish_app_release(fx, "4.11.0",
+                                extra_files={"docker-compose.https.yml": _HTTPS_OVERLAY})
+    _set_env(fx, {"HTTPS_ENABLED": "true", "FRONTEND_HTTPS_PORT": "4111"})
+    runner, tx = _app_at_switch(tmp_path, fx)
+    txmod.switch_app(tx)
+    compose = [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert compose == [
+        ["docker", "compose", "-p", "monapp", "stop"],
+        ["docker", "compose", "-p", "monapp", "-f", "docker-compose.yml",
+         "-f", "docker-compose.https.yml", "up", "-d"]]
+
+
+def test_app_switch_ignores_the_https_overlay_when_disabled(tmp_path):
+    """``HTTPS_ENABLED=false`` : l'overlay est ignoré même présent dans la
+    cible — ``up -d`` sur le seul compose de base, comme le ``make up``."""
+    fx = helpers.make_app_parc(tmp_path, app_extra_files={
+        "docker-compose.https.yml": _HTTPS_OVERLAY})
+    helpers.publish_app_release(fx, "4.11.0")
+    _set_env(fx, {"HTTPS_ENABLED": "false"})
+    runner, tx = _app_at_switch(tmp_path, fx)
+    txmod.switch_app(tx)
+    compose = [c for c, _kw in runner.calls if c[:2] == ["docker", "compose"]]
+    assert compose == [
+        ["docker", "compose", "-p", "monapp", "stop"],
+        ["docker", "compose", "-p", "monapp", "up", "-d"]]
+
+
+def test_app_rollback_ups_with_the_https_overlay(tmp_path):
+    """Retour arrière d'app : le ``up -d`` final remonte avec l'overlay HTTPS
+    quand l'arbre vivant d'origine en porte un et que le ``.env`` restauré
+    garde ``HTTPS_ENABLED=true`` — sinon un retour arrière ferait lui aussi
+    disparaître le port 443 publié."""
+    fx = helpers.make_app_parc(tmp_path, app_extra_files={
+        "docker-compose.https.yml": _HTTPS_OVERLAY})
+    helpers.publish_app_release(fx, "4.11.0")
+    _set_env(fx, {"HTTPS_ENABLED": "true", "FRONTEND_HTTPS_PORT": "4101"})
+    runner, tx = _app_ready_to_approve(tmp_path, fx)
+    tx.probe = _unhealthy_new_only(fx)                   # la nouvelle, jamais saine
+    assert txmod.execute_app(tx) == 3
+    assert tx.job["state"] == "rolled_back"
+    ups = [c for c, _kw in runner.calls
+           if c[:2] == ["docker", "compose"] and c[-2:] == ["up", "-d"]]
+    assert ups[-1] == ["docker", "compose", "-p", "monapp",
+                       "-f", "docker-compose.yml", "-f", "docker-compose.https.yml",
+                       "up", "-d"]
+
+
 def test_app_switch_refuses_diverged_live_app_before_boundary(tmp_path):
     """Revue I2 : le contrôle d'ancestralité précède la borne — une app
     vivante qui a divergé de sa source (commit local : la cible n'est pas
