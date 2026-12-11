@@ -360,7 +360,8 @@ def _live_app_env(folder: str, slug: str) -> str:
 
 
 def make_app_parc(tmp_path: Path, *, folder: str = "monapp",
-                  slug: str = "monapp") -> AppFixture:
+                  slug: str = "monapp",
+                  app_extra_files: dict[str, str] | None = None) -> AppFixture:
     """Monte un parc de test avec une app gérée et le socle, et retourne ses
     chemins (:class:`AppFixture`).
 
@@ -388,6 +389,8 @@ def make_app_parc(tmp_path: Path, *, folder: str = "monapp",
     (app_src / "Makefile").write_text(_APP_MAKEFILE)
     (app_src / "scripts").mkdir()
     (app_src / "scripts" / "update_env.py").write_text(_APP_UPDATE_ENV)
+    for name, content in (app_extra_files or {}).items():
+        (app_src / name).write_text(content)
     _git("add", "-A", cwd=app_src)
     _git("commit", "-m", "app initiale", cwd=app_src)
     _publish_bare(app_src, remote_app)
@@ -424,7 +427,8 @@ def make_app_parc(tmp_path: Path, *, folder: str = "monapp",
 
 def publish_app_release(fx: AppFixture, version: str, *,
                         env_example: str | None = None,
-                        compose: str | None = None) -> str:
+                        compose: str | None = None,
+                        extra_files: dict[str, str] | None = None) -> str:
     """Commite une release sur ``main`` du dépôt nu de l'app (VERSION et
     fichiers fournis) et retourne son SHA. Le parc vivant reste en arrière —
     c'est le scénario de mise à jour ; sur ``main`` attaché et propre, il le
@@ -435,6 +439,8 @@ def publish_app_release(fx: AppFixture, version: str, *,
         (app_src / ".env.example").write_text(env_example)
     if compose is not None:
         (app_src / "docker-compose.yml").write_text(compose)
+    for name, content in (extra_files or {}).items():
+        (app_src / name).write_text(content)
     _git("add", "-A", cwd=app_src)
     _git("commit", "-m", f"release app {version}", cwd=app_src)
     _git("push", "origin", "main", cwd=app_src)

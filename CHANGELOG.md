@@ -1,3 +1,23 @@
+## [0.33.3] - 11 décembre 2026
+
+### ⚡ Overlay HTTPS dans les bascules d'app du moteur (fix port 443)
+
+- **Corrigé** : le `up -d` vivant des bascules moteur (`switch_app`,
+  `switch_install`, retour arrière d'app) tournait sur le seul compose de
+  base : l'overlay `docker-compose.https.yml` que `make up` sélectionne
+  quand `HTTPS_ENABLED != false` n'était jamais rejoué — le port 443 publié
+  du frontend disparaissait à chaque mise à jour, installation ou retour
+  arrière d'app, et les liens https du Hub pointaient sur un port mort
+  (recette VM labo « pub-check » du 11/12/2026 : frontend 000 après
+  `update app`, 200 avant).
+  `_app_https_up_args()` reproduit la sélection du `make up` (base puis
+  overlay quand `HTTPS_ENABLED != false` et overlay présent dans l'arbre
+  vivant) ; sans overlay ni HTTPS actif, comportement inchangé.
+- **Test** : trois régressions dans `test_engine_tx_app.py` — overlay
+  appliqué à la bascule, ignoré si `HTTPS_ENABLED=false`, appliqué au
+  `up` final du retour arrière ; fixtures `make_app_parc(app_extra_files=…)`
+  et `publish_app_release(extra_files=…)`.
+
 ## [0.33.2] - 10 décembre 2026
 
 ### ⚡ Close-all du serveur hôte : ReadWritePaths sur APPS/ (fix Errno 30)
