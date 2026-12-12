@@ -1,6 +1,6 @@
 # Hubctl — Pilotage du parc POULIDOR
 
-![version](https://img.shields.io/badge/version-0.29.0-blue)
+![version](https://img.shields.io/badge/version-0.33.3-blue)
 
 Outil unique d'administration du parc : **TUI interactive** (dashboard, menus, coffre)
 et **CLI non-interactive** pour le déploiement, la mise à jour, les ateliers de
@@ -14,7 +14,8 @@ manuelle
 ## Ce que fait hubctl
 
 - **Pilotage centralisé** — démarrer/arrêter/mettre à jour le Hub et toutes les apps
-  (`make -C` sous le capot), dashboard temps réel : services, disque, apps (version,
+  (`make -C` sous le capot), retour arrière d'une mise à jour (`rollback`),
+  dashboard temps réel : services, disque, apps (version,
   git, statut), alerte PRA.
 - **Ateliers de développement** — bac à sable par app : 2e projet compose `<slug>-ws`
   avec clone de la DB prod, test de montées de version (`--maj`), déploiement validé en
@@ -91,6 +92,7 @@ lecture seule pour les clients (GitHub le garantit).
 | `update --set-source <url> [--set-source-pat-stdin]` / `--show-source` | Source des mises à jour (défaut : l'`origin` du méta vivant, normalisé HTTPS ; PAT en `~/.config/hubctl/update_source.pat`, 0600 — sert au méta **et** aux dépôts d'apps privés/forks, rien n'est envoyé à un dépôt public) |
 | `update app <slug> [--yes]`, `update <slug> [<slug>…]`, `update "*"` | **Mise à jour des apps par le moteur transactionnel** (livraison 2) : slug résolu à la soumission en dossier réel, projet compose réel et source ; plan affiché puis approbation ; même transaction que le Hub (point de restauration, bascule courte, porte de santé avec version attendue, retour arrière base comprise). `*`/`all` = Hub puis apps gérées, en série. L'ancien chemin (git pull + rebuild) est retiré |
 | `update apps-scan` | Rapport d'adoption du parc, en lecture seule : apps gérées, non gérées avec leur raison, atelier actif, arbre suivi modifié |
+| `rollback <app\|hub> [--confirm]` | **Retour arrière d'une mise à jour** (livraison 5) : le même parcours que `update` — résumé avant confirmation (origine, version retrouvée, point de restauration), texte réglementaire de perte de données, suivi en direct, verdict détaillé. Refuse sans point de restauration conservé (remède affiché) ; en cas d'échec, la procédure manuelle complète est affichée ; après un retour réussi, le point d'origine est conservé jusqu'à la prochaine mise à jour réussie |
 | `atelier <app> [--maj] [--prod]` | Cycle atelier d'une app (créer, tester, déployer) |
 | `atelier --close-all [--yes]` | Fermer TOUS les ateliers actifs (confirmation globale ; `--yes` pour scripter) |
 | `init [--force]` | Bootstrap du Hub (.env, démarrage, health check). Relançable sans risque : si le `.env` existe déjà, `init` **reprend** (rien n'est régénéré, aucun prompt) ; `--force` régénère le `.env` (avertissement explicite) |
